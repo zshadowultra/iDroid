@@ -196,6 +196,8 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_profiles_header),
                 DeviceProfile.load(this).preset.name(), v -> go(Page.PROFILES));
         g = group(null);
+        if (Device.current(this) == Device.PHONE)
+            row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
