@@ -17,7 +17,7 @@ import (
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
 // computer): what the system has made since is kept, except where it says otherwise.
 // lockscreen leaves the phone's lock screen as the firmware has it.
-func prepareData(root, ikernel string, lockscreen, lowRam bool) error {
+func prepareData(root, ikernel string, lockscreen, lowRam, minimalServices bool) error {
 	v := filepath.Join(root, "private/var")
 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
 	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
@@ -92,13 +92,13 @@ func prepareData(root, ikernel string, lockscreen, lowRam bool) error {
 	if err := markMigrated(root, v); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCache(root, lowRam); err != nil {
+	if err := pruneLaunchdCache(root, lowRam, minimalServices); err != nil {
 		return err
 	}
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), lowRam)
+	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), lowRam, minimalServices)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -257,7 +257,7 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string, lowRam bool) error {
+func disableDaemons(dir string, lowRam, minimalServices bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -273,6 +273,13 @@ func disableDaemons(dir string, lowRam bool) error {
 	}
 	for _, label := range launchdLowRamDisabledLabels {
 		if lowRam {
+			disabled[label] = true
+		} else {
+			delete(disabled, label)
+		}
+	}
+	for _, label := range launchdMinimalServicesDisabledLabels {
+		if minimalServices {
 			disabled[label] = true
 		} else {
 			delete(disabled, label)
@@ -311,9 +318,10 @@ func dataCmd(args []string) error {
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
 	lowRam := fl.Bool("low-ram", false, "apply 8 GB Low-RAM daemon pruning profile")
+	minimalServices := fl.Bool("minimal-services", false, "opt-in Tier-0.5 prune (disables AssistiveTouch & Share Sheet)")
 	fl.Parse(args)
 	if *root == "" || *ikernel == "" || fl.NArg() != 0 {
 		usage()
 	}
-	return prepareData(*root, *ikernel, *lockscreen, *lowRam)
+	return prepareData(*root, *ikernel, *lockscreen, *lowRam, *minimalServices)
 }

@@ -20,6 +20,11 @@ bool lookup(const char* host_path, bool follow, darwin::stat64_* out);
 // Store a successful stat64 result for an immutable host_path. No-op for non-immutable paths.
 void store(const char* host_path, bool follow, const darwin::stat64_& st);
 
+// Fast 4096-bit Bloom-gated exact negative lookup cache strictly for immutable
+// /System/Library/ misses (.lproj / bundle probes). Zero false positives.
+bool lookup_missing(const char* host_path, bool follow);
+void store_missing(const char* host_path, bool follow);
+
 // Re-initialize rwlock and clear process-local cache cleanly after fork().
 void reset_after_fork();
 

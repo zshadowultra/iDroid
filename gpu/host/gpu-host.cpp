@@ -206,12 +206,130 @@ bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's 
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_affinity_auto = false;  // --affinity auto: pin gpu-host ring/service threads to big cores
 bool g_probe_bench = false;    // --probe-bench: emit startup init & device latency telemetry
+uint32_t g_wait_spin_us = 0;   // Bounded hybrid spin-before-futex (50us Tier3 / 25us Tier2 / 0us Tier1)
 std::atomic<bool> g_stopping{false};
 std::atomic<int> g_listener_fd{-1};
 std::atomic<uint32_t> g_live_glass_permille{1000};
 
+// TGID-2 Native ADPF Session owned strictly by gpu-host (same-process TIDs only).
+// Uses Android API 35 AWorkDuration (CPU+GPU split) when available, falling back to API 33
+// APerformanceHint_reportActualWorkDuration, plus API 36 notifyWorkloadSpike for compile bursts.
+class GpuAdpfSession {
+ public:
+  void register_current_thread() {
+    std::lock_guard<std::mutex> hold(lock_);
+    resolve_locked();
+    if (!fn_get_mgr_ || !fn_create_session_) return;
+    const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+    if (tid <= 0 || syscall(SYS_tgkill, getpid(), tid, 0) != 0) return;
+    if (std::find(tids_.begin(), tids_.end(), tid) != tids_.end()) return;
+    if (tids_.size() >= 16) return;
+    tids_.push_back(tid);
+    if (!mgr_) mgr_ = fn_get_mgr_();
+    if (!mgr_) return;
+    if (!session_) {
+      session_ = fn_create_session_(mgr_, tids_.data(), tids_.size(), target_ns_);
+    } else if (fn_set_threads_) {
+      fn_set_threads_(session_, tids_.data(), tids_.size());
+    }
+  }
+
+  void report_frame(int64_t cpu_ns, int64_t gpu_ns, int64_t target_ns) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (!session_) return;
+    if (target_ns >= 4000000ll && target_ns <= 50000000ll && target_ns != target_ns_) {
+      target_ns_ = target_ns;
+      if (fn_update_target_) fn_update_target_(session_, target_ns_);
+    }
+    const int64_t total_ns = std::max<int64_t>(cpu_ns + gpu_ns, 500000ll);
+    if (fn_wd_create_ && fn_wd_set_cpu_ && fn_wd_set_gpu_ && fn_wd_set_total_ &&
+        fn_report_work2_ && fn_wd_release_) {
+      AWorkDuration* wd = fn_wd_create_();
+      if (wd) {
+        fn_wd_set_cpu_(wd, std::max<int64_t>(cpu_ns, 100000ll));
+        fn_wd_set_gpu_(wd, std::max<int64_t>(gpu_ns, 100000ll));
+        fn_wd_set_total_(wd, total_ns);
+        fn_report_work2_(session_, wd);
+        fn_wd_release_(wd);
+        return;
+      }
+    }
+    if (fn_report_work_) {
+      fn_report_work_(session_, total_ns);
+    }
+  }
+
+  void notify_spike(bool cpu_spike, bool gpu_spike) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (session_ && fn_notify_spike_) {
+      fn_notify_spike_(session_, cpu_spike, gpu_spike, "gpu-host-burst");
+    }
+  }
+
+  void close() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (session_ && fn_close_session_) fn_close_session_(session_);
+    session_ = nullptr;
+    tids_.clear();
+  }
+
+ private:
+  struct APerformanceHintManager;
+  struct APerformanceHintSession;
+  struct AWorkDuration;
+
+  void resolve_locked() {
+    if (resolved_) return;
+    resolved_ = true;
+    fn_get_mgr_ = reinterpret_cast<APerformanceHintManager* (*)()>(dlsym(RTLD_DEFAULT, "APerformanceHint_getManager"));
+    fn_create_session_ = reinterpret_cast<APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t)>(
+        dlsym(RTLD_DEFAULT, "APerformanceHint_createSession"));
+    fn_set_threads_ = reinterpret_cast<int (*)(APerformanceHintSession*, const int32_t*, size_t)>(
+        dlsym(RTLD_DEFAULT, "APerformanceHint_setThreads"));
+    fn_update_target_ = reinterpret_cast<int (*)(APerformanceHintSession*, int64_t)>(
+        dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration"));
+    fn_report_work_ = reinterpret_cast<int (*)(APerformanceHintSession*, int64_t)>(
+        dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration"));
+    fn_report_work2_ = reinterpret_cast<int (*)(APerformanceHintSession*, AWorkDuration*)>(
+        dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration2"));
+    fn_notify_spike_ = reinterpret_cast<int (*)(APerformanceHintSession*, bool, bool, const char*)>(
+        dlsym(RTLD_DEFAULT, "APerformanceHint_notifyWorkloadSpike"));
+    fn_close_session_ = reinterpret_cast<void (*)(APerformanceHintSession*)>(
+        dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession"));
+    fn_wd_create_ = reinterpret_cast<AWorkDuration* (*)()>(dlsym(RTLD_DEFAULT, "AWorkDuration_create"));
+    fn_wd_set_cpu_ = reinterpret_cast<void (*)(AWorkDuration*, int64_t)>(dlsym(RTLD_DEFAULT, "AWorkDuration_setActualCpuDurationNanos"));
+    fn_wd_set_gpu_ = reinterpret_cast<void (*)(AWorkDuration*, int64_t)>(dlsym(RTLD_DEFAULT, "AWorkDuration_setActualGpuDurationNanos"));
+    fn_wd_set_total_ = reinterpret_cast<void (*)(AWorkDuration*, int64_t)>(dlsym(RTLD_DEFAULT, "AWorkDuration_setActualTotalDurationNanos"));
+    fn_wd_release_ = reinterpret_cast<void (*)(AWorkDuration*)>(dlsym(RTLD_DEFAULT, "AWorkDuration_release"));
+  }
+
+  std::mutex lock_;
+  bool resolved_ = false;
+  APerformanceHintManager* mgr_ = nullptr;
+  APerformanceHintSession* session_ = nullptr;
+  std::vector<int32_t> tids_;
+  int64_t target_ns_ = 16666666ll;
+
+  APerformanceHintManager* (*fn_get_mgr_)() = nullptr;
+  APerformanceHintSession* (*fn_create_session_)(APerformanceHintManager*, const int32_t*, size_t, int64_t) = nullptr;
+  int (*fn_set_threads_)(APerformanceHintSession*, const int32_t*, size_t) = nullptr;
+  int (*fn_update_target_)(APerformanceHintSession*, int64_t) = nullptr;
+  int (*fn_report_work_)(APerformanceHintSession*, int64_t) = nullptr;
+  int (*fn_report_work2_)(APerformanceHintSession*, AWorkDuration*) = nullptr;
+  int (*fn_notify_spike_)(APerformanceHintSession*, bool, bool, const char*) = nullptr;
+  void (*fn_close_session_)(APerformanceHintSession*) = nullptr;
+  AWorkDuration* (*fn_wd_create_)() = nullptr;
+  void (*fn_wd_set_cpu_)(AWorkDuration*, int64_t) = nullptr;
+  void (*fn_wd_set_gpu_)(AWorkDuration*, int64_t) = nullptr;
+  void (*fn_wd_set_total_)(AWorkDuration*, int64_t) = nullptr;
+  void (*fn_wd_release_)(AWorkDuration*) = nullptr;
+};
+
+GpuAdpfSession g_gpu_adpf;
+
 // Discovers high-capacity (big) CPU cores via sysfs cpu_capacity / cpufreq and binds the calling
-// thread when a heterogeneous topology exists. Invariant: never passes an empty cpu_set_t (0x0).
+// thread when a heterogeneous topology exists. Invariant: never passes an empty cpu_set_t (0x0)
+// and skips pinning on All-Big SoCs (min_cap * 100 >= max_cap * 80) so EAS retains thermal headroom.
 void apply_big_core_affinity() {
   if (!g_affinity_auto) return;
   long ncpus = sysconf(_SC_NPROCESSORS_CONF);
@@ -238,6 +356,7 @@ void apply_big_core_affinity() {
     if (v > 0 && (min_cap < 0 || v < min_cap)) min_cap = v;
   }
   if (max_cap <= 0 || min_cap == max_cap) return;  // homogeneous or sysfs unreadable
+  if (min_cap > 0 && min_cap * 100 >= max_cap * 80) return;  // All-Big SoC guard
   const long threshold = min_cap + (max_cap - min_cap) / 2;
   cpu_set_t set;
   CPU_ZERO(&set);
@@ -458,6 +577,7 @@ class Host {
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     service_ = std::thread([this] {
       apply_big_core_affinity();
+      g_gpu_adpf.register_current_thread();
       service_loop();
     });
     RgfxDeviceInfo info;
@@ -937,11 +1057,15 @@ class Host {
       memcpy(message.data(), &h, sizeof h);
       const uint64_t left = data - produced_ % data;
       const uint64_t pad = left < message.size() ? left : 0;
-      // Room for it: the host takes the ring as it is rung.
+      // Room for it: bounded hybrid spin-before-sleep scaled by GPU tier (50/25/0 us).
       for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size();
            spins++) {
         if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-        std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
+        if (g_wait_spin_us > 0 && spins < static_cast<int>(g_wait_spin_us)) {
+          sched_yield();
+        } else {
+          std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
+        }
       }
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
@@ -2593,6 +2717,7 @@ class Host {
       present_none(surface == 0 ? nullptr : "the app shows nothing");
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
+    const auto p_start = std::chrono::steady_clock::now();
     uint64_t before;
     {
       std::lock_guard<std::mutex> hold(present_lock_);
@@ -2601,10 +2726,20 @@ class Host {
       post_present(surface);
       display_out_->note_presented();
     }
+    const auto p_cpu_end = std::chrono::steady_clock::now();
     if (display_out_->wait_drawn(before, kPresentDrawnMs)) *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
+    const auto p_gpu_end = std::chrono::steady_clock::now();
+    const int64_t cpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_cpu_end - p_start).count();
+    const int64_t gpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_gpu_end - p_cpu_end).count();
+    const int64_t target_ns = display_out_->vsync_period_ns() > 0 ? display_out_->vsync_period_ns() : 16666666ll;
+    g_gpu_adpf.register_current_thread();
+    g_gpu_adpf.report_frame(cpu_ns, gpu_ns, target_ns);
+    if (cpu_ns + gpu_ns > target_ns * 2) {
+      g_gpu_adpf.notify_spike(cpu_ns > target_ns, gpu_ns > target_ns);
+    }
     return kIOReturnSuccess;
   }
 
@@ -2844,12 +2979,22 @@ int main(int argc, char** argv) {
   if (profile_auto) {
     const idroid::profile::DeviceProfile detected = idroid::profile::DeviceProfile::detect_current(cache_dir);
     detected.export_env();
+    g_wait_spin_us = detected.wait_spin_us;
     if (!surface_ram_explicit && detected.recommended_surface_ram_mib > 0) {
       surface_ram_mib = detected.recommended_surface_ram_mib;
     }
+    if (cache_dir && cache_dir[0]) {
+      std::string json_path = std::string(cache_dir) + "/device-profile.json";
+      (void)detected.write_json(json_path.c_str());
+    }
     say("device-profile: %s", detected.describe().c_str());
   }
+  if (const char* env_spin = getenv("IDROID_WAIT_SPIN_US")) {
+    const long v = strtol(env_spin, nullptr, 10);
+    if (v >= 0 && v <= 200) g_wait_spin_us = static_cast<uint32_t>(v);
+  }
   apply_big_core_affinity();
+  g_gpu_adpf.register_current_thread();
   const char* path = argv[arg];
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};

@@ -20,22 +20,70 @@ final class AudioLink {
     static final int PORT = PanelLink.PORT + 1;
     private static final int FORMAT = 0x55414449;  // 'IDAU'
 
+    private static volatile boolean nativeLoaded;
+    static {
+        try {
+            System.loadLibrary("idroidpanel");
+            nativeLoaded = true;
+        } catch (UnsatisfiedLinkError ignored) {
+            nativeLoaded = false;
+        }
+    }
+
+    private static native boolean nativeStart(int port);
+    private static native void nativeStop();
+    private static native boolean nativeIsActive();
+
     private volatile boolean running = true;
+    private volatile boolean usingNative = false;
     private volatile Socket socket;
     private Thread thread;
 
     void start() {
+        start(true);
+    }
+
+    void start(boolean preferNativeAaudio) {
+        running = true;
+        if (preferNativeAaudio && nativeLoaded) {
+            try {
+                if (nativeStart(PORT)) {
+                    usingNative = true;
+                    return;
+                }
+            } catch (UnsatisfiedLinkError | RuntimeException ignored) {
+                usingNative = false;
+            }
+        }
+        usingNative = false;
         thread = new Thread(this::run, "audio-link");
         thread.start();
     }
 
+    boolean isNativeAaudioActive() {
+        if (!usingNative || !nativeLoaded) return false;
+        try {
+            return nativeIsActive();
+        } catch (UnsatisfiedLinkError ignored) {
+            return false;
+        }
+    }
+
     void stop() {
         running = false;
+        if (usingNative && nativeLoaded) {
+            usingNative = false;
+            try {
+                nativeStop();
+            } catch (UnsatisfiedLinkError ignored) { }
+            return;
+        }
         Socket s = socket;
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        thread.interrupt();
+        Thread t = thread;
+        if (t != null) t.interrupt();
     }
 
     private void run() {

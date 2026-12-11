@@ -16,10 +16,16 @@
 #           ../lib, and beside the host, where an app's package has it).
 #   record  record-device (gpu/record), which writes the record of a device's answers that
 #           ikernel --gpu-record reads: build/gpu/host/bin/record-device.
+#
+#   Mesa driver builds (Turnip / experimental PanVK) MUST pass -Dandroid-strict=false when
+#   cross-compiling for Android Bionic outside AOSP. Upstream-formatted single-change patches
+#   live in gpu/patches/metal2vulkan/ and gpu/patches/reims-vgpu/ (mirrored in the monolithic
+#   gpu/patches/{metal2vulkan,reims-vgpu}.patch applied by scripts/gpu-sources.sh).
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist
 T=aarch64-linux-android
+MESA_ANDROID_FLAGS="${MESA_ANDROID_FLAGS:--Dandroid-strict=false}"
 
 build_lib() {
     (cd "$RVG" &&

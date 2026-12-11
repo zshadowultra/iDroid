@@ -381,9 +381,9 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..4a91d2c8e12b7c4a55f23190b77c21f3a41e88c2
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/liquid_glass.rs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,135 @@
 +//! iOS 27 Liquid Glass (`CABackdropLayer` + `CAFilter`) adaptive resolution scaling & Valhall
-+//! on-chip tile-memory attachment policy (Tracks F & G.2).
++//! on-chip tile-memory Three-Pool TBDR AFBC attachment policy (Tracks F & G.2).
 +
 +use ash::vk;
 +
@@ -420,10 +420,23 @@ index 0000000000000000000000000000000000000000..4a91d2c8e12b7c4a55f23190b77c21f3
 +    }
 +}
 +
++/// Three-Pool TBDR allocation taxonomy preserving Arm Mali AFBC (~2:1) on compositor surfaces.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum TbdrPoolKind {
++    /// Pool A: Lazily-allocated transient depth/MSAA/scratch attachments (`DONT_CARE`).
++    PoolATransient,
++    /// Pool B: Persistent compositor/backdrop color targets (NEVER sets `STORAGE` or `TRANSIENT`).
++    PoolBPersistentAfbc,
++    /// Pool C: Isolated compute storage images.
++    PoolCComputeStorage,
++}
++
 +/// Attachment usage and load/store policy for intermediate Liquid Glass blur passes.
 +#[derive(Clone, Copy, PartialEq, Eq)]
 +pub(crate) struct BlurAttachmentPolicy {
++    pub pool: TbdrPoolKind,
 +    pub extra_usage: vk::ImageUsageFlags,
++    pub strip_usage: vk::ImageUsageFlags,
 +    pub load_op: vk::AttachmentLoadOp,
 +    pub store_op: vk::AttachmentStoreOp,
 +}
@@ -439,21 +452,32 @@ index 0000000000000000000000000000000000000000..4a91d2c8e12b7c4a55f23190b77c21f3
 +    (sw, sh)
 +}
 +
-+/// Returns Mali Valhall tile-SRAM friendly attachment flags for intermediate blur targets.
++/// Returns Three-Pool TBDR attachment flags.
++/// Preserves zero-clear FlexRender safety on Qualcomm proprietary Adreno (`!is_qualcomm_proprietary`)
++/// and strips `STORAGE | TRANSIENT_ATTACHMENT` from Pool B so Arm Mali AFBC remains enabled.
 +pub(crate) fn blur_attachment_policy(
 +    is_intermediate_blur: bool,
 +    transient_enabled: bool,
++    is_qualcomm_proprietary: bool,
 +) -> BlurAttachmentPolicy {
-+    if is_intermediate_blur && transient_enabled {
++    if is_intermediate_blur && transient_enabled && !is_qualcomm_proprietary {
 +        BlurAttachmentPolicy {
++            pool: TbdrPoolKind::PoolATransient,
 +            extra_usage: vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
++            strip_usage: vk::ImageUsageFlags::STORAGE,
 +            load_op: vk::AttachmentLoadOp::DONT_CARE,
 +            store_op: vk::AttachmentStoreOp::DONT_CARE,
 +        }
 +    } else {
 +        BlurAttachmentPolicy {
-+            extra_usage: vk::ImageUsageFlags::empty(),
-+            load_op: vk::AttachmentLoadOp::LOAD,
++            pool: TbdrPoolKind::PoolBPersistentAfbc,
++            extra_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
++            strip_usage: vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
++            load_op: if is_qualcomm_proprietary {
++                vk::AttachmentLoadOp::CLEAR
++            } else {
++                vk::AttachmentLoadOp::LOAD
++            },
 +            store_op: vk::AttachmentStoreOp::STORE,
 +        }
 +    }
@@ -485,20 +509,28 @@ index 0000000000000000000000000000000000000000..4a91d2c8e12b7c4a55f23190b77c21f3
 +            }
 +        }
 +    }
++
++    #[test]
++    fn qualcomm_keeps_zero_clear_safety() {
++        let p = blur_attachment_policy(true, true, true);
++        assert_eq!(p.load_op, vk::AttachmentLoadOp::CLEAR);
++        assert_eq!(p.pool, TbdrPoolKind::PoolBPersistentAfbc);
++    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/mali_compat.rs b/crates/metal2vulkan-runtime/src/mali_compat.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4c9a1204b
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/mali_compat.rs
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,252 @@
 +//! Mobile Vulkan device-floor negotiation and Arm Mali / PowerVR / Adreno / Xclipse compatibility.
 +//!
 +//! Separates truly mandatory Vulkan capabilities from optional per-pipeline features so mobile
 +//! drivers that omit desktop features (`logicOp`, `dualSrcBlend`, `nullDescriptor`,
-+//! `shaderOutputViewportIndex`, `shaderOutputLayer`, `shaderTessellationAndGeometryPointSize`,
-+//! `VK_EXT_calibrated_timestamps`) are not refused at startup, while guaranteeing
-+//! `VkDeviceCreateInfo` never requests any feature bit not reported by `vkGetPhysicalDeviceFeatures2`.
++//! `robustImageAccess2`, `shaderOutputViewportIndex`, `shaderOutputLayer`,
++//! `shaderTessellationAndGeometryPointSize`, `VK_EXT_calibrated_timestamps`) are not refused at
++//! startup, while guaranteeing `VkDeviceCreateInfo` never requests any feature bit not reported by
++//! `vkGetPhysicalDeviceFeatures2`.
 +
 +use ash::vk;
 +
@@ -518,6 +550,8 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +    pub logic_op: bool,
 +    pub dual_src_blend: bool,
 +    pub null_descriptor: bool,
++    pub robust_image_access2: bool,
++    pub robust_image_access: bool,
 +    pub shader_output_viewport_index: bool,
 +    pub shader_output_layer: bool,
 +    pub shader_tessellation_and_geometry_point_size: bool,
@@ -525,6 +559,10 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +    pub attachment_feedback_loop_layout: bool,
 +    pub rasterization_order_attachment_access: bool,
 +}
++
++/// Reflection-typed immutable dummy null-descriptor key (18 image variants: 6 dims x 3 numeric types).
++pub(crate) const TYPED_NULL_IMAGE_SLOTS: usize = 18;
++pub(crate) const TYPED_NULL_BUFFER_BYTES: u64 = 64 * 1024;
 +
 +/// How fragment `[[color(n)]]` programmable-blending reads are lowered on this device.
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,6 +585,7 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +        enabled_optional: OptionalCaps,
 +        attachment_read_mode: AttachmentReadMode,
 +        use_dummy_null_descriptors: bool,
++        use_robust_image_access_fallback: bool,
 +    },
 +    Refused {
 +        missing_mandatory: Vec<&'static str>,
@@ -563,6 +602,8 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +                logic_op: false,
 +                dual_src_blend: false,
 +                null_descriptor: false,
++                robust_image_access2: false,
++                robust_image_access: true,
 +                shader_output_viewport_index: false,
 +                shader_output_layer: false,
 +                shader_tessellation_and_geometry_point_size: false,
@@ -575,6 +616,8 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +                logic_op: true,
 +                dual_src_blend: true,
 +                null_descriptor: true,
++                robust_image_access2: true,
++                robust_image_access: true,
 +                shader_output_viewport_index: true,
 +                shader_output_layer: true,
 +                shader_tessellation_and_geometry_point_size: true,
@@ -592,6 +635,8 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +            logic_op: self.logic_op && reported.logic_op,
 +            dual_src_blend: self.dual_src_blend && reported.dual_src_blend,
 +            null_descriptor: self.null_descriptor && reported.null_descriptor,
++            robust_image_access2: self.robust_image_access2 && reported.robust_image_access2,
++            robust_image_access: self.robust_image_access && reported.robust_image_access,
 +            shader_output_viewport_index: self.shader_output_viewport_index
 +                && reported.shader_output_viewport_index,
 +            shader_output_layer: self.shader_output_layer && reported.shader_output_layer,
@@ -672,6 +717,8 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +        logic_op: true,
 +        dual_src_blend: true,
 +        null_descriptor: true,
++        robust_image_access2: true,
++        robust_image_access: true,
 +        shader_output_viewport_index: true,
 +        shader_output_layer: true,
 +        shader_tessellation_and_geometry_point_size: true,
@@ -682,10 +729,14 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +    let enabled_optional = requested.intersect(reported_optional);
 +    let attachment_read_mode = select_attachment_read_mode(driver_id, enabled_optional);
 +    let use_dummy_null_descriptors = !enabled_optional.null_descriptor;
++    // Prevent Pixel 9 Pro Mali-G715 v1.r54p3 shader compiler SIGSEGV (wgpu#10290).
++    let use_robust_image_access_fallback =
++        !enabled_optional.robust_image_access2 && enabled_optional.robust_image_access;
 +    DeviceFloorDecision::Accepted {
 +        enabled_optional,
 +        attachment_read_mode,
 +        use_dummy_null_descriptors,
++        use_robust_image_access_fallback,
 +    }
 +}
 +
@@ -708,11 +759,14 @@ index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4
 +                enabled_optional,
 +                attachment_read_mode,
 +                use_dummy_null_descriptors,
++                use_robust_image_access_fallback,
 +            } => {
 +                assert!(!enabled_optional.logic_op);
 +                assert!(!enabled_optional.dual_src_blend);
 +                assert!(!enabled_optional.null_descriptor);
 +                assert!(use_dummy_null_descriptors);
++                assert!(use_robust_image_access_fallback);
++                assert_eq!(TYPED_NULL_IMAGE_SLOTS, 18);
 +                assert_eq!(attachment_read_mode, AttachmentReadMode::TextureCopyFallback);
 +            }
 +            DeviceFloorDecision::Refused { missing_mandatory } => {
@@ -726,15 +780,16 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..f1b8c32a9910e6d247f14c81e53c01297a8be41d
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,168 @@
 +//! Decoupled content-addressed SPIR-V translation cache & crash-safe incremental `VkPipelineCache`
-+//! persistence (Tracks E.1 & G.3, adapted from `larpcity/larp` v1.2.1).
++//! persistence (Tracks E.1 & G.3, adapted from `larpcity/larp` v1.3.0).
 +//!
 +//! - `cache/spirv/<metal_hash>_v<translator_ver>_r<replacement_hash>.spv`: updating a single
 +//!   shader replacement invalidates ONLY that hash, keeping >99% of other pipelines valid.
-+//! - `cache/pso/<vendor_id>_<driver_version>.bin`: debounced atomic flush every 16 new pipelines
-+//!   or 5 seconds idle (plus `SIGTERM` clean exit) via `write(tmp) -> fsync -> rename -> fsync(dir)`
-+//!   so simulated `SIGKILL` mid-write can never leave a corrupted PSO blob on disk.
++//! - `cache/pso/<vendor_id>_<driver_version>.bin`: 32-byte integrity-checked blob header
++//!   (`magic[8] + payload_len[8] + tag[16]`), `Found::Damaged` auto-purge on truncated/corrupt
++//!   writes, debounced atomic flush every 16 new pipelines or 5 seconds idle via
++//!   `write(tmp) -> fsync -> rename -> fsync(dir)`.
 +
 +use std::fs::{self, File, OpenOptions};
 +use std::io::{self, Write};
@@ -744,6 +799,55 @@ index 0000000000000000000000000000000000000000..f1b8c32a9910e6d247f14c81e53c0129
 +
 +pub(crate) const FLUSH_PIPELINE_THRESHOLD: u64 = 16;
 +pub(crate) const FLUSH_IDLE_WINDOW: Duration = Duration::from_secs(5);
++pub(crate) const PSO_BLOB_HEADER_LEN: usize = 32;
++pub(crate) const PSO_BLOB_MAGIC: [u8; 8] = *b"IDPSO130";
++
++/// Result of loading an integrity-framed PSO cache blob (`larpcity/larp` v1.3.0 pattern).
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Found {
++    Valid(Vec<u8>),
++    Damaged,
++    Missing,
++}
++
++fn blob_tag16(payload: &[u8]) -> [u8; 16] {
++    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
++    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
++    for &b in payload {
++        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
++        h2 = (h2 ^ u64::from(b).wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(7);
++    }
++    let mut tag = [0u8; 16];
++    tag[..8].copy_from_slice(&h1.to_le_bytes());
++    tag[8..].copy_from_slice(&h2.to_le_bytes());
++    tag
++}
++
++pub(crate) fn frame_pso_blob(payload: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(PSO_BLOB_HEADER_LEN + payload.len());
++    out.extend_from_slice(&PSO_BLOB_MAGIC);
++    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
++    out.extend_from_slice(&blob_tag16(payload));
++    out.extend_from_slice(payload);
++    out
++}
++
++pub(crate) fn load_pso_blob_or_purge(path: &Path) -> Found {
++    let Ok(raw) = fs::read(path) else {
++        return Found::Missing;
++    };
++    if raw.len() < PSO_BLOB_HEADER_LEN || raw[..8] != PSO_BLOB_MAGIC {
++        let _ = fs::remove_file(path);
++        return Found::Damaged;
++    }
++    let len = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
++    let payload = &raw[PSO_BLOB_HEADER_LEN..];
++    if payload.len() != len || raw[16..32] != blob_tag16(payload) {
++        let _ = fs::remove_file(path);
++        return Found::Damaged;
++    }
++    Found::Valid(payload.to_vec())
++}
 +
 +/// Content-addressed key for an individual translated SPIR-V shader.
 +#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -4,8 +4,10 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,8 +21,11 @@ bool g_affinity_auto = true;
 bool g_low_ram = false;
 bool g_stat_cache = true;
 CpuTopology g_topo{};
+std::atomic<uint64_t> g_prewarm_bytes{0};
 
 constexpr int kMaxTrackedCpus = 64;
+constexpr uint64_t kPrewarmCapLowRam = 128ull << 20;   // 128 MiB cap on <= 10 GiB phones
+constexpr uint64_t kPrewarmCapStdRam = 256ull << 20;   // 256 MiB cap on 12-16+ GiB phones
 
 long read_sysfs_long(const char* path) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -61,8 +66,12 @@ void detect_topology() {
     if (min_score == 0 || score < min_score) min_score = score;
   }
 
-  // Heterogeneous if top core capacity/freq exceeds bottom core by >= 15%.
-  if (max_score > 0 && min_score > 0 && (max_score * 100) >= (min_score * 115)) {
+  // All-Big SoC guard (Dimensity 9300/9400, Snapdragon 8 Elite): if the slowest core
+  // has >= 80% capacity of the fastest core, keep affinity unpinned so Android EAS balances thermals.
+  if (max_score > 0 && min_score > 0 && (min_score * 100) >= (max_score * 80)) {
+    g_topo.is_all_big_soc = true;
+    g_topo.heterogeneous = false;
+  } else if (max_score > 0 && min_score > 0 && (max_score * 100) >= (min_score * 115)) {
     g_topo.heterogeneous = true;
     // Partition into Performance (Prime + Big, >= 70% of max) and Efficiency (Little).
     const long perf_threshold = (max_score * 70) / 100;
@@ -192,9 +201,25 @@ void apply_for_path(const char* guest_path) {
   setpriority(PRIO_PROCESS, 0, 0);
 }
 
+static bool reserve_prewarm_budget(uint64_t bytes) {
+  if (bytes == 0) return false;
+  const uint64_t cap = g_low_ram ? kPrewarmCapLowRam : kPrewarmCapStdRam;
+  uint64_t cur = g_prewarm_bytes.load(std::memory_order_relaxed);
+  while (cur < cap && bytes <= cap - cur) {
+    if (g_prewarm_bytes.compare_exchange_weak(cur, cur + bytes, std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void prewarm_if_icon_cache(int fd, const char* host_path) {
   if (fd < 0 || !g_stat_cache || !path_matches_icon_or_wallpaper(host_path)) return;
-  posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || st.st_size <= 0) return;
+  if (reserve_prewarm_budget(static_cast<uint64_t>(st.st_size))) {
+    posix_fadvise(fd, 0, st.st_size, POSIX_FADV_WILLNEED);
+  }
 }
 
 void prewarm_mmap_if_icon_cache(int fd, void* addr, uint64_t len) {
@@ -205,7 +230,7 @@ void prewarm_mmap_if_icon_cache(int fd, void* addr, uint64_t len) {
   ssize_t n = readlink(proc_path, target, sizeof target - 1);
   if (n <= 0) return;
   target[n] = '\0';
-  if (path_matches_icon_or_wallpaper(target)) {
+  if (path_matches_icon_or_wallpaper(target) && reserve_prewarm_budget(len)) {
     madvise(addr, static_cast<size_t>(len), MADV_WILLNEED);
   }
 }

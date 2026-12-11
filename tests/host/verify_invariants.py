@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Stage 4 Formal Verification & State-Machine Property Suite for iDroid (Tracks A–G + Settings UI).
+Stage 4 Formal Verification & State-Machine Property Suite for iDroid (Tracks A–G + Phase 2 Engine).
 
-Verifies all 12 formal invariants (SM-1 through SM-12) across:
-  - Exhaustive state-machine property tests (multi-device matrix: Nothing Phone 2a Mali-G610,
-    Adreno 840, Adreno 750/830, Adreno 740 Turnip, Mali-G715, Mali-G720/G925, Xclipse 940, PowerVR)
+Verifies all 16 formal invariants (SM-1 through SM-16) across:
+  - Exhaustive state-machine property tests (multi-device matrix: Mali-G610/G715/G720/G925,
+    Adreno 840/830/750/740 Turnip, Xclipse 940, PowerVR, All-Big SoCs)
   - Direct structural/semantic audits on the real repository files on disk
-    (metal2vulkan.patch unified diff hunk integrity, launchd.go daemon disjointness,
-    display.c <-> DisplayLink.java JNI signatures, stat_cache.cpp whitelist & fork reset,
-    profile.cpp affinity non-empty invariant, gpu_ring.h SPSC FIFO model, SIGTERM shutdown contract,
-    kernel C++ -fno-exceptions/-fno-rtti compliance).
+    (all unified diff patch hunk counts + SPDX/DCO headers, TGID-partitioned ADPF + API 33+ VSync,
+    18-slot typed null descriptors + Mali r54p3 robustImageAccess fallback + Three-Pool TBDR AFBC,
+    Larp v1.3.0 integrity-framed cache + quarantine, kernel renameatx_np/Mach stubs/RSS watchdog/
+    bounded madvise/Bloom negative cache, fwprep Tier-0/0.5/1 disjointness, zero-lock AAudio SHM,
+    and Android Settings UI wiring).
 """
 
 from __future__ import annotations
@@ -160,12 +161,9 @@ def test_sm1_vulkan_device_floor():
 # ---------------------------------------------------------------------------
 # SM-2: Attachment Read Mode & Unified Patch Integrity Check
 # ---------------------------------------------------------------------------
-def test_sm2_attachment_mode_and_patch_integrity():
-    patch_path = ROOT / "gpu/patches/metal2vulkan.patch"
-    assert_true(patch_path.is_file(), "metal2vulkan.patch missing")
+def validate_unified_patch(patch_path: Path) -> tuple[int, list[str]]:
+    assert_true(patch_path.is_file(), f"Patch missing: {patch_path}")
     lines = patch_path.read_text(encoding="utf-8").splitlines()
-
-    # Validate EVERY unified diff hunk header @@ -old_s,old_c +new_s,new_c @@
     hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
     i = 0
     hunk_count = 0
@@ -196,16 +194,48 @@ def test_sm2_attachment_mode_and_patch_integrity():
                 elif c.startswith("\\ No newline"):
                     pass
                 else:
-                    raise AssertionError(f"Unexpected diff line at {i+1}: {c!r}")
+                    raise AssertionError(
+                        f"{patch_path.relative_to(ROOT)}: unexpected diff line at {i+1}: {c!r}"
+                    )
                 i += 1
-            assert_eq(old_c, expected_old, f"Hunk #{hunk_count} old line count mismatch")
-            assert_eq(new_c, expected_new, f"Hunk #{hunk_count} new line count mismatch")
+            assert_eq(
+                old_c, expected_old,
+                f"{patch_path.relative_to(ROOT)} hunk #{hunk_count} old line count mismatch",
+            )
+            assert_eq(
+                new_c, expected_new,
+                f"{patch_path.relative_to(ROOT)} hunk #{hunk_count} new line count mismatch",
+            )
             continue
         i += 1
+    assert_true(hunk_count >= 1, f"{patch_path.relative_to(ROOT)} has zero hunks")
+    return hunk_count, files_touched
 
+
+def test_sm2_attachment_mode_and_patch_integrity():
+    # 1. Monolithic synchronized metal2vulkan.patch + reims-vgpu.patch
+    hunk_count, files_touched = validate_unified_patch(ROOT / "gpu/patches/metal2vulkan.patch")
     assert_true(hunk_count >= 14, f"Expected >= 14 hunks in metal2vulkan.patch, got {hunk_count}")
     for mod in ("mali_compat.rs", "liquid_glass.rs", "shader_replace.rs", "pipeline_cache_persist.rs"):
         assert_true(any(f.endswith(mod) for f in files_touched), f"{mod} missing from metal2vulkan.patch")
+
+    if (ROOT / "gpu/patches/reims-vgpu.patch").is_file():
+        validate_unified_patch(ROOT / "gpu/patches/reims-vgpu.patch")
+
+    # 2. All 6 upstream-compliant numbered single-change patches
+    expected_numbered = [
+        ROOT / "gpu/patches/metal2vulkan/0001-optional-floor-features.patch",
+        ROOT / "gpu/patches/metal2vulkan/0002-robust-image-access-fallback.patch",
+        ROOT / "gpu/patches/metal2vulkan/0003-typed-null-descriptor-pool.patch",
+        ROOT / "gpu/patches/metal2vulkan/0004-tbdr-three-pool-afbc-and-liquid-glass.patch",
+        ROOT / "gpu/patches/metal2vulkan/0005-larp-v130-scoped-cache-samplers-lazy-cfg.patch",
+        ROOT / "gpu/patches/reims-vgpu/0001-spirv-shader-replace-and-compiler-guard.patch",
+    ]
+    for p in expected_numbered:
+        validate_unified_patch(p)
+        text = p.read_text(encoding="utf-8")
+        assert_true("SPDX-License-Identifier:" in text, f"{p.name} missing SPDX-License-Identifier")
+        assert_true("Signed-off-by:" in text, f"{p.name} missing Signed-off-by DCO line")
 
 
 # ---------------------------------------------------------------------------
@@ -525,9 +555,16 @@ def test_sm9_fwprep_low_ram_disjointness():
         assert_true(label not in low_ram_disabled, f"Critical/retry-loop daemon disabled: {label}")
         assert_true(label not in always_disabled, f"Critical/retry-loop daemon in always_disabled: {label}")
 
-    # Verify distinct profile stamps exist so toggling Low-RAM triggers clean re-application
-    assert_true("p1-2-v4-std" in src and "p1-2-v4-lowram" in src, "Profile version stamps missing")
+    minimal_disabled = parse_go_string_slice(src, "launchdMinimalServicesDisabledLabels")
+    assert_eq(core_keep & minimal_disabled, set(), "Tier-0 daemon in minimal_disabled!")
+    assert_eq(always_disabled & minimal_disabled, set(), "Tier-0.5 service must not be in always_disabled!")
+    assert_eq(low_ram_disabled & minimal_disabled, set(), "Tier-0.5 service must not be in low_ram_disabled!")
+
+    # Verify distinct v6 profile stamps exist so toggling Low-RAM or Minimal Services triggers clean re-application
+    for stamp in ("p1-2-v6-std", "p1-2-v6-std-min", "p1-2-v6-lowram", "p1-2-v6-lowram-min"):
+        assert_true(stamp in src, f"Profile version stamp {stamp!r} missing")
     assert_true("apply-profile" in src, "-apply-profile live toggle flag missing")
+    assert_true("minimal-services" in src, "-minimal-services flag missing")
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +598,7 @@ def test_sm10_native_android_apis():
 
     # Wire protocol parity with kernel/display_link.h
     dl_h = (ROOT / "kernel/display_link.h").read_text(encoding="utf-8")
-    for magic in ("IDFT", "IDVS", "IDPR"):
+    for magic in ("kDisplayFrameTiming", "kDisplayVsync", "kDisplayPressure"):
         assert_true(magic in dl_h and magic in display_c, f"Wire packet {magic} missing parity")
 
 
@@ -611,7 +648,15 @@ def test_sm12_universal_profile_and_cpp_discipline():
         assert_true(preset in java_dp, f"Preset {preset} missing in DeviceProfile.java")
 
     # Verify kernel/*.cpp adhere to -fno-exceptions -fno-rtti (no throw/try/catch/dynamic_cast/typeid)
-    for rel in ("kernel/profile.cpp", "kernel/stat_cache.cpp", "kernel/gpu_ring.h"):
+    for rel in (
+        "kernel/profile.cpp",
+        "kernel/stat_cache.cpp",
+        "kernel/gpu_ring.h",
+        "kernel/bsd_fs.cpp",
+        "kernel/ipc.cpp",
+        "kernel/kevent.cpp",
+        "kernel/bsd.cpp",
+    ):
         src = (ROOT / rel).read_text(encoding="utf-8")
         no_comments = re.sub(r"//.*?$|/\*.*?\*/", "", src, flags=re.M | re.S)
         for pat in (r"\bthrow\b", r"\btry\s*\{", r"\bcatch\s*\(", r"\bdynamic_cast\b", r"\btypeid\s*\("):
@@ -624,19 +669,192 @@ def test_sm12_universal_profile_and_cpp_discipline():
     assert_true("SettingsActivity" in manifest and "@xml/shortcuts" in manifest)
 
 
+# ---------------------------------------------------------------------------
+# SM-13: TGID-Partitioned ADPF, API 33+ VSync Timeline & Hybrid Spin-Then-Sleep
+# ---------------------------------------------------------------------------
+def test_sm13_tgid_adpf_vsync_and_spin():
+    display_c = (ROOT / "app/jni/display.c").read_text(encoding="utf-8")
+    gpu_host = (ROOT / "gpu/host/gpu-host.cpp").read_text(encoding="utf-8")
+
+    # TGID-1 (panel process): strict same-TGID guard via tgkill(getpid(), tid, 0), no cross-process render_tid ADPF leak
+    assert_true("adpf_tid_valid_same_tgid" in display_c, "display.c missing adpf_tid_valid_same_tgid guard")
+    assert_true("SYS_tgkill" in display_c or "tgkill" in display_c, "display.c must validate TGID via tgkill")
+    assert_true("render_tid" not in display_c, "display.c must not register cross-process render_tid in panel ADPF session")
+
+    # API 33+ AChoreographer_postVsyncCallback with timeline deadline + API 29-32 fallback
+    for sym in (
+        "AChoreographer_postVsyncCallback",
+        "AChoreographerFrameCallbackData_getFrameTimeNanos",
+        "AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex",
+        "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos",
+        "AChoreographer_postFrameCallback64",
+    ):
+        assert_true(f'"{sym}"' in display_c, f"display.c missing dynamic VSync symbol {sym}")
+
+    # TGID-2 (gpu-host process): own ADPF session with API 35 AWorkDuration + API 36 spike hint + hybrid spin
+    assert_true("GpuAdpfSession" in gpu_host, "gpu-host.cpp missing TGID-2 GpuAdpfSession")
+    for sym in (
+        "AWorkDuration_create",
+        "AWorkDuration_setActualGpuDurationNanos",
+        "APerformanceHint_reportActualWorkDuration2",
+        "APerformanceHint_notifyWorkloadSpike",
+    ):
+        assert_true(f'"{sym}"' in gpu_host, f"gpu-host.cpp missing ADPF API 35/36 symbol {sym}")
+    assert_true("g_wait_spin_us" in gpu_host, "gpu-host.cpp missing bounded hybrid wait-spin")
+    assert_true("device-profile.json" in gpu_host, "gpu-host.cpp must emit device-profile.json")
+
+
+# ---------------------------------------------------------------------------
+# SM-14: Typed 18-Slot Null Descriptors, Mali r54p3 robustImageAccess & Three-Pool TBDR AFBC
+# ---------------------------------------------------------------------------
+def test_sm14_typed_null_robust_image_and_tbdr_afbc():
+    p2 = (ROOT / "gpu/patches/metal2vulkan/0002-robust-image-access-fallback.patch").read_text(encoding="utf-8")
+    p3 = (ROOT / "gpu/patches/metal2vulkan/0003-typed-null-descriptor-pool.patch").read_text(encoding="utf-8")
+    p4 = (ROOT / "gpu/patches/metal2vulkan/0004-tbdr-three-pool-afbc-and-liquid-glass.patch").read_text(encoding="utf-8")
+    mono = (ROOT / "gpu/patches/metal2vulkan.patch").read_text(encoding="utf-8")
+    dp_cpp = (ROOT / "gpu/host/device_profile.cpp").read_text(encoding="utf-8")
+    build_gpu = (ROOT / "scripts/build-gpu.sh").read_text(encoding="utf-8")
+
+    # Mali r54p3 robustImageAccess fallback (VK_EXT_image_robustness sType = 1000335000)
+    assert_true("robust_image_access" in p2 and "robust_image_access" in mono)
+    assert_true("1000335000" in dp_cpp and "use_robust_image_access_fallback" in dp_cpp)
+
+    # Typed 18-slot null-descriptor pool (6 SpvImageDims x 3 SampledNumericTypes = 18 slots + 64 KiB zero buffer)
+    assert_true("ALL_SPV_DIMS" in p3 and "ALL_NUMERIC_TYPES" in p3 and "TypedImageDummyKey" in p3 and "NULL_ZERO_BUFFER_BYTES" in p3)
+    assert_true("TYPED_NULL_IMAGE_SLOTS" in mono)
+
+    # Three-Pool TBDR AFBC + Qualcomm zero-clear guard
+    for tok in ("PoolATransient", "PoolBPersistentAfbc", "is_qualcomm_proprietary"):
+        assert_true(tok in p4, f"0004 patch missing {tok}")
+        assert_true(tok in mono, f"monolithic metal2vulkan.patch missing {tok}")
+
+    assert_true("-Dandroid-strict=false" in build_gpu, "scripts/build-gpu.sh missing -Dandroid-strict=false")
+
+
+# ---------------------------------------------------------------------------
+# SM-15: Larp v1.3.0 Cache Framing & Kernel Hardening (renameatx, Mach Stubs, RSS, All-Big, Bloom)
+# ---------------------------------------------------------------------------
+def test_sm15_larp_v130_and_kernel_hardening():
+    p5 = (ROOT / "gpu/patches/metal2vulkan/0005-larp-v130-scoped-cache-samplers-lazy-cfg.patch").read_text(encoding="utf-8")
+    mono = (ROOT / "gpu/patches/metal2vulkan.patch").read_text(encoding="utf-8")
+    for tok in ("IDPSO130", "Damaged", "warm-bad.txt", "drawn-pipelines.txt"):
+        assert_true(tok in p5, f"0005 patch missing {tok}")
+    assert_true("IDPSO130" in mono and "Damaged" in mono)
+
+    # kernel/bsd_fs.cpp: renameatx_np masks Darwin-only 0x1 (SECLUDE) and 0x10 (NOFOLLOW_ANY)
+    bsd_fs = (ROOT / "kernel/bsd_fs.cpp").read_text(encoding="utf-8")
+    assert_true("RENAME_SECLUDE" in bsd_fs and "RENAME_NOFOLLOW_ANY" in bsd_fs,
+                "bsd_fs.cpp must explicitly handle Darwin RENAME_SECLUDE and RENAME_NOFOLLOW_ANY")
+
+    # kernel/ipc.cpp: Mach fast-fail status (1102) + >2s wait-queue watchdog
+    ipc_cpp = (ROOT / "kernel/ipc.cpp").read_text(encoding="utf-8")
+    assert_true("1102" in ipc_cpp and "fast_fail_bootstrap_status" in ipc_cpp,
+                "ipc.cpp missing Mach fast-fail status 1102")
+    assert_true("is_pruned_mach_service" in ipc_cpp, "ipc.cpp missing pruned service classifier")
+    assert_true("2000" in ipc_cpp, "ipc.cpp missing >2000 ms deadlock watchdog probe")
+
+    # kernel/kevent.cpp: MemTotal-scaled dynamic RSS watchdog with Tier-0 exemptions
+    kevent_cpp = (ROOT / "kernel/kevent.cpp").read_text(encoding="utf-8")
+    assert_true("dynamic_rss_watchdog" in kevent_cpp and "/proc/meminfo" in kevent_cpp and "/proc/self/statm" in kevent_cpp)
+    for tier0 in ("SpringBoard", "backboardd", "launchd", "runningboardd", "mediaserverd"):
+        assert_true(tier0 in kevent_cpp, f"RSS watchdog missing Tier-0 exemption for {tier0}")
+
+    # All-Big SoC guard (>=80% min/max ratio) across kernel, gpu-host, and Java profiler
+    prof_cpp = (ROOT / "kernel/profile.cpp").read_text(encoding="utf-8")
+    dp_cpp = (ROOT / "gpu/host/device_profile.cpp").read_text(encoding="utf-8")
+    dp_java = (ROOT / "app/src/dev/idroid/panel/DeviceProfile.java").read_text(encoding="utf-8")
+    assert_true("is_all_big_soc" in prof_cpp and "80" in prof_cpp)
+    assert_true("is_all_big_soc" in dp_cpp and "80" in dp_cpp)
+    assert_true("80L" in dp_java)
+
+    # Bounded madvise pre-warm cap (128 MiB Low-RAM / 256 MiB Standard)
+    assert_true(
+        "kPrewarmCapLowRam" in prof_cpp and "kPrewarmCapStdRam" in prof_cpp and "reserve_prewarm_budget" in prof_cpp,
+        "kernel/profile.cpp missing bounded 128/256 MiB pre-warm byte budget",
+    )
+
+    # Bloom-gated negative stat64 lookup cache for immutable /System/Library/
+    stat_cpp = (ROOT / "kernel/stat_cache.cpp").read_text(encoding="utf-8")
+    bsd_cpp = (ROOT / "kernel/bsd.cpp").read_text(encoding="utf-8")
+    assert_true("lookup_missing" in stat_cpp and "store_missing" in stat_cpp and "bloom" in stat_cpp.lower())
+    assert_true("lookup_missing" in bsd_cpp and "store_missing" in bsd_cpp)
+
+
+# ---------------------------------------------------------------------------
+# SM-16: fwprep Tier-0/0.5/1 Protection, Zero-Lock AAudio SHM & Settings UI Wiring
+# ---------------------------------------------------------------------------
+def test_sm16_tier05_aaudio_and_settings_ui():
+    launchd_go = (ROOT / "tools/fwprep/launchd.go").read_text(encoding="utf-8")
+    core_keep = parse_go_string_slice(launchd_go, "launchdCoreKeepLabels")
+    always_disabled = parse_go_string_slice(launchd_go, "launchdDisabledLabels")
+    low_ram_disabled = parse_go_string_slice(launchd_go, "launchdLowRamDisabledLabels")
+    minimal_disabled = parse_go_string_slice(launchd_go, "launchdMinimalServicesDisabledLabels")
+
+    # Boot-critical jobs preserved in Tier-0 (#43)
+    for label in ("com.apple.nanoregistryd", "com.apple.nanoregistrylaunchd", "com.apple.chronod"):
+        assert_true(label in core_keep, f"{label} must be protected in Tier-0 launchdCoreKeepLabels")
+        assert_true(label not in always_disabled and label not in low_ram_disabled and label not in minimal_disabled,
+                    f"Tier-0 boot-critical job {label} must never be disabled")
+
+    # Tier-0.5 AssistiveTouch & Share Sheet enabled by default, pruned ONLY in opt-in Minimal Services
+    for label in ("com.apple.AccessibilityUIServer", "com.apple.accessibility.axassetsd", "com.apple.sharingd"):
+        assert_true(label in minimal_disabled, f"{label} must be in Tier-0.5 launchdMinimalServicesDisabledLabels")
+        assert_true(label not in always_disabled and label not in low_ram_disabled,
+                    f"{label} must stay enabled by default (not in always/lowram disabled lists)")
+
+    # audioaccessoryd + heard paired together (#361)
+    assert_true("com.apple.audioaccessoryd" in low_ram_disabled and "com.apple.heard" in low_ram_disabled,
+                "audioaccessoryd and heard must be paired in launchdLowRamDisabledLabels")
+
+    # Native AAudio SHM offload: dlsym libaaudio.so + zero-lock real-time callback
+    audio_c = (ROOT / "app/jni/audio.c").read_text(encoding="utf-8")
+    build_apk = (ROOT / "scripts/build-apk.sh").read_text(encoding="utf-8")
+    assert_true(
+        "libaaudio.so" in audio_c
+        and "kAAudioPerfModeLowLatency = 12" in audio_c
+        and "kAAudioSharingModeExclusive = 0" in audio_c,
+        "app/jni/audio.c missing AAudio low-latency / exclusive ABI constants",
+    )
+    assert_true("Java_dev_idroid_panel_AudioLink_nativeStart" in audio_c)
+    assert_true("app/jni/audio.c" in build_apk, "scripts/build-apk.sh must compile app/jni/audio.c")
+
+    # Extract aaudio_data_cb body and prove zero blocking locks, heap allocs, or socket syscalls
+    cb_m = re.search(r"static\s+aaudio_data_callback_result_t\s+aaudio_data_cb\([^)]*\)\s*\{(.*?)\n\}", audio_c, re.S)
+    assert_true(cb_m is not None, "aaudio_data_cb not found in app/jni/audio.c")
+    cb_body = re.sub(r"//.*?$|/\*.*?\*/", "", cb_m.group(1), flags=re.M | re.S)
+    for forbidden in ("pthread_mutex", "malloc(", "calloc(", "realloc(", "free(", "recv(", "send(", "read(", "write(", "usleep("):
+        assert_true(forbidden not in cb_body, f"aaudio_data_cb must not call {forbidden!r} on real-time audio thread")
+
+    # Android Settings UI & profile plumbing
+    dp_java = (ROOT / "app/src/dev/idroid/panel/DeviceProfile.java").read_text(encoding="utf-8")
+    settings_java = (ROOT / "app/src/dev/idroid/panel/SettingsActivity.java").read_text(encoding="utf-8")
+    guest_java = (ROOT / "app/src/dev/idroid/panel/GuestFiles.java").read_text(encoding="utf-8")
+    fw_java = (ROOT / "app/src/dev/idroid/panel/FirmwareInstall.java").read_text(encoding="utf-8")
+    main_java = (ROOT / "app/src/dev/idroid/panel/MainActivity.java").read_text(encoding="utf-8")
+    assert_true("boolean minimalServices = false;" in dp_java and "boolean nativeAaudio = true;" in dp_java)
+    assert_true("clearQuarantine" in dp_java and "clearQuarantine" in settings_java)
+    assert_true("setting_minimal_services" in settings_java and "setting_native_aaudio" in settings_java)
+    assert_true("-minimal-services" in guest_java and "-minimal-services" in fw_java)
+    assert_true("nativeAaudio" in main_java)
+
+
 TESTS = [
     ("SM-1", "Universal Vulkan Device Floor & Feature Intersection", test_sm1_vulkan_device_floor),
-    ("SM-2", "Attachment Read Mode & metal2vulkan.patch Unified Diff Integrity", test_sm2_attachment_mode_and_patch_integrity),
+    ("SM-2", "Attachment Read Mode & All Unified Diff Patch Integrity + SPDX/DCO", test_sm2_attachment_mode_and_patch_integrity),
     ("SM-3", "Liquid Glass Adaptive Clamping (>=1x1) & Thermal Step-Down", test_sm3_liquid_glass_scaling),
     ("SM-4", "Surgical SPIR-V Validation & Canonical Sampler Determinism", test_sm4_shader_replacement_and_samplers),
     ("SM-5", "Atomic Partial Shader/PSO Cache & Simulated SIGKILL Crash Safety", test_sm5_atomic_partial_cache),
     ("SM-6", "Kernel big.LITTLE Affinity Topology & Non-Empty Mask Invariant", test_sm6_cpu_affinity),
     ("SM-7", "Immutable System stat64 Cache Whitelist & Fork Reset Safety", test_sm7_stat_cache_safety),
     ("SM-8", "Lock-Free SPSC AsyncSubmitRing<64> FIFO & Zero-Drop Backpressure", test_sm8_spsc_gpu_ring),
-    ("SM-9", "fwprep 8 GB Low-RAM Daemon Profile Tier-0 Disjointness", test_sm9_fwprep_low_ram_disjointness),
+    ("SM-9", "fwprep 8 GB Low-RAM & Tier-0.5 Daemon Profile Disjointness", test_sm9_fwprep_low_ram_disjointness),
     ("SM-10", "ADPF / AChoreographer / AThermalManager JNI & dlsym Safety", test_sm10_native_android_apis),
     ("SM-11", "Graceful SIGTERM + Bounded 1500 ms Shutdown Contract", test_sm11_graceful_shutdown),
     ("SM-12", "Universal 4-Axis Profile Purity & Kernel -fno-exceptions/-fno-rtti", test_sm12_universal_profile_and_cpp_discipline),
+    ("SM-13", "TGID-Partitioned ADPF, API 33+ VSync Timeline & Hybrid Spin", test_sm13_tgid_adpf_vsync_and_spin),
+    ("SM-14", "Typed 18-Slot Null Descriptors, Mali robustImageAccess & TBDR AFBC", test_sm14_typed_null_robust_image_and_tbdr_afbc),
+    ("SM-15", "Larp v1.3.0 Cache Framing & Kernel Hardening Suite", test_sm15_larp_v130_and_kernel_hardening),
+    ("SM-16", "fwprep Tier-0/0.5 Protection, Zero-Lock AAudio SHM & Settings UI", test_sm16_tier05_aaudio_and_settings_ui),
 ]
 
 

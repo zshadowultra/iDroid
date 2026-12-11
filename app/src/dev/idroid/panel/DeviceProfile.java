@@ -143,6 +143,8 @@ final class DeviceProfile {
         boolean afbcEnabled = true;
         String thermalPolicy = THERMAL_BALANCED; // balanced | aggressive | off
         boolean lowRamMode = true;
+        boolean minimalServices = false;    // Tier-0.5 opt-in pruning (AssistiveTouch + Share Sheet)
+        boolean nativeAaudio = true;        // Low-latency native AAudio SHM audio offload
         boolean affinityAuto = true;
         boolean statCacheEnabled = true;
         boolean bootSettingsIcon = true;
@@ -164,6 +166,8 @@ final class DeviceProfile {
             c.afbcEnabled = afbcEnabled;
             c.thermalPolicy = thermalPolicy;
             c.lowRamMode = lowRamMode;
+            c.minimalServices = minimalServices;
+            c.nativeAaudio = nativeAaudio;
             c.affinityAuto = affinityAuto;
             c.statCacheEnabled = statCacheEnabled;
             c.bootSettingsIcon = bootSettingsIcon;
@@ -251,6 +255,10 @@ final class DeviceProfile {
         cfg.thermalPolicy = THERMAL_BALANCED;
         cfg.turnipLoader = hw.isAdreno740;
         cfg.lowRamMode = hw.ramTier == RamTier.TIGHT_8GB;
+        cfg.minimalServices = false;
+        cfg.nativeAaudio = true;
+        cfg.minimalServices = false;
+        cfg.nativeAaudio = true;
 
         if (hw.gpuTier == GpuTier.TIER_3_FLAGSHIP && hw.ramTier != RamTier.TIGHT_8GB) {
             cfg.glassScale = 1.0f;
@@ -397,6 +405,8 @@ final class DeviceProfile {
         cfg.afbcEnabled = sp.getBoolean("afbc_enabled", def.afbcEnabled);
         cfg.thermalPolicy = sp.getString("thermal_policy", def.thermalPolicy);
         cfg.lowRamMode = sp.getBoolean("low_ram_mode", def.lowRamMode);
+        cfg.minimalServices = sp.getBoolean("minimal_services", def.minimalServices);
+        cfg.nativeAaudio = sp.getBoolean("native_aaudio", def.nativeAaudio);
         cfg.affinityAuto = sp.getBoolean("affinity_auto", def.affinityAuto);
         cfg.statCacheEnabled = sp.getBoolean("stat_cache_enabled", def.statCacheEnabled);
         cfg.bootSettingsIcon = sp.getBoolean("boot_settings_icon", true);
@@ -421,6 +431,8 @@ final class DeviceProfile {
                 .putBoolean("afbc_enabled", cfg.afbcEnabled)
                 .putString("thermal_policy", cfg.thermalPolicy)
                 .putBoolean("low_ram_mode", cfg.lowRamMode)
+                .putBoolean("minimal_services", cfg.minimalServices)
+                .putBoolean("native_aaudio", cfg.nativeAaudio)
                 .putBoolean("affinity_auto", cfg.affinityAuto)
                 .putBoolean("stat_cache_enabled", cfg.statCacheEnabled)
                 .putBoolean("boot_settings_icon", cfg.bootSettingsIcon)
@@ -457,6 +469,61 @@ final class DeviceProfile {
         return freed;
     }
 
+    static File quarantineFile(Context c) {
+        return new File(gpuCacheDir(c), "warm-bad.txt");
+    }
+
+    static File drawnPipelinesFile(Context c) {
+        return new File(gpuCacheDir(c), "drawn-pipelines.txt");
+    }
+
+    static File deviceProfileJsonFile(Context c) {
+        return new File(gpuCacheDir(c), "device-profile.json");
+    }
+
+    static int warmBadCount(Context c) {
+        return countNonEmptyLines(quarantineFile(c));
+    }
+
+    static int drawnPipelinesCount(Context c) {
+        return countNonEmptyLines(drawnPipelinesFile(c));
+    }
+
+    static int clearQuarantine(Context c) {
+        File q = quarantineFile(c);
+        int count = countNonEmptyLines(q);
+        if (q.exists()) q.delete();
+        return count;
+    }
+
+    static String readDeviceProfileSummary(Context c) {
+        File f = deviceProfileJsonFile(c);
+        if (!f.exists() || f.length() == 0) return "";
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                sb.append(line).append('\n');
+                if (sb.length() > 4096) break;
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+        return sb.toString().trim();
+    }
+
+    private static int countNonEmptyLines(File f) {
+        if (f == null || !f.exists() || !f.isFile()) return 0;
+        int n = 0;
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                if (!line.trim().isEmpty()) n++;
+            }
+        } catch (Exception ignored) {
+            return 0;
+        }
+        return n;
+    }
+
     static String diagnosticReport(Context c) {
         HardwareInfo hw = probeHardware(c);
         Config cfg = load(c);
@@ -478,11 +545,19 @@ final class DeviceProfile {
                 .append(" | VSync: ").append(cfg.vsyncEnabled)
                 .append(" | ADPF: ").append(cfg.adpfEnabled)
                 .append(" | AFBC: ").append(cfg.afbcEnabled)
+                .append(" | NativeAAudio: ").append(cfg.nativeAaudio)
                 .append(" | Thermal: ").append(cfg.thermalPolicy).append("\n");
         sb.append("Kernel: Low-RAM=").append(cfg.lowRamMode)
+                .append(" | MinimalServices=").append(cfg.minimalServices)
                 .append(" | Affinity=").append(cfg.affinityAuto ? "auto" : "off")
                 .append(" | StatCache=").append(cfg.statCacheEnabled)
-                .append(" | ShaderCache=").append(Setup.bytes(cacheSizeBytes(c))).append("\n");
+                .append(" | ShaderCache=").append(Setup.bytes(cacheSizeBytes(c)))
+                .append(" | DrawnPipelines=").append(drawnPipelinesCount(c))
+                .append(" | Quarantined=").append(warmBadCount(c)).append("\n");
+        String vkProfile = readDeviceProfileSummary(c);
+        if (!vkProfile.isEmpty()) {
+            sb.append("\ngpu-host device-profile.json:\n").append(vkProfile).append("\n");
+        }
         return sb.toString();
     }
 
@@ -520,7 +595,9 @@ final class DeviceProfile {
             if (s > max) max = s;
             if (s < min) min = s;
         }
-        boolean hetero = max > 0 && min < Long.MAX_VALUE && (max * 100L) >= (min * 115L);
+        // All-Big SoC guard (e.g., Dimensity 9300/9400): if min_score >= 80% of max_score,
+        // treat the cluster as symmetric rather than pinning threads to a subset of cores.
+        boolean hetero = max > 0 && min < Long.MAX_VALUE && (min * 100L) < (max * 80L);
         int perf = 0, eff = 0;
         if (hetero) {
             long threshold = (max * 70L) / 100L;

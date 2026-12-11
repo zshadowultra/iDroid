@@ -1066,6 +1066,40 @@ uint32_t ready_port(uint32_t name, bool* bad) {
   return g->ports[e->port].head ? e->port : 0;
 }
 
+// Lightweight Mach fast-fail registry for explicitly pruned background daemons so
+// callers querying disabled telemetry/cloud/media-analysis endpoints receive immediate
+// BOOTSTRAP_UNKNOWN_SERVICE (1102) instead of stalling on a dead wait queue.
+constexpr uint32_t kBootstrapUnknownService = 1102u;
+
+bool is_pruned_mach_service(const char* label) {
+  if (!label || !label[0]) return false;
+  static const char* const kPruned[] = {
+      "com.apple.analyticsd",
+      "com.apple.cloudd",
+      "com.apple.bird",
+      "com.apple.photoanalysisd",
+      "com.apple.mediaanalysisd",
+      "com.apple.suggestd",
+      "com.apple.duetexpertd",
+      "com.apple.parsecd",
+      "com.apple.triald",
+      "com.apple.biomesyncd",
+      "com.apple.siriactionsd",
+      "com.apple.siriknowledged",
+      "com.apple.assistantd",
+      "com.apple.audioaccessoryd",
+      "com.apple.heard",
+  };
+  for (const char* p : kPruned) {
+    if (strcmp(label, p) == 0) return true;
+  }
+  return false;
+}
+
+uint32_t fast_fail_bootstrap_status(const char* label) {
+  return is_pruned_mach_service(label) ? kBootstrapUnknownService : 0u;
+}
+
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
                  uint32_t* out_size) {
   struct timespec deadline{};
@@ -1075,8 +1109,11 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
+  bool deadlock_logged = false;
   while (true) {
     uint32_t seq = 0;
+    uint32_t wait_port_id = 0;
+    int32_t wait_recv_task = -1;
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
     CopyoutMeta meta{};
@@ -1121,6 +1158,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         waitp_ptr = &waitp;
+        wait_port_id = e->port;
+        wait_recv_task = waitp.recv_task;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
@@ -1139,8 +1178,18 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    shm::wait(&waitp_ptr->seq, seq, left);
+    // Wait-queue deadlock watchdog: probe once at 2 s on indefinite waits so blocked
+    // Mach IPC peers (#117/#123) leave a clear diagnostic without altering timeout semantics.
+    constexpr int64_t kDeadlockProbeNs = 2000000000ll;
+    int64_t wait_slice = (timeout_ms < 0 && !deadlock_logged) ? kDeadlockProbeNs : left;
+    shm::wait(&waitp_ptr->seq, seq, wait_slice);
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+    if (timeout_ms < 0 && !deadlock_logged && waitp_ptr->seq.load(std::memory_order_relaxed) == seq &&
+        waitp_ptr->alive) {
+      deadlock_logged = true;
+      ILOG(kLoad, "ipc: mach wait >2s on port %u (pid %d, recv_task %d)",
+           wait_port_id, proc::self_pid(), wait_recv_task);
+    }
   }
 }
 

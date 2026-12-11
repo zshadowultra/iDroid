@@ -388,6 +388,75 @@ void wl_watchdog() {
   }
 }
 
+// Dynamic per-app RSS watchdog: prevents runaway WebKit/Metal guest processes from triggering
+// Android lmkd against SpringBoard or gpu-host. Reads ONLY /proc/self/statm (zero /proc scan),
+// scales ceiling from host MemTotal (1.0 GiB on <=10 GiB phones vs 1.6 GiB on 12-16+ GiB),
+// and strictly exempts core UI/session daemons (launchd, SpringBoard, backboardd, runningboardd).
+uint64_t host_rss_ceiling_bytes() {
+  static uint64_t cached_limit = 0;
+  if (cached_limit) return cached_limit;
+  uint64_t total_kb = 0;
+  int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      const char* p = strstr(buf, "MemTotal:");
+      if (p) total_kb = strtoull(p + 9, nullptr, 10);
+    }
+  }
+  const uint64_t total_mb = total_kb ? (total_kb / 1024ull) : 8192ull;
+  // <= 10 GiB (8 GB class) -> 1024 MiB ceiling; > 10 GiB (12-16+ GB class) -> 1638 MiB ceiling.
+  cached_limit = (total_mb <= 10240ull) ? (1024ull << 20) : (1638ull << 20);
+  return cached_limit;
+}
+
+bool is_rss_exempt_process() {
+  if (proc::self_pid() <= 1) return true;
+  int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return true;
+  char comm[32]{};
+  ssize_t n = read(fd, comm, sizeof comm - 1);
+  close(fd);
+  if (n <= 0) return true;
+  while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
+  return strcmp(comm, "SpringBoard") == 0 || strcmp(comm, "backboardd") == 0 ||
+         strcmp(comm, "launchd") == 0 || strcmp(comm, "runningboardd") == 0 ||
+         strcmp(comm, "mediaserverd") == 0;
+}
+
+uint8_t g_rss_ticks = 0;
+uint8_t g_rss_strikes = 0;
+void dynamic_rss_watchdog() {
+  if (++g_rss_ticks < 5) return;  // check once every 5 s
+  g_rss_ticks = 0;
+  if (is_rss_exempt_process()) return;
+  int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[96]{};
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return;
+  char* p = buf;
+  (void)strtoull(p, &p, 10);  // total program size
+  uint64_t resident_pages = strtoull(p, nullptr, 10);
+  const uint64_t page_sz = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  const uint64_t rss_bytes = resident_pages * (page_sz ? page_sz : 4096ull);
+  const uint64_t ceiling = host_rss_ceiling_bytes();
+  if (rss_bytes <= ceiling) {
+    g_rss_strikes = 0;
+    return;
+  }
+  if (++g_rss_strikes >= 2) {
+    logf("ikernel: rss watchdog terminating pid %d (%llu MiB > %llu MiB ceiling)",
+         proc::self_pid(), static_cast<unsigned long long>(rss_bytes >> 20),
+         static_cast<unsigned long long>(ceiling >> 20));
+    _exit(137);
+  }
+}
+
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   while (true) {
@@ -418,6 +487,7 @@ void* timer_main(void*) {
       uint64_t now = now_abs(), sec = ns_to_abs(1000000000ull);
       if (now >= watchdog_at) {
         wl_watchdog();
+        dynamic_rss_watchdog();
         watchdog_at = now_abs() + sec;
       }
       if (next == UINT64_MAX || next > watchdog_at) next = watchdog_at;

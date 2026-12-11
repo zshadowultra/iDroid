@@ -213,6 +213,12 @@ struct VkPhysicalDeviceRobustness2FeaturesEXT {
   VkBool32 nullDescriptor;
 };
 
+struct VkPhysicalDeviceImageRobustnessFeatures {
+  int32_t sType;
+  void* pNext;
+  VkBool32 robustImageAccess;
+};
+
 struct VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT {
   int32_t sType;
   void* pNext;
@@ -355,6 +361,7 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
       out.driver_version = props.driverVersion;
       out.api_version = props.apiVersion;
       out.device_name = props.deviceName;
+      memcpy(out.pipeline_cache_uuid, props.pipelineCacheUUID, sizeof(out.pipeline_cache_uuid));
       out.vulkan_1_1 = props.apiVersion >= kVkApi11;
       out.estimated_shader_cores = estimate_cores_from_name(out.device_name);
 
@@ -368,6 +375,7 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
       }
 
       const bool has_rob2 = exts.count("VK_EXT_robustness2") > 0;
+      const bool has_img_rob = exts.count("VK_EXT_image_robustness") > 0;
       const bool has_afl = exts.count("VK_EXT_attachment_feedback_loop_layout") > 0;
       const bool has_roaa = exts.count("VK_EXT_rasterization_order_attachment_access") > 0 ||
                             exts.count("VK_ARM_rasterization_order_attachment_access") > 0;
@@ -392,6 +400,10 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
         rob2.sType = 1000286000;
         if (has_rob2) { *tail = &rob2; tail = &rob2.pNext; }
 
+        VkPhysicalDeviceImageRobustnessFeatures img_rob{};
+        img_rob.sType = 1000335000;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES
+        if (props.apiVersion < kVkApi13 && has_img_rob) { *tail = &img_rob; tail = &img_rob.pNext; }
+
         VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afl{};
         afl.sType = 1000339000;
         if (has_afl) { *tail = &afl; tail = &afl.pNext; }
@@ -415,6 +427,9 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
         out.synchronization2 = (props.apiVersion >= kVkApi13 && f13.synchronization2 != 0) ||
                                exts.count("VK_KHR_synchronization2") > 0;
         out.null_descriptor = has_rob2 && rob2.nullDescriptor != 0;
+        out.robust_image_access2 = has_rob2 && rob2.robustImageAccess2 != 0;
+        out.robust_image_access = (props.apiVersion >= kVkApi13 && f13.robustImageAccess != 0) ||
+                                  (has_img_rob && img_rob.robustImageAccess != 0);
         out.attachment_feedback_loop_layout = has_afl && afl.attachmentFeedbackLoopLayout != 0;
         out.rasterization_order_attachment_access = has_roaa && roaa.rasterizationOrderColorAttachmentAccess != 0;
       } else if (get_feats) {
@@ -480,11 +495,20 @@ CpuTopology DeviceProfile::probe_cpu_topology() {
     return topo;
   }
 
-  topo.heterogeneous = true;
   std::vector<long> levels(distinct.begin(), distinct.end());  // sorted ascending
   const long min_score = levels.front();
   const long max_score = levels.back();
 
+  // All-Big SoC guard (e.g. Dimensity 9300/9400, Snapdragon 8 Elite): if the slowest core
+  // has >= 80% capacity of the fastest core, keep all cores unpinned so Android EAS balances thermals.
+  if (min_score * 100 >= max_score * 80) {
+    topo.is_all_big_soc = true;
+    topo.heterogeneous = false;
+    for (const auto& kv : scores) topo.big_cores.push_back(kv.first);
+    return topo;
+  }
+
+  topo.heterogeneous = true;
   if (levels.size() >= 3) {
     // 3-tier topology (e.g., 1+3+4 Snapdragon, 2+2+4 Tensor, 1+2+3+2 Exynos):
     // top tier = Prime, middle tiers = Big, lowest tier = Little.
@@ -565,6 +589,9 @@ DeviceProfile DeviceProfile::resolve(const VulkanCapsProbe& vk, uint64_t total_r
   }
 
   p.use_dummy_null_descriptors = !vk.null_descriptor;
+  // Mali-G715 v1.r54p3 shader compiler SIGSEGV mitigation (wgpu#10290): fall back to
+  // Vulkan 1.3 / VK_EXT_image_robustness robustImageAccess when robustImageAccess2 is absent.
+  p.use_robust_image_access_fallback = !vk.robust_image_access2 && vk.robust_image_access;
 
   const bool is_adreno_740 = vk.vendor_id == kVendorQualcomm && contains_ci(vk.device_name, "740");
   const bool is_mali = vk.vendor_id == kVendorArm || contains_ci(vk.device_name, "mali") ||
@@ -591,6 +618,7 @@ DeviceProfile DeviceProfile::resolve(const VulkanCapsProbe& vk, uint64_t total_r
     p.gpu_tier = GpuTier::kTier1ConstrainedMobile;
     p.recommended_refresh_hz = 60;
     p.liquid_glass_scale_permille = 500;
+    p.wait_spin_us = 0;  // Zero-spin futex on Tier 1 to preserve thermal/power envelope.
     p.use_kawase_glass_replacement = true;
     p.use_transient_blur_attachments = true;
     p.recommended_surface_ram_mib = (p.ram_tier == RamTier::kLowRam) ? 512 : 768;
@@ -601,6 +629,7 @@ DeviceProfile DeviceProfile::resolve(const VulkanCapsProbe& vk, uint64_t total_r
     p.prefer_turnip_loader = is_adreno_740;
     p.recommended_refresh_hz = (p.ram_tier == RamTier::kLowRam) ? 60 : 90;
     p.liquid_glass_scale_permille = is_mali ? 750 : 1000;
+    p.wait_spin_us = 25;  // Bounded 25 us spin-before-futex on Tier 2.
     p.use_kawase_glass_replacement = false;
     p.use_transient_blur_attachments = true;
     p.recommended_surface_ram_mib = (p.ram_tier == RamTier::kLowRam) ? 512 : 1024;
@@ -611,6 +640,7 @@ DeviceProfile DeviceProfile::resolve(const VulkanCapsProbe& vk, uint64_t total_r
     p.gpu_tier = GpuTier::kTier3Flagship;
     p.recommended_refresh_hz = (p.ram_tier == RamTier::kLowRam) ? 60 : 120;
     p.liquid_glass_scale_permille = 1000;
+    p.wait_spin_us = 50;  // Bounded 50 us spin-before-futex on Tier 3 flagships.
     p.use_kawase_glass_replacement = false;
     p.use_transient_blur_attachments = false;
     p.recommended_surface_ram_mib = (p.ram_tier == RamTier::kLowRam) ? 512 : 1024;
@@ -650,14 +680,102 @@ void DeviceProfile::export_env() const {
   set_default("IDROID_TRANSIENT_BLUR", use_transient_blur_attachments ? "1" : "0");
   set_default("IDROID_CANONICAL_SAMPLERS", "1");
   set_default("IDROID_DUMMY_NULL_DESC", use_dummy_null_descriptors ? "1" : "0");
+  set_default("IDROID_ROBUST_IMAGE_FALLBACK", use_robust_image_access_fallback ? "1" : "0");
+  snprintf(buf, sizeof buf, "%u", wait_spin_us);
+  set_default("IDROID_WAIT_SPIN_US", buf);
   snprintf(buf, sizeof buf, "%u", recommended_upload_ring_mib);
   set_default("IDROID_UPLOAD_RING_MIB", buf);
+}
+
+bool DeviceProfile::write_json(const char* path) const {
+  if (!path || !path[0]) return false;
+  char tmp_path[640];
+  snprintf(tmp_path, sizeof tmp_path, "%s.%d.tmp", path, static_cast<int>(getpid()));
+  int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+
+  char uuid_hex[33];
+  for (int i = 0; i < 16; ++i) {
+    snprintf(uuid_hex + i * 2, 3, "%02x", static_cast<unsigned>(vulkan.pipeline_cache_uuid[i]));
+  }
+  uuid_hex[32] = '\0';
+
+  std::string escaped_name;
+  for (char c : vulkan.device_name) {
+    if (c == '"' || c == '\\') escaped_name.push_back('\\');
+    if (static_cast<unsigned char>(c) >= 0x20) escaped_name.push_back(c);
+  }
+
+  const bool is_mali = vulkan.vendor_id == kVendorArm || contains_ci(vulkan.device_name, "mali") ||
+                       contains_ci(vulkan.device_name, "immortalis");
+  char json[2048];
+  const int n = snprintf(
+      json, sizeof json,
+      "{\n"
+      "  \"schema\": 2,\n"
+      "  \"gpu_tier\": %u,\n"
+      "  \"ram_tier\": \"%s\",\n"
+      "  \"storage_tier\": \"%s\",\n"
+      "  \"device_name\": \"%s\",\n"
+      "  \"vendor_id\": \"0x%04x\",\n"
+      "  \"driver_version\": \"0x%08x\",\n"
+      "  \"api_version\": \"0x%08x\",\n"
+      "  \"pipeline_cache_uuid\": \"%s\",\n"
+      "  \"total_ram_mb\": %llu,\n"
+      "  \"cpu_topology\": \"%s\",\n"
+      "  \"is_all_big_soc\": %s,\n"
+      "  \"null_descriptor\": %s,\n"
+      "  \"robust_image_access2\": %s,\n"
+      "  \"robust_image_access\": %s,\n"
+      "  \"robust_image_access_fallback\": %s,\n"
+      "  \"attachment_feedback_loop\": %s,\n"
+      "  \"recommended_refresh_hz\": %u,\n"
+      "  \"liquid_glass_scale_permille\": %u,\n"
+      "  \"wait_spin_us\": %u,\n"
+      "  \"surface_ram_mib\": %u,\n"
+      "  \"upload_ring_mib\": %u,\n"
+      "  \"p4_panvk_eligible\": %s,\n"
+      "  \"p4_mediacodec_ready\": true\n"
+      "}\n",
+      static_cast<unsigned>(gpu_tier),
+      ram_tier == RamTier::kLowRam ? "LOW_RAM" : "STANDARD_RAM",
+      storage_tier == StorageTier::kSlowFlash ? "SLOW_FLASH" : "FAST_UFS",
+      escaped_name.c_str(),
+      vulkan.vendor_id,
+      vulkan.driver_version,
+      vulkan.api_version,
+      uuid_hex,
+      static_cast<unsigned long long>(total_ram_mb),
+      cpu.summary().c_str(),
+      cpu.is_all_big_soc ? "true" : "false",
+      vulkan.null_descriptor ? "true" : "false",
+      vulkan.robust_image_access2 ? "true" : "false",
+      vulkan.robust_image_access ? "true" : "false",
+      use_robust_image_access_fallback ? "true" : "false",
+      vulkan.attachment_feedback_loop_layout ? "true" : "false",
+      recommended_refresh_hz,
+      liquid_glass_scale_permille,
+      wait_spin_us,
+      recommended_surface_ram_mib,
+      recommended_upload_ring_mib,
+      is_mali ? "true" : "false");
+  bool ok = false;
+  if (n > 0 && static_cast<size_t>(n) < sizeof(json)) {
+    const ssize_t written = write(fd, json, static_cast<size_t>(n));
+    ok = (written == n) && (fsync(fd) == 0);
+  }
+  close(fd);
+  if (!ok || rename(tmp_path, path) != 0) {
+    unlink(tmp_path);
+    return false;
+  }
+  return true;
 }
 
 std::string DeviceProfile::describe() const {
   char buf[512];
   snprintf(buf, sizeof buf,
-           "tier=%u gpu=\"%s\" vendor=0x%x ram=%lluMB(%s) cpu=%s storage=%s glass=%.2fx surface=%uMiB hz=%u (%s)",
+           "tier=%u gpu=\"%s\" vendor=0x%x ram=%lluMB(%s) cpu=%s storage=%s glass=%.2fx spin=%uus surface=%uMiB hz=%u (%s)",
            static_cast<unsigned>(gpu_tier),
            vulkan.device_name.empty() ? "none" : vulkan.device_name.c_str(),
            vulkan.vendor_id,
@@ -666,6 +784,7 @@ std::string DeviceProfile::describe() const {
            cpu.summary().c_str(),
            storage_tier == StorageTier::kSlowFlash ? "SLOW_FLASH" : "FAST_UFS",
            static_cast<double>(liquid_glass_scale_permille) / 1000.0,
+           wait_spin_us,
            recommended_surface_ram_mib,
            recommended_refresh_hz,
            reason.c_str());

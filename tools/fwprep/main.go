@@ -55,13 +55,13 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-low-ram]
+	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-low-ram] [-minimal-services]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] DIR
        fwprep registry DEVICETREE OUT.bin
-       fwprep data -root DIR -ikernel PATH [-lockscreen] [-low-ram]
-       fwprep job -root DIR [-low-ram] [-apply-profile]`)
+       fwprep data -root DIR -ikernel PATH [-lockscreen] [-low-ram] [-minimal-services]
+       fwprep job -root DIR [-low-ram] [-minimal-services] [-apply-profile]`)
 	os.Exit(2)
 }

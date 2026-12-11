@@ -147,6 +147,10 @@
     <string name="setting_turnip_loader_desc">在支持的 Adreno 7xx GPU 上通过 libadrenotools 加载 Mesa Turnip。</string>
     <string name="setting_clear_cache">清理着色器与管线缓存（%1$s）</string>
     <string name="setting_cache_cleared">已清理 %1$s 着色器/管线缓存</string>
+    <string name="setting_reset_quarantine">重置着色器隔离列表（已隔离 %1$d 项）</string>
+    <string name="setting_quarantine_cleared">已清空 %1$d 项着色器隔离记录</string>
+    <string name="setting_reset_quarantine">重置着色器隔离列表（已隔离 %1$d 项）</string>
+    <string name="setting_quarantine_cleared">已清空 %1$d 项着色器隔离记录</string>
 
     <string name="settings_display_header">显示、垂直同步与帧率控制</string>
     <string name="setting_refresh_cap">刷新率上限</string>
@@ -156,11 +160,15 @@
     <string name="setting_adpf_desc">向 Android 调度器汇报帧耗时，在动画期间保持大核与 GPU 频率。</string>
     <string name="setting_afbc">AFBC 零拷贝合成</string>
     <string name="setting_afbc_desc">在 AHardwareBuffer 表面启用 Arm 帧缓冲压缩以降低内存带宽占用。</string>
+    <string name="setting_native_aaudio">低延迟原生音频（AAudio）</string>
+    <string name="setting_native_aaudio_desc">使用无锁原生 AAudio 环形缓冲直出音频，消除 Java GC 抖动并降低延迟。</string>
     <string name="setting_thermal_policy">温控与内存回收策略</string>
 
     <string name="settings_system_header">内存、调度与悬浮按钮</string>
     <string name="setting_low_ram">8 GB 低内存守护进程精简</string>
-    <string name="setting_low_ram_desc">精简非必要的 iOS 后台守护进程，同时完整保留主屏幕、图标与音频。</string>
+    <string name="setting_low_ram_desc">精简非必要的 iOS 后台守护进程，同时完整保留主屏幕、图标、辅助触控、分享菜单与音频。</string>
+    <string name="setting_minimal_services">极简服务模式（Tier-0.5 可选）</string>
+    <string name="setting_minimal_services_desc">额外关闭辅助触控（AccessibilityUIServer）与分享菜单（sharingd），在 8 GB 设备上回收更多内存。</string>
     <string name="setting_affinity">大小核 CPU 亲和性</string>
     <string name="setting_affinity_desc">将 SpringBoard、backboardd 和 GPU 线程绑定到大核，后台进程绑定到能效核。</string>
     <string name="setting_stat_cache">只读系统目录 Stat 缓存</string>

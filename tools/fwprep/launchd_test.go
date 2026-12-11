@@ -79,11 +79,29 @@ func TestPruneLaunchdLowRamProfile(t *testing.T) {
 			"/System/Library/LaunchDaemons/com.apple.bluetoothd.plist": map[string]any{
 				"Label": "com.apple.bluetoothd", "RunAtLoad": true,
 			},
+			"/System/Library/LaunchDaemons/com.apple.nanoregistryd.plist": map[string]any{
+				"Label": "com.apple.nanoregistryd", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label": "com.apple.chronod", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.AccessibilityUIServer.plist": map[string]any{
+				"Label": "com.apple.AccessibilityUIServer", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.sharingd.plist": map[string]any{
+				"Label": "com.apple.sharingd", "RunAtLoad": true,
+			},
 			"/System/Library/LaunchDaemons/com.apple.ClarityBoard.plist": map[string]any{
 				"Label": "com.apple.ClarityBoard", "RunAtLoad": true,
 			},
 			"/System/Library/LaunchDaemons/com.apple.diagnosticd.plist": map[string]any{
 				"Label": "com.apple.diagnosticd", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.audioaccessoryd.plist": map[string]any{
+				"Label": "com.apple.audioaccessoryd", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.heard.plist": map[string]any{
+				"Label": "com.apple.heard", "RunAtLoad": true,
 			},
 		},
 	}
@@ -91,8 +109,9 @@ func TestPruneLaunchdLowRamProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First prune in Low-RAM mode: ClarityBoard & diagnosticd removed, Tier-0 preserved.
-	if err := pruneLaunchdCache(root, true); err != nil {
+	// Low-RAM (minimalServices=false): ClarityBoard, diagnosticd, audioaccessoryd+heard pruned;
+	// Tier-0 (SpringBoard, NanoRegistry, chronod) AND Tier-0.5 (AssistiveTouch, Share Sheet) kept!
+	if err := pruneLaunchdCache(root, true, false); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(cache)
@@ -108,22 +127,47 @@ func TestPruneLaunchdLowRamProfile(t *testing.T) {
 		"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist",
 		"/System/Library/LaunchDaemons/com.apple.iconservices.iconservicesagent.plist",
 		"/System/Library/LaunchDaemons/com.apple.bluetoothd.plist",
+		"/System/Library/LaunchDaemons/com.apple.nanoregistryd.plist",
+		"/System/Library/LaunchDaemons/com.apple.chronod.plist",
+		"/System/Library/LaunchDaemons/com.apple.AccessibilityUIServer.plist",
+		"/System/Library/LaunchDaemons/com.apple.sharingd.plist",
 	} {
 		if _, ok := lds[mustKeep]; !ok {
-			t.Errorf("Tier-0 job missing in Low-RAM mode: %s", mustKeep)
+			t.Errorf("Tier-0 / default Tier-0.5 job missing in Low-RAM mode: %s", mustKeep)
 		}
 	}
 	for _, mustDrop := range []string{
 		"/System/Library/LaunchDaemons/com.apple.ClarityBoard.plist",
 		"/System/Library/LaunchDaemons/com.apple.diagnosticd.plist",
+		"/System/Library/LaunchDaemons/com.apple.audioaccessoryd.plist",
+		"/System/Library/LaunchDaemons/com.apple.heard.plist",
 	} {
 		if _, ok := lds[mustDrop]; ok {
 			t.Errorf("Low-RAM bloat job not pruned: %s", mustDrop)
 		}
 	}
 
-	// Switch back to Standard mode: .orig restores ClarityBoard cleanly.
-	if err := pruneLaunchdCache(root, false); err != nil {
+	// Opt-in Minimal Services mode: AssistiveTouch & Share Sheet pruned while Tier-0 remains intact.
+	if err := pruneLaunchdCache(root, true, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(cache)
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds = doc["LaunchDaemons"].(map[string]any)
+	for _, mustDrop := range []string{
+		"/System/Library/LaunchDaemons/com.apple.AccessibilityUIServer.plist",
+		"/System/Library/LaunchDaemons/com.apple.sharingd.plist",
+	} {
+		if _, ok := lds[mustDrop]; ok {
+			t.Errorf("Minimal Services failed to prune Tier-0.5 job: %s", mustDrop)
+		}
+	}
+
+	// Switch back to Standard mode: .orig restores ClarityBoard, AssistiveTouch, and Share Sheet cleanly.
+	if err := pruneLaunchdCache(root, false, false); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ = os.ReadFile(cache)
@@ -134,5 +178,8 @@ func TestPruneLaunchdLowRamProfile(t *testing.T) {
 	lds = doc["LaunchDaemons"].(map[string]any)
 	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.ClarityBoard.plist"]; !ok {
 		t.Errorf("Standard mode failed to restore ClarityBoard from launchd.plist.orig")
+	}
+	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.sharingd.plist"]; !ok {
+		t.Errorf("Standard mode failed to restore sharingd from launchd.plist.orig")
 	}
 }

@@ -11,25 +11,42 @@ import (
 )
 
 // Bump whenever launchdDisabledLabels, launchdLowRamDisabledLabels,
-// launchdDisabledAppExtensions, or launchdCoreKeepLabels changes so existing roots
-// automatically re-prune from launchd.plist.orig on the next `fwprep data` or `fwprep job`.
+// launchdMinimalServicesDisabledLabels, launchdDisabledAppExtensions, or
+// launchdCoreKeepLabels changes so existing roots automatically re-prune from
+// launchd.plist.orig on the next `fwprep data` or `fwprep job`.
 const (
-	launchdPruneVersionStd    = "p1-2-v4-std\n"
-	launchdPruneVersionLowRam = "p1-2-v4-lowram\n"
+	launchdPruneVersionStd       = "p1-2-v6-std\n"
+	launchdPruneVersionStdMin    = "p1-2-v6-std-min\n"
+	launchdPruneVersionLowRam    = "p1-2-v6-lowram\n"
+	launchdPruneVersionLowRamMin = "p1-2-v6-lowram-min\n"
 )
 
-func pruneVersionFor(lowRam bool) string {
-	if lowRam {
+func pruneVersionFor(lowRam, minimalServices bool) string {
+	switch {
+	case lowRam && minimalServices:
+		return launchdPruneVersionLowRamMin
+	case lowRam:
 		return launchdPruneVersionLowRam
+	case minimalServices:
+		return launchdPruneVersionStdMin
+	default:
+		return launchdPruneVersionStd
 	}
-	return launchdPruneVersionStd
+}
+
+// Tier-0.5 opt-in Minimal Services pruning list: AssistiveTouch & Share Sheet.
+// Kept ENABLED by default across all tiers (resolving #88/#117/#471); pruned ONLY when
+// the user explicitly enables the "Minimal Services" toggle in Settings (`-minimal-services`).
+var launchdMinimalServicesDisabledLabels = []string{
+	"com.apple.AccessibilityUIServer",
+	"com.apple.accessibility.axassetsd",
+	"com.apple.sharingd",
 }
 
 // Additional non-essential daemons pruned ONLY when the 8 GB Low-RAM profile is active.
 // Never includes Tier-0 boot-critical jobs (SpringBoard, backboardd, runningboardd, lsd,
-// iconservicesagent, containermanagerd, audiomxd, dev.idroid.installd, etc.) or
-// retry-loop-sensitive jobs (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices,
-// seld, aonsensed, biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd).
+// iconservicesagent, containermanagerd, audiomxd, nanoregistryd, chronod, dev.idroid.installd)
+// or retry-loop-sensitive jobs. audioaccessoryd + heard are ALWAYS paired together (#361).
 var launchdLowRamDisabledLabels = []string{
 	"com.apple.ClarityBoard",
 	"com.apple.checkerboard",
@@ -46,6 +63,8 @@ var launchdLowRamDisabledLabels = []string{
 	"com.apple.tipsd",
 	"com.apple.weatherd",
 	"com.apple.stocks.daemon",
+	"com.apple.audioaccessoryd",
+	"com.apple.heard",
 }
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
@@ -53,11 +72,10 @@ var launchdLowRamDisabledLabels = []string{
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
 // proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
 // cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
-// Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
+// Continuity/AirDrop, Spotlight) that no foreground iOS app depends on.
 //
-// Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
-// (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
-// biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
+// Boot-critical jobs (nanoregistryd, nanoregistrylaunchd, chronod) and Tier-0.5 user
+// features (AccessibilityUIServer, accessibility.axassetsd, sharingd) are NOT here.
 var launchdDisabledLabels = []string{
 	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.fairplayd.H2",
@@ -66,6 +84,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.dt.remotepairingdeviced",
 
 	// Apple Watch / Vision / companion sync (includes crash-looping replicatord).
+	// Note: com.apple.nanoregistryd & com.apple.nanoregistrylaunchd stay in Tier-0 (#43).
 	"com.apple.nanoprefsyncd.2",
 	"com.apple.wcd",
 	"com.apple.pairedsyncd",
@@ -75,8 +94,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.magicswitchd.companion",
 	"com.apple.companioninferenceserviced",
 	"com.apple.replicatord",
-	"com.apple.nanoregistryd",
-	"com.apple.nanoregistrylaunchd",
 	"com.apple.nanotimekitcompaniond",
 	"com.apple.watchpresenced",
 	"com.apple.visioncompaniond",
@@ -240,8 +257,8 @@ var launchdDisabledLabels = []string{
 	"com.apple.appmanagedfeaturesd",
 
 	// Continuity / AirDrop / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
+	// Note: com.apple.sharingd is moved to opt-in Tier-0.5 launchdMinimalServicesDisabledLabels (#471).
 	"com.apple.rapportd",
-	"com.apple.sharingd",
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
@@ -265,11 +282,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
+	// Spotlight / Background indexers.
+	// Note: com.apple.chronod stays in Tier-0 (#342); AccessibilityUIServer/axassetsd are Tier-0.5 (#88/#117).
 	"com.apple.searchd",
-	"com.apple.AccessibilityUIServer",
-	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
@@ -279,15 +294,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.assetsd.nebulad",
 }
 
-// Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
-// out of disabled.plist again on roots that have them there.
-//   com.apple.videocodecd: VideoToolbox's decompression sessions. Without it mediaplaybackd
-//   crashes at its first video (FigXPCRemoteClientCreateSecondaryConnection on the missing
-//   com.apple.coremedia.videocodecd.decompressionsession.xpc) and launchd restarts it every
-//   10 s, so an app playing a video through AVPlayer waits on it: Sneaky Sasquatch's two intro
-//   videos kept the screen black for about 25 s.
+// Daemons an earlier prune disabled that apps/boot turned out to need: disableDaemons takes
+// them out of disabled.plist again on existing roots that have them there.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
+	"com.apple.nanoregistryd",
+	"com.apple.nanoregistrylaunchd",
+	"com.apple.chronod",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -344,6 +357,9 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.PerfPowerServices":              true,
 	"com.apple.seld":                           true,
 	"com.apple.aonsensed":                      true,
+	"com.apple.nanoregistryd":                  true,
+	"com.apple.nanoregistrylaunchd":            true,
+	"com.apple.chronod":                        true,
 	"dev.idroid.installd":                      true,
 }
 
@@ -361,12 +377,12 @@ var launchdStdOnlyKeepLabels = map[string]bool{
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
 // keeping their MachServices intact so they still launch on demand.
-func pruneLaunchdCache(root string, lowRam bool) error {
+func pruneLaunchdCache(root string, lowRam, minimalServices bool) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
-	wantStamp := pruneVersionFor(lowRam)
+	wantStamp := pruneVersionFor(lowRam, minimalServices)
 
 	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
 		return nil
@@ -401,7 +417,7 @@ func pruneLaunchdCache(root string, lowRam bool) error {
 		return fmt.Errorf("unmarshal launchd.plist: %w", err)
 	}
 
-	pruneLaunchdDoc(doc, lowRam)
+	pruneLaunchdDoc(doc, lowRam, minimalServices)
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
@@ -418,14 +434,19 @@ func pruneLaunchdCache(root string, lowRam bool) error {
 	return os.WriteFile(stampPath, []byte(wantStamp), 0o644)
 }
 
-func pruneLaunchdDoc(doc map[string]any, lowRam bool) {
+func pruneLaunchdDoc(doc map[string]any, lowRam, minimalServices bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
-		disabled := make(map[string]bool, len(launchdDisabledLabels)+len(launchdLowRamDisabledLabels))
+		disabled := make(map[string]bool, len(launchdDisabledLabels)+len(launchdLowRamDisabledLabels)+len(launchdMinimalServicesDisabledLabels))
 		for _, l := range launchdDisabledLabels {
 			disabled[l] = true
 		}
 		if lowRam {
 			for _, l := range launchdLowRamDisabledLabels {
+				disabled[l] = true
+			}
+		}
+		if minimalServices {
+			for _, l := range launchdMinimalServicesDisabledLabels {
 				disabled[l] = true
 			}
 		}
@@ -518,16 +539,17 @@ func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	lowRam := fl.Bool("low-ram", false, "apply 8 GB Low-RAM daemon pruning profile")
-	applyProfile := fl.Bool("apply-profile", false, "re-prune launchd.plist from .orig for current low-ram setting")
+	minimalServices := fl.Bool("minimal-services", false, "opt-in Tier-0.5 prune (disables AssistiveTouch & Share Sheet for extra RAM)")
+	applyProfile := fl.Bool("apply-profile", false, "re-prune launchd.plist from .orig for current low-ram / minimal-services settings")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
-	if *applyProfile || *lowRam {
-		if err := pruneLaunchdCache(*root, *lowRam); err != nil {
+	if *applyProfile || *lowRam || *minimalServices {
+		if err := pruneLaunchdCache(*root, *lowRam, *minimalServices); err != nil {
 			return err
 		}
-		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), *lowRam); err != nil {
+		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), *lowRam, *minimalServices); err != nil {
 			return err
 		}
 	}

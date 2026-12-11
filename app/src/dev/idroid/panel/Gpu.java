@@ -137,6 +137,7 @@ final class Gpu {
         try {
             DeviceProfile.Config cfg = DeviceProfile.load(c);
             ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", "--profile", "auto", "--probe-bench",
+                    "--cache-dir", cacheDir.getPath(),
                     SOCKET + "-probe")
                     .directory(dir)
                     .redirectErrorStream(true)

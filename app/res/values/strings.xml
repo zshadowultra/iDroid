@@ -149,6 +149,10 @@
     <string name="setting_turnip_loader_desc">Load Mesa Turnip via libadrenotools on supported Adreno 7xx GPUs.</string>
     <string name="setting_clear_cache">Clear Shader &amp; PSO Cache (%1$s)</string>
     <string name="setting_cache_cleared">Cleared %1$s of shader/PSO cache</string>
+    <string name="setting_reset_quarantine">Reset Shader Quarantine (%1$d quarantined)</string>
+    <string name="setting_quarantine_cleared">Cleared %1$d quarantined shader entries</string>
+    <string name="setting_reset_quarantine">Reset Shader Quarantine (%1$d quarantined)</string>
+    <string name="setting_quarantine_cleared">Cleared %1$d quarantined shader entries</string>
 
     <string name="settings_display_header">Display, VSync &amp; Frame Pacing</string>
     <string name="setting_refresh_cap">Refresh Rate Cap</string>
@@ -158,11 +162,15 @@
     <string name="setting_adpf_desc">Report frame durations to Android\'s scheduler to keep big cores and GPU boosted during animations.</string>
     <string name="setting_afbc">AFBC Zero-Copy Compositing</string>
     <string name="setting_afbc_desc">Enable Arm Frame Buffer Compression on AHardwareBuffer surfaces to save LPDDR bandwidth.</string>
+    <string name="setting_native_aaudio">Low-Latency Native Audio (AAudio)</string>
+    <string name="setting_native_aaudio_desc">Stream PCM audio through a zero-lock native AAudio ring buffer to eliminate GC jitter and reduce latency.</string>
     <string name="setting_thermal_policy">Thermal &amp; Memory Trim Policy</string>
 
     <string name="settings_system_header">Memory, Scheduler &amp; Overlay</string>
     <string name="setting_low_ram">8 GB Low-RAM Daemon Profile</string>
-    <string name="setting_low_ram_desc">Trim non-essential background iOS daemons while preserving SpringBoard, icons, and audio.</string>
+    <string name="setting_low_ram_desc">Trim non-essential background iOS daemons while preserving SpringBoard, icons, AssistiveTouch, Share Sheet, and audio.</string>
+    <string name="setting_minimal_services">Minimal Services (Tier-0.5 Opt-In)</string>
+    <string name="setting_minimal_services_desc">Also disable AssistiveTouch (AccessibilityUIServer) and Share Sheet (sharingd) to reclaim extra RAM on tight 8 GB devices.</string>
     <string name="setting_affinity">big.LITTLE CPU Affinity</string>
     <string name="setting_affinity_desc">Pin SpringBoard, backboardd, and GPU threads to performance cores and background daemons to efficiency cores.</string>
     <string name="setting_stat_cache">Immutable System Stat Cache</string>

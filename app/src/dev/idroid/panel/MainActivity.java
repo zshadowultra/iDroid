@@ -276,7 +276,7 @@ public final class MainActivity extends Activity {
         }, "boot").start();
         link.start();
         sound = new AudioLink();
-        sound.start();
+        sound.start(DeviceProfile.load(this).nativeAaudio);
     }
 
     @Override

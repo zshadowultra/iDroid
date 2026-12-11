@@ -55,7 +55,7 @@ final class Kernel {
         cmd.add("--stat-cache");
         cmd.add(cfg.statCacheEnabled ? "1" : "0");
         GuestFiles.install(c, rootDir);  // the speaker's driver, the app installer
-        GuestFiles.syncLaunchdProfile(c, rootDir, cfg.lowRamMode);
+        GuestFiles.syncLaunchdProfile(c, rootDir, cfg.lowRamMode, cfg.minimalServices);
         cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
         cmd.addAll(lines(new File(home, "ikernel.args")));
         java.util.List<String> program = lines(new File(home, "ikernel.run"));

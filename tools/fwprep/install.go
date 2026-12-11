@@ -26,6 +26,7 @@ func install(args []string) error {
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	lowRam := fl.Bool("low-ram", false, "apply 8 GB Low-RAM daemon pruning profile")
+	minimalServices := fl.Bool("minimal-services", false, "opt-in Tier-0.5 prune (disables AssistiveTouch & Share Sheet)")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
@@ -76,7 +77,7 @@ func install(args []string) error {
 	}
 
 	step("data")
-	if err := prepareData(*root, *ikernel, false, *lowRam); err != nil {
+	if err := prepareData(*root, *ikernel, false, *lowRam, *minimalServices); err != nil {
 		return fmt.Errorf("data volume: %w", err)
 	}
 

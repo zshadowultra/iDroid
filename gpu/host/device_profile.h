@@ -50,6 +50,7 @@ struct VulkanCapsProbe {
   uint32_t driver_id = 0;        // VkDriverId
   uint32_t driver_version = 0;
   uint32_t api_version = 0;
+  uint8_t pipeline_cache_uuid[16] = {};
   std::string device_name;
 
   // Mandatory floor bits.
@@ -63,6 +64,8 @@ struct VulkanCapsProbe {
   bool logic_op = false;
   bool dual_src_blend = false;
   bool null_descriptor = false;
+  bool robust_image_access2 = false;
+  bool robust_image_access = false;
   bool shader_output_viewport_index = false;
   bool shader_output_layer = false;
   bool shader_tess_geom_point_size = false;
@@ -81,6 +84,7 @@ struct CpuTopology {
   std::vector<int> big_cores;
   std::vector<int> little_cores;
   bool heterogeneous = false;
+  bool is_all_big_soc = false;
 
   // Returns a guaranteed non-empty cpu_set_t for performance threads (Prime+Big, else all online, else CPU 0).
   cpu_set_t performance_mask() const;
@@ -100,7 +104,9 @@ struct DeviceProfile {
   uint32_t recommended_upload_ring_mib = 128;
   uint32_t recommended_refresh_hz = 60;
   uint32_t liquid_glass_scale_permille = 500;  // 500 = 0.5x, 750 = 0.75x, 1000 = 1.0x
+  uint32_t wait_spin_us = 0;                   // 50 us Tier 3, 25 us Tier 2, 0 us Tier 1/0
   bool use_dummy_null_descriptors = false;
+  bool use_robust_image_access_fallback = false;
   bool prefer_turnip_loader = false;
   bool use_kawase_glass_replacement = false;
   bool use_transient_blur_attachments = true;
@@ -127,6 +133,8 @@ struct DeviceProfile {
 
   // Exports resolved profile parameters as environment variables before libreims_vgpu loads.
   void export_env() const;
+  // Atomically persists resolved probe telemetry to JSON (e.g. files/device-profile.json).
+  bool write_json(const char* path) const;
   std::string describe() const;
 };
 

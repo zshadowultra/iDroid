@@ -4,11 +4,13 @@
 // is copied: not into this process, not into a bitmap.
 //
 // Track D additions (all dynamically resolved via dlsym so Android 10+ loading never breaks):
-//   - Hardware VSync via AChoreographer_postFrameCallback64 / registerRefreshRateCallback
+//   - Hardware VSync via API 33+ AChoreographer_postVsyncCallback (preferred frame timeline
+//     deadline) with automatic API 29-32 fallback to AChoreographer_postFrameCallback64,
 //     sending 'IDVS' packets directly to gpu-host.
-//   - ADPF (APerformanceHintManager / APerformanceHintSession, API 33+) registering active
-//     render TIDs (with clean teardown & re-registration on client restart, zero stale TIDs)
-//     and reporting actual frame durations from 'IDFT' packets against target 60/120 Hz budget.
+//   - TGID-1 ADPF (APerformanceHintManager / APerformanceHintSession, API 33+): strictly
+//     single-TGID ownership registering ONLY this app process's own display/VSync threads
+//     (never cross-process gpu-host TIDs, which AOSP rejects with EINVAL/EPERM). gpu-host
+//     owns its own independent TGID-2 ADPF session with API 35 AWorkDuration CPU+GPU split.
 //   - Native AThermalManager (API 30+) + ComponentCallbacks2.onTrimMemory() sending live
 //     'IDPR' pressure packets so gpu-host scales down Liquid Glass blur & trims caches while
 //     keeping hardware GPU active.
@@ -76,9 +78,16 @@ static int (*fn_thermal_register)(AThermalManager*, AThermal_StatusCallback, voi
 static int (*fn_thermal_unregister)(AThermalManager*, AThermal_StatusCallback, void*);
 static int32_t (*fn_thermal_get_status)(AThermalManager*);
 
+typedef struct AChoreographerFrameCallbackData AChoreographerFrameCallbackData;
+typedef void (*AChoreographer_vsyncCallback_fn)(const AChoreographerFrameCallbackData*, void*);
+
 static AChoreographer* (*fn_choreo_get)(void);
 static void (*fn_choreo_post64)(AChoreographer*, AChoreographer_frameCallback64, void*, uint32_t);
 static void (*fn_choreo_reg_rate)(AChoreographer*, AChoreographer_refreshRateCallback, void*);
+static void (*fn_choreo_post_vsync)(AChoreographer*, AChoreographer_vsyncCallback_fn, void*);
+static int64_t (*fn_choreo_data_frame_time)(const AChoreographerFrameCallbackData*);
+static size_t (*fn_choreo_data_pref_idx)(const AChoreographerFrameCallbackData*);
+static int64_t (*fn_choreo_data_deadline)(const AChoreographerFrameCallbackData*, size_t);
 
 static int g_ndk_resolved = 0;
 
@@ -110,6 +119,14 @@ static void resolve_ndk_apis(void) {
       dlsym(RTLD_DEFAULT, "AChoreographer_postFrameCallback64");
   fn_choreo_reg_rate = (void (*)(AChoreographer*, AChoreographer_refreshRateCallback, void*))
       dlsym(RTLD_DEFAULT, "AChoreographer_registerRefreshRateCallback");
+  fn_choreo_post_vsync = (void (*)(AChoreographer*, AChoreographer_vsyncCallback_fn, void*))
+      dlsym(RTLD_DEFAULT, "AChoreographer_postVsyncCallback");
+  fn_choreo_data_frame_time = (int64_t (*)(const AChoreographerFrameCallbackData*))
+      dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimeNanos");
+  fn_choreo_data_pref_idx = (size_t (*)(const AChoreographerFrameCallbackData*))
+      dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex");
+  fn_choreo_data_deadline = (int64_t (*)(const AChoreographerFrameCallbackData*, size_t))
+      dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos");
 }
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -174,23 +191,24 @@ static void adpf_teardown_locked(void) {  // g_lock held
   g_adpf_tid_count = 0;
 }
 
-static int adpf_tid_valid(int32_t tid) {
+// Strict Single-TGID invariant (TGID-1): only threads belonging to THIS process (getpid()) may
+// enter this APerformanceHintSession; cross-process TIDs fail with EINVAL/EPERM on Android.
+static int adpf_tid_valid_same_tgid(int32_t tid) {
   if (tid <= 0) return 0;
-  return syscall(SYS_tgkill, getpid(), tid, 0) == 0 || errno == EPERM;
+  return syscall(SYS_tgkill, getpid(), tid, 0) == 0;
 }
 
-static void adpf_register_tid_locked(int32_t tid) {  // g_lock held
-  if (!g_adpf_enabled || tid <= 0 || !fn_adpf_get_manager || !fn_adpf_create_session) return;
+static void adpf_register_self_tid_locked(int32_t tid) {  // g_lock held
+  if (!g_adpf_enabled || !adpf_tid_valid_same_tgid(tid) || !fn_adpf_get_manager || !fn_adpf_create_session) return;
   for (size_t i = 0; i < g_adpf_tid_count; ++i) {
     if (g_adpf_tids[i] == tid) return;
   }
-  // Prune any dead TIDs before adding a new one (strict invariant: zero stale TIDs passed to ADPF).
   size_t write = 0;
   for (size_t i = 0; i < g_adpf_tid_count; ++i) {
-    if (adpf_tid_valid(g_adpf_tids[i])) g_adpf_tids[write++] = g_adpf_tids[i];
+    if (adpf_tid_valid_same_tgid(g_adpf_tids[i])) g_adpf_tids[write++] = g_adpf_tids[i];
   }
   g_adpf_tid_count = write;
-  if (g_adpf_tid_count < kMaxAdpfTids && adpf_tid_valid(tid)) {
+  if (g_adpf_tid_count < kMaxAdpfTids) {
     g_adpf_tids[g_adpf_tid_count++] = tid;
   }
   if (g_adpf_tid_count == 0) {
@@ -206,7 +224,7 @@ static void adpf_register_tid_locked(int32_t tid) {  // g_lock held
   }
 }
 
-static void adpf_report_locked(int64_t work_ns, int64_t target_ns, int32_t render_tid) {  // g_lock held
+static void adpf_report_display_locked(int64_t work_ns, int64_t target_ns) {  // g_lock held
   if (!g_adpf_enabled) return;
   if (target_ns >= 4000000ll && target_ns <= 50000000ll && target_ns != g_adpf_target_ns) {
     g_adpf_target_ns = target_ns;
@@ -214,9 +232,8 @@ static void adpf_report_locked(int64_t work_ns, int64_t target_ns, int32_t rende
       fn_adpf_update_target(g_adpf_session, g_adpf_target_ns);
     }
   }
-  // Register both this display-link thread and the reported host render TID (when same-process/valid).
-  adpf_register_tid_locked((int32_t)syscall(SYS_gettid));
-  if (render_tid > 0) adpf_register_tid_locked(render_tid);
+  // TGID-1 only: register this app process's own display thread; gpu-host owns TGID-2.
+  adpf_register_self_tid_locked((int32_t)syscall(SYS_gettid));
   if (g_adpf_session && fn_adpf_report_work && work_ns > 0) {
     fn_adpf_report_work(g_adpf_session, work_ns);
   }
@@ -242,8 +259,7 @@ static void on_refresh_rate(int64_t vsync_period_ns, void* data) {
   pthread_mutex_unlock(&g_lock);
 }
 
-static void on_vsync_frame64(int64_t frame_time_ns, void* data) {
-  AChoreographer* ch = (AChoreographer*)data;
+static void emit_vsync_tick(int64_t frame_time_ns, int64_t deadline_ns) {
   pthread_mutex_lock(&g_lock);
   ++g_vsync_count;
   if (g_vsync_enabled && g_client >= 0 && g_layer != NULL) {
@@ -253,11 +269,36 @@ static void on_vsync_frame64(int64_t frame_time_ns, void* data) {
       hz = (uint32_t)(g_rate + 0.5f);
       if (hz > 0) period = (uint32_t)(1000000000ull / hz);
     }
+    if (deadline_ns > frame_time_ns) {
+      int64_t slack_ns = deadline_ns - frame_time_ns;
+      if (slack_ns >= 4000000ll && slack_ns <= 34000000ll && (uint32_t)slack_ns < period) {
+        period = (uint32_t)slack_ns;
+      }
+    }
     struct DisplayPacket p = {kDisplayVsync, (uint32_t)(uint64_t)frame_time_ns,
                               (uint32_t)((uint64_t)frame_time_ns >> 32), period, hz};
     send(g_client, &p, sizeof p, MSG_NOSIGNAL);
   }
   pthread_mutex_unlock(&g_lock);
+}
+
+static void on_vsync_callback33(const AChoreographerFrameCallbackData* data, void* ctx) {
+  AChoreographer* ch = (AChoreographer*)ctx;
+  int64_t frame_time_ns = (data && fn_choreo_data_frame_time) ? fn_choreo_data_frame_time(data) : 0;
+  int64_t deadline_ns = 0;
+  if (data && fn_choreo_data_pref_idx && fn_choreo_data_deadline) {
+    size_t idx = fn_choreo_data_pref_idx(data);
+    deadline_ns = fn_choreo_data_deadline(data, idx);
+  }
+  emit_vsync_tick(frame_time_ns, deadline_ns);
+  if (ch && fn_choreo_post_vsync) {
+    fn_choreo_post_vsync(ch, on_vsync_callback33, ch);
+  }
+}
+
+static void on_vsync_frame64(int64_t frame_time_ns, void* data) {
+  AChoreographer* ch = (AChoreographer*)data;
+  emit_vsync_tick(frame_time_ns, 0);
   if (ch && fn_choreo_post64) {
     fn_choreo_post64(ch, on_vsync_frame64, ch, 0);
   }
@@ -267,11 +308,20 @@ static void* vsync_main(void* arg) {
   (void)arg;
   resolve_ndk_apis();
   ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
-  if (!looper || !fn_choreo_get || !fn_choreo_post64) return NULL;
+  if (!looper || !fn_choreo_get) return NULL;
   AChoreographer* ch = fn_choreo_get();
   if (!ch) return NULL;
+  pthread_mutex_lock(&g_lock);
+  adpf_register_self_tid_locked((int32_t)syscall(SYS_gettid));
+  pthread_mutex_unlock(&g_lock);
   if (fn_choreo_reg_rate) fn_choreo_reg_rate(ch, on_refresh_rate, NULL);
-  fn_choreo_post64(ch, on_vsync_frame64, ch, 0);
+  if (fn_choreo_post_vsync && fn_choreo_data_frame_time) {
+    fn_choreo_post_vsync(ch, on_vsync_callback33, ch);
+  } else if (fn_choreo_post64) {
+    fn_choreo_post64(ch, on_vsync_frame64, ch, 0);
+  } else {
+    return NULL;
+  }
   for (;;) {
     ALooper_pollOnce(1000, NULL, NULL, NULL);
   }
@@ -437,7 +487,7 @@ static void serve(int fd) {
       int64_t work_ns = (int64_t)(((uint64_t)p.b << 32) | p.a);
       int64_t target_ns = (int64_t)p.c;
       pthread_mutex_lock(&g_lock);
-      adpf_report_locked(work_ns, target_ns, (int32_t)p.d);
+      adpf_report_display_locked(work_ns, target_ns);
       pthread_mutex_unlock(&g_lock);
     } else {
       if (fence >= 0) close(fence);

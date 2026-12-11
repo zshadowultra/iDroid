@@ -13,6 +13,7 @@ struct CpuTopology {
   uint64_t eff_mask = 0;    // Efficiency (Little) cores
   uint64_t all_mask = 0;    // Fallback mask of all detected CPUs
   bool heterogeneous = false;
+  bool is_all_big_soc = false;
 };
 
 // Initialize once in pid 1 / main before the first fork.

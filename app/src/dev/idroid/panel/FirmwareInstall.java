@@ -84,7 +84,9 @@ final class FirmwareInstall {
                     "-firmware", FirmwareDownload.dir(context).getPath(),
                     "-root", staging.getPath(),
                     "-ikernel", libs + "/libikernel.so");
-            if (DeviceProfile.load(context).lowRamMode) cmd.add("-low-ram");
+            DeviceProfile.Config cfg = DeviceProfile.load(context);
+            if (cfg.lowRamMode) cmd.add("-low-ram");
+            if (cfg.minimalServices) cmd.add("-minimal-services");
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));

@@ -174,7 +174,9 @@ public final class SettingsActivity extends Activity {
         addInfoRow(hwCard, "GPU", hw.gpuRenderer + " (" + hw.gpuTier.label + ")");
         addInfoRow(hwCard, "Memory", hw.ramMb + " MB · " + hw.ramTier.label);
         addInfoRow(hwCard, "CPU Topology", hw.cpuTopologySummary());
-        addInfoRow(hwCard, "Shader / PSO Cache", Setup.bytes(DeviceProfile.cacheSizeBytes(this)));
+        addInfoRow(hwCard, "Shader / PSO Cache", Setup.bytes(DeviceProfile.cacheSizeBytes(this))
+                + " · " + DeviceProfile.drawnPipelinesCount(this) + " drawn · "
+                + DeviceProfile.warmBadCount(this) + " quarantined");
         content.addView(hwCard);
 
         // 2. Profile Preset Strip
@@ -262,6 +264,20 @@ public final class SettingsActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
         clrLp.topMargin = dp(8);
         gpuCard.addView(clearCacheBtn, clrLp);
+
+        int badCount = DeviceProfile.warmBadCount(this);
+        Button clearQuarantineBtn = pillButton(
+                getString(R.string.setting_reset_quarantine, badCount),
+                false, v -> {
+                    int cleared = DeviceProfile.clearQuarantine(this);
+                    Toast.makeText(this, getString(R.string.setting_quarantine_cleared, cleared),
+                            Toast.LENGTH_SHORT).show();
+                    rebuildContent();
+                });
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        qLp.topMargin = dp(8);
+        gpuCard.addView(clearQuarantineBtn, qLp);
         content.addView(gpuCard);
 
         // 4. Display, VSync & Native Android APIs
@@ -292,6 +308,12 @@ public final class SettingsActivity extends Activity {
                     markCustom();
                 });
 
+        addSwitchRow(dispCard, getString(R.string.setting_native_aaudio),
+                getString(R.string.setting_native_aaudio_desc), cfg.nativeAaudio, checked -> {
+                    cfg.nativeAaudio = checked;
+                    markCustom();
+                });
+
         addSegmentedRow(dispCard, getString(R.string.setting_thermal_policy),
                 new String[] {"Balanced", "Aggressive", "Off"},
                 new String[] {DeviceProfile.THERMAL_BALANCED, DeviceProfile.THERMAL_AGGRESSIVE, DeviceProfile.THERMAL_OFF},
@@ -303,6 +325,12 @@ public final class SettingsActivity extends Activity {
         addSwitchRow(sysCard, getString(R.string.setting_low_ram),
                 getString(R.string.setting_low_ram_desc), cfg.lowRamMode, checked -> {
                     cfg.lowRamMode = checked;
+                    markCustom();
+                });
+
+        addSwitchRow(sysCard, getString(R.string.setting_minimal_services),
+                getString(R.string.setting_minimal_services_desc), cfg.minimalServices, checked -> {
+                    cfg.minimalServices = checked;
                     markCustom();
                 });
 
@@ -333,9 +361,9 @@ public final class SettingsActivity extends Activity {
 
         // 6. Diagnostics & Switchable Logs
         LinearLayout diagCard = card(getString(R.string.settings_diag_header));
-        addSegmentedRow(diagCard, getString(R.string.setting_log_viewer),
-                new String[] {"gpu-host", "gpu-probe", "ikernel"},
-                new String[] {"gpu-host.log", "gpu-probe.log", "ikernel.log"},
+        addSegmentedRow(diagCard, getString(R.string.setting_log_viewer, activeLogFile),
+                new String[] {"gpu-host", "gpu-probe", "ikernel", "profile.json"},
+                new String[] {"gpu-host.log", "gpu-probe.log", "ikernel.log", "device-profile.json"},
                 activeLogFile, val -> {
                     activeLogFile = val;
                     if (logView != null) logView.setText(readLogTail(activeLogFile));
@@ -563,6 +591,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private String readLogTail(String fileName) {
+        if ("device-profile.json".equals(fileName)) {
+            String summary = DeviceProfile.readDeviceProfileSummary(this);
+            return summary.isEmpty() ? getString(R.string.settings_log_empty, "gpu/cache/device-profile.json") : summary;
+        }
         File f = new File(Kernel.home(this), fileName);
         if (!f.exists() || f.length() == 0) {
             return getString(R.string.settings_log_empty, fileName);

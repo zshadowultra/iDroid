@@ -168,6 +168,9 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     *gp<d::stat64_>(out) = cached;
     return Sys::ok();
   }
+  if (stat_cache::lookup_missing(host_path, follow)) {
+    return Sys::fail(d::err(ENOENT));
+  }
   struct stat st;
   int r = follow ? stat(host_path, &st) : lstat(host_path, &st);
   bool raw;
@@ -177,7 +180,10 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     d::stat_from_linux(st, gp<d::stat64_>(out));
     return Sys::ok();
   }
-  if (r != 0) return Sys::fail(d::err(errno));
+  if (r != 0) {
+    if (errno == ENOENT) stat_cache::store_missing(host_path, follow);
+    return Sys::fail(d::err(errno));
+  }
   d::apply_guest_mode(st, host_path, -1, follow);
   d::stat_from_linux(st, gp<d::stat64_>(out));
   gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);

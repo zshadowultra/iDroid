@@ -61,12 +61,17 @@ final class GuestFiles {
     }
 
     /**
-     * Keeps launchd.plist synchronized with the user's 8 GB Low-RAM profile toggle by
-     * checking `.launchd.pruned` and invoking `fwprep job -apply-profile [-low-ram]`.
+     * Keeps launchd.plist synchronized with the user's 8 GB Low-RAM and Tier-0.5 Minimal
+     * Services toggles by checking `.launchd.pruned` and invoking
+     * `fwprep job -apply-profile [-low-ram] [-minimal-services]`.
      */
-    static void syncLaunchdProfile(Context c, File root, boolean lowRam) {
+    static void syncLaunchdProfile(Context c, File root, boolean lowRam, boolean minimalServices) {
         File stamp = new File(root, "System/Library/xpc/.launchd.pruned");
-        String want = lowRam ? "p1-2-v4-lowram\n" : "p1-2-v4-std\n";
+        final String want;
+        if (lowRam && minimalServices) want = "p1-2-v6-lowram-min\n";
+        else if (lowRam) want = "p1-2-v6-lowram\n";
+        else if (minimalServices) want = "p1-2-v6-std-min\n";
+        else want = "p1-2-v6-std\n";
         try {
             if (stamp.exists()) {
                 String have = new String(readAll(stamp), java.nio.charset.StandardCharsets.UTF_8);
@@ -81,6 +86,7 @@ final class GuestFiles {
             cmd.add(root.getPath());
             cmd.add("-apply-profile");
             if (lowRam) cmd.add("-low-ram");
+            if (minimalServices) cmd.add("-minimal-services");
             Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
