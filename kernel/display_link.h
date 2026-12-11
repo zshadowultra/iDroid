@@ -10,17 +10,23 @@
 // carries the packets and their file descriptors between them (tools/display-relay.c).
 //
 // Host to app:
-//   a buffer:  'IDBF', id low, id high, width, height. The next packet is the buffer's handle,
-//              as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent once a buffer, before
-//              its first frame.
-//   a frame:   'IDFR', id low, id high, sequence, fence. The buffer `id` holds the panel's
-//              picture; with fence 1 the packet carries one file descriptor, a sync fence that
-//              signals once the GPU has finished drawing it.
+//   a buffer:       'IDBF', id low, id high, width, height. The next packet is the buffer's handle,
+//                   as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent once a buffer, before
+//                   its first frame.
+//   a frame:        'IDFR', id low, id high, sequence, fence. The buffer `id` holds the panel's
+//                   picture; with fence 1 the packet carries one file descriptor, a sync fence that
+//                   signals once the GPU has finished drawing it.
+//   frame timing:   'IDFT', work_ns low, work_ns high, target_ns, render_tid. Reported after each
+//                   presented frame so the Android app can feed ADPF (APerformanceHintSession).
 // App to host:
-//   released:  'IDRL', sequence. The frame is off the screen (or was never shown): the host may
-//              draw into its buffer again.
-//   showing:   'IDSH', 1 or 0. Whether the app has a surface to show frames on: sent as the
-//              link begins and at each change. While it has none the host sends no frame.
+//   released:       'IDRL', sequence. The frame is off the screen (or was never shown): the host may
+//                   draw into its buffer again.
+//   showing:        'IDSH', 1 or 0. Whether the app has a surface to show frames on: sent as the
+//                   link begins and at each change. While it has none the host sends no frame.
+//   hardware vsync: 'IDVS', vsync_ns low, vsync_ns high, period_ns, refresh_hz. Driven directly by
+//                   Android's AChoreographer 64-bit hardware VSync callback.
+//   pressure:       'IDPR', thermal_status (0..6), trim_level, glass_scale_permille, target_hz.
+//                   Driven by AThermalManager & ComponentCallbacks2.onTrimMemory().
 //
 // Plain C, so the app's native side, the relay and the host all include it.
 #pragma once
@@ -29,10 +35,13 @@
 #define IDROID_DISPLAY_LINK_NAME "idroid-display"
 
 enum {
-  kDisplayBuffer = 0x46424449,    // 'IDBF'
-  kDisplayFrame = 0x52464449,     // 'IDFR'
-  kDisplayReleased = 0x4c524449,  // 'IDRL'
-  kDisplayShowing = 0x48534449,   // 'IDSH'
+  kDisplayBuffer = 0x46424449,       // 'IDBF'
+  kDisplayFrame = 0x52464449,        // 'IDFR'
+  kDisplayFrameTiming = 0x54464449,  // 'IDFT'
+  kDisplayReleased = 0x4c524449,     // 'IDRL'
+  kDisplayShowing = 0x48534449,      // 'IDSH'
+  kDisplayVsync = 0x53564449,        // 'IDVS'
+  kDisplayPressure = 0x52504449,     // 'IDPR'
 };
 
 struct DisplayPacket {

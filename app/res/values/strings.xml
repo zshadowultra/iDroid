@@ -114,4 +114,66 @@
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
+
+    <!-- Settings, Hardware Profiles, and Boot-Time Floating Icon -->
+    <string name="shortcut_settings_short">Settings</string>
+    <string name="shortcut_settings_long">Performance &amp; Graphics Profiles</string>
+
+    <string name="settings_title">Settings &amp; Profiles</string>
+    <string name="settings_reset_auto">Reset to Auto</string>
+    <string name="settings_reset_done">Reset to Auto-detected hardware profile</string>
+    <string name="settings_apply_restart">Apply &amp; Restart iOS</string>
+    <string name="settings_restarting">Applying profile and restarting iOS…</string>
+
+    <string name="settings_hw_header">Detected Hardware</string>
+    <string name="settings_profiles_header">Performance Profile</string>
+    <string name="settings_profiles_desc">Auto detects your GPU, RAM, CPU cores, and refresh rate. Picking any custom knob below switches to Custom.</string>
+    <string name="profile_auto">Auto (Recommended)</string>
+    <string name="profile_mali_balanced">Mali / Mid-Range 8 GB Balanced</string>
+    <string name="profile_max_120hz">Max Performance (120 Hz)</string>
+    <string name="profile_battery_lite">Battery / Ultra-Lite</string>
+    <string name="profile_flagship">Flagship Native</string>
+    <string name="profile_cpu_safe">CPU Safe Mode</string>
+    <string name="profile_custom">Custom</string>
+
+    <string name="settings_gpu_header">Graphics &amp; Shaders</string>
+    <string name="setting_gpu_mode">GPU Backend</string>
+    <string name="setting_glass_scale">Liquid Glass Blur Scale</string>
+    <string name="setting_glass_adaptive">Adaptive Thermal Blur</string>
+    <string name="setting_glass_adaptive_desc">Automatically steps Liquid Glass blur down under thermal load (0.5x → 0.375x → 0.25x).</string>
+    <string name="setting_attachment_mode">Color Attachment Read Mode</string>
+    <string name="setting_surface_ram">IOSurface RAM Ceiling</string>
+    <string name="setting_shader_replace">Surgical Shader Replacement</string>
+    <string name="setting_shader_replace_desc">Swap broken or overly heavy iOS shaders with vendor-safe SPIR-V replacements.</string>
+    <string name="setting_turnip_loader">Bundled Turnip Driver (Adreno)</string>
+    <string name="setting_turnip_loader_desc">Load Mesa Turnip via libadrenotools on supported Adreno 7xx GPUs.</string>
+    <string name="setting_clear_cache">Clear Shader &amp; PSO Cache (%1$s)</string>
+    <string name="setting_cache_cleared">Cleared %1$s of shader/PSO cache</string>
+
+    <string name="settings_display_header">Display, VSync &amp; Frame Pacing</string>
+    <string name="setting_refresh_cap">Refresh Rate Cap</string>
+    <string name="setting_vsync">Hardware VSync (AChoreographer)</string>
+    <string name="setting_vsync_desc">Drive iOS CADisplayLink from hardware display VSync timestamps.</string>
+    <string name="setting_adpf">ADPF Performance Hints</string>
+    <string name="setting_adpf_desc">Report frame durations to Android\'s scheduler to keep big cores and GPU boosted during animations.</string>
+    <string name="setting_afbc">AFBC Zero-Copy Compositing</string>
+    <string name="setting_afbc_desc">Enable Arm Frame Buffer Compression on AHardwareBuffer surfaces to save LPDDR bandwidth.</string>
+    <string name="setting_thermal_policy">Thermal &amp; Memory Trim Policy</string>
+
+    <string name="settings_system_header">Memory, Scheduler &amp; Overlay</string>
+    <string name="setting_low_ram">8 GB Low-RAM Daemon Profile</string>
+    <string name="setting_low_ram_desc">Trim non-essential background iOS daemons while preserving SpringBoard, icons, and audio.</string>
+    <string name="setting_affinity">big.LITTLE CPU Affinity</string>
+    <string name="setting_affinity_desc">Pin SpringBoard, backboardd, and GPU threads to performance cores and background daemons to efficiency cores.</string>
+    <string name="setting_stat_cache">Immutable System Stat Cache</string>
+    <string name="setting_stat_cache_desc">Cache read-only /System and /Applications stat64 lookups to accelerate icon and asset loading.</string>
+    <string name="setting_boot_icon">Show Settings Icon During Boot</string>
+    <string name="setting_boot_icon_desc">Display a floating gear button in the top-right corner while iOS is starting up.</string>
+    <string name="setting_pinned_pill">Keep Settings Button Always Visible</string>
+    <string name="setting_pinned_pill_desc">Keep a subtle floating settings button visible even after iOS reaches the Home Screen (3-finger long-press always opens Settings).</string>
+
+    <string name="settings_diag_header">Diagnostics &amp; Logs</string>
+    <string name="setting_log_viewer">View %1$s</string>
+    <string name="settings_log_empty">No log found at files/%1$s yet.</string>
+    <string name="settings_copy_diag">Copy Hardware &amp; Profile Summary</string>
 </resources>

@@ -3,9 +3,19 @@
 // view (a child of its surface), which SurfaceFlinger composes or scans out as it is. Nothing
 // is copied: not into this process, not into a bitmap.
 //
-// Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
+// Track D additions (all dynamically resolved via dlsym so Android 10+ loading never breaks):
+//   - Hardware VSync via AChoreographer_postFrameCallback64 / registerRefreshRateCallback
+//     sending 'IDVS' packets directly to gpu-host.
+//   - ADPF (APerformanceHintManager / APerformanceHintSession, API 33+) registering active
+//     render TIDs (with clean teardown & re-registration on client restart, zero stale TIDs)
+//     and reporting actual frame durations from 'IDFT' packets against target 60/120 Hz budget.
+//   - Native AThermalManager (API 30+) + ComponentCallbacks2.onTrimMemory() sending live
+//     'IDPR' pressure packets so gpu-host scales down Liquid Glass blur & trims caches while
+//     keeping hardware GPU active.
+#include <android/choreographer.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
 #include <dlfcn.h>
@@ -14,9 +24,11 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -24,7 +36,7 @@
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
-enum { kBuffers = 16 };
+enum { kBuffers = 16, kMaxAdpfTids = 16 };
 struct Buffer {
   uint64_t id;
   AHardwareBuffer* buffer;
@@ -42,6 +54,62 @@ static void layer_drop(struct Layer* layer) {  // g_lock held
   if (--layer->holds) return;
   ASurfaceControl_release(layer->control);
   free(layer);
+}
+
+// ---- Dynamic NDK API 30-33+ function pointers (ADPF, AThermalManager, AChoreographer) -----
+
+typedef struct APerformanceHintManager APerformanceHintManager;
+typedef struct APerformanceHintSession APerformanceHintSession;
+typedef struct AThermalManager AThermalManager;
+typedef void (*AThermal_StatusCallback)(void* data, int32_t status);
+
+static APerformanceHintManager* (*fn_adpf_get_manager)(void);
+static APerformanceHintSession* (*fn_adpf_create_session)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
+static int (*fn_adpf_report_work)(APerformanceHintSession*, int64_t);
+static int (*fn_adpf_update_target)(APerformanceHintSession*, int64_t);
+static int (*fn_adpf_set_threads)(APerformanceHintSession*, const int32_t*, size_t);
+static void (*fn_adpf_close_session)(APerformanceHintSession*);
+
+static AThermalManager* (*fn_thermal_acquire)(void);
+static void (*fn_thermal_release)(AThermalManager*);
+static int (*fn_thermal_register)(AThermalManager*, AThermal_StatusCallback, void*);
+static int (*fn_thermal_unregister)(AThermalManager*, AThermal_StatusCallback, void*);
+static int32_t (*fn_thermal_get_status)(AThermalManager*);
+
+static AChoreographer* (*fn_choreo_get)(void);
+static void (*fn_choreo_post64)(AChoreographer*, AChoreographer_frameCallback64, void*, uint32_t);
+static void (*fn_choreo_reg_rate)(AChoreographer*, AChoreographer_refreshRateCallback, void*);
+
+static int g_ndk_resolved = 0;
+
+static void resolve_ndk_apis(void) {
+  if (g_ndk_resolved) return;
+  g_ndk_resolved = 1;
+  fn_adpf_get_manager = (APerformanceHintManager* (*)(void))dlsym(RTLD_DEFAULT, "APerformanceHint_getManager");
+  fn_adpf_create_session = (APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t))
+      dlsym(RTLD_DEFAULT, "APerformanceHint_createSession");
+  fn_adpf_report_work = (int (*)(APerformanceHintSession*, int64_t))
+      dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+  fn_adpf_update_target = (int (*)(APerformanceHintSession*, int64_t))
+      dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
+  fn_adpf_set_threads = (int (*)(APerformanceHintSession*, const int32_t*, size_t))
+      dlsym(RTLD_DEFAULT, "APerformanceHint_setThreads");
+  fn_adpf_close_session = (void (*)(APerformanceHintSession*))
+      dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession");
+
+  fn_thermal_acquire = (AThermalManager* (*)(void))dlsym(RTLD_DEFAULT, "AThermal_acquireManager");
+  fn_thermal_release = (void (*)(AThermalManager*))dlsym(RTLD_DEFAULT, "AThermal_releaseManager");
+  fn_thermal_register = (int (*)(AThermalManager*, AThermal_StatusCallback, void*))
+      dlsym(RTLD_DEFAULT, "AThermal_registerThermalStatusListener");
+  fn_thermal_unregister = (int (*)(AThermalManager*, AThermal_StatusCallback, void*))
+      dlsym(RTLD_DEFAULT, "AThermal_unregisterThermalStatusListener");
+  fn_thermal_get_status = (int32_t (*)(AThermalManager*))dlsym(RTLD_DEFAULT, "AThermal_getCurrentThermalStatus");
+
+  fn_choreo_get = (AChoreographer* (*)(void))dlsym(RTLD_DEFAULT, "AChoreographer_getInstance");
+  fn_choreo_post64 = (void (*)(AChoreographer*, AChoreographer_frameCallback64, void*, uint32_t))
+      dlsym(RTLD_DEFAULT, "AChoreographer_postFrameCallback64");
+  fn_choreo_reg_rate = (void (*)(AChoreographer*, AChoreographer_refreshRateCallback, void*))
+      dlsym(RTLD_DEFAULT, "AChoreographer_registerRefreshRateCallback");
 }
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -62,8 +130,155 @@ static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 
-// The layer's frame rate goes with the next transaction where it changed (g_lock held). The
-// call is Android 11's, looked up: this library loads from 10.
+// Track D runtime state (guarded by g_lock).
+static int g_adpf_enabled = 1;
+static int g_vsync_enabled = 1;
+static int g_glass_base_permille = 500;
+static int g_glass_adaptive = 1;
+static int32_t g_thermal_status = 0;
+static int32_t g_trim_level = 0;
+static uint32_t g_vsync_period_ns = 16666666u;
+static uint32_t g_vsync_hz = 60u;
+static uint64_t g_vsync_count = 0;
+static APerformanceHintManager* g_adpf_mgr = NULL;
+static APerformanceHintSession* g_adpf_session = NULL;
+static int32_t g_adpf_tids[kMaxAdpfTids];
+static size_t g_adpf_tid_count = 0;
+static int64_t g_adpf_target_ns = 16666666ll;
+static AThermalManager* g_thermal_mgr = NULL;
+
+static uint32_t compute_effective_glass_permille(void) {  // g_lock held
+  int base = g_glass_base_permille;
+  if (base < 250) base = 250;
+  if (base > 1000) base = 1000;
+  if (!g_glass_adaptive) return (uint32_t)base;
+  if (g_thermal_status >= 3 || g_trim_level >= 15) return base < 250 ? (uint32_t)base : 250u;
+  if (g_thermal_status == 2 || g_trim_level >= 10) return base < 375 ? (uint32_t)base : 375u;
+  return (uint32_t)base;
+}
+
+static void send_pressure_locked(void) {  // g_lock held
+  if (g_client < 0) return;
+  uint32_t target_hz = g_rate > 0 ? (uint32_t)(g_rate + 0.5f) : g_vsync_hz;
+  struct DisplayPacket p = {kDisplayPressure, (uint32_t)g_thermal_status, (uint32_t)g_trim_level,
+                            compute_effective_glass_permille(), target_hz};
+  send(g_client, &p, sizeof p, MSG_NOSIGNAL);
+}
+
+// Clean ADPF session lifecycle: tear down stale TIDs when host disconnects and re-create on valid TIDs.
+static void adpf_teardown_locked(void) {  // g_lock held
+  if (g_adpf_session && fn_adpf_close_session) {
+    fn_adpf_close_session(g_adpf_session);
+  }
+  g_adpf_session = NULL;
+  g_adpf_tid_count = 0;
+}
+
+static int adpf_tid_valid(int32_t tid) {
+  if (tid <= 0) return 0;
+  return syscall(SYS_tgkill, getpid(), tid, 0) == 0 || errno == EPERM;
+}
+
+static void adpf_register_tid_locked(int32_t tid) {  // g_lock held
+  if (!g_adpf_enabled || tid <= 0 || !fn_adpf_get_manager || !fn_adpf_create_session) return;
+  for (size_t i = 0; i < g_adpf_tid_count; ++i) {
+    if (g_adpf_tids[i] == tid) return;
+  }
+  // Prune any dead TIDs before adding a new one (strict invariant: zero stale TIDs passed to ADPF).
+  size_t write = 0;
+  for (size_t i = 0; i < g_adpf_tid_count; ++i) {
+    if (adpf_tid_valid(g_adpf_tids[i])) g_adpf_tids[write++] = g_adpf_tids[i];
+  }
+  g_adpf_tid_count = write;
+  if (g_adpf_tid_count < kMaxAdpfTids && adpf_tid_valid(tid)) {
+    g_adpf_tids[g_adpf_tid_count++] = tid;
+  }
+  if (g_adpf_tid_count == 0) {
+    adpf_teardown_locked();
+    return;
+  }
+  if (!g_adpf_mgr) g_adpf_mgr = fn_adpf_get_manager();
+  if (!g_adpf_mgr) return;
+  if (!g_adpf_session) {
+    g_adpf_session = fn_adpf_create_session(g_adpf_mgr, g_adpf_tids, g_adpf_tid_count, g_adpf_target_ns);
+  } else if (fn_adpf_set_threads) {
+    fn_adpf_set_threads(g_adpf_session, g_adpf_tids, g_adpf_tid_count);
+  }
+}
+
+static void adpf_report_locked(int64_t work_ns, int64_t target_ns, int32_t render_tid) {  // g_lock held
+  if (!g_adpf_enabled) return;
+  if (target_ns >= 4000000ll && target_ns <= 50000000ll && target_ns != g_adpf_target_ns) {
+    g_adpf_target_ns = target_ns;
+    if (g_adpf_session && fn_adpf_update_target) {
+      fn_adpf_update_target(g_adpf_session, g_adpf_target_ns);
+    }
+  }
+  // Register both this display-link thread and the reported host render TID (when same-process/valid).
+  adpf_register_tid_locked((int32_t)syscall(SYS_gettid));
+  if (render_tid > 0) adpf_register_tid_locked(render_tid);
+  if (g_adpf_session && fn_adpf_report_work && work_ns > 0) {
+    fn_adpf_report_work(g_adpf_session, work_ns);
+  }
+}
+
+static void on_thermal_status(void* data, int32_t status) {
+  (void)data;
+  pthread_mutex_lock(&g_lock);
+  if (status != g_thermal_status) {
+    g_thermal_status = status;
+    LOGI("display link: thermal status -> %d (glass=%u%%)", status, compute_effective_glass_permille() / 10);
+    send_pressure_locked();
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+static void on_refresh_rate(int64_t vsync_period_ns, void* data) {
+  (void)data;
+  if (vsync_period_ns <= 0) return;
+  pthread_mutex_lock(&g_lock);
+  g_vsync_period_ns = (uint32_t)vsync_period_ns;
+  g_vsync_hz = (uint32_t)((1000000000ll + vsync_period_ns / 2) / vsync_period_ns);
+  pthread_mutex_unlock(&g_lock);
+}
+
+static void on_vsync_frame64(int64_t frame_time_ns, void* data) {
+  AChoreographer* ch = (AChoreographer*)data;
+  pthread_mutex_lock(&g_lock);
+  ++g_vsync_count;
+  if (g_vsync_enabled && g_client >= 0 && g_layer != NULL) {
+    uint32_t period = g_vsync_period_ns;
+    uint32_t hz = g_vsync_hz;
+    if (g_rate > 0 && g_rate < (float)hz) {
+      hz = (uint32_t)(g_rate + 0.5f);
+      if (hz > 0) period = (uint32_t)(1000000000ull / hz);
+    }
+    struct DisplayPacket p = {kDisplayVsync, (uint32_t)(uint64_t)frame_time_ns,
+                              (uint32_t)((uint64_t)frame_time_ns >> 32), period, hz};
+    send(g_client, &p, sizeof p, MSG_NOSIGNAL);
+  }
+  pthread_mutex_unlock(&g_lock);
+  if (ch && fn_choreo_post64) {
+    fn_choreo_post64(ch, on_vsync_frame64, ch, 0);
+  }
+}
+
+static void* vsync_main(void* arg) {
+  (void)arg;
+  resolve_ndk_apis();
+  ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+  if (!looper || !fn_choreo_get || !fn_choreo_post64) return NULL;
+  AChoreographer* ch = fn_choreo_get();
+  if (!ch) return NULL;
+  if (fn_choreo_reg_rate) fn_choreo_reg_rate(ch, on_refresh_rate, NULL);
+  fn_choreo_post64(ch, on_vsync_frame64, ch, 0);
+  for (;;) {
+    ALooper_pollOnce(1000, NULL, NULL, NULL);
+  }
+  return NULL;
+}
+
+// The layer's frame rate goes with the next transaction where it changed (g_lock held).
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
   static int looked;
@@ -86,10 +301,9 @@ static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, 0, 0, 0};
   send(g_client, &p, sizeof p, MSG_NOSIGNAL);
+  send_pressure_locked();
 }
 
-// A transaction's end: the frame it replaced is off the screen once its release fence
-// signals. The context is the frame replaced.
 struct Shown {
   uint32_t generation;
   uint32_t replaced_seq;
@@ -113,7 +327,6 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   free(shown);
 }
 
-// Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
   ASurfaceTransaction_setVisibility(t, g_layer->control,
@@ -121,7 +334,6 @@ static void set_shown(ASurfaceTransaction* t) {
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
 }
 
-// Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
 static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq) {
   if (!g_layer) {
     if (fence >= 0) close(fence);
@@ -166,6 +378,7 @@ static void serve(int fd) {
   g_client = fd;
   ++g_generation;
   g_on_screen = 0;
+  adpf_teardown_locked();  // clean slate for newly connected gpu-host process
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
@@ -219,6 +432,13 @@ static void serve(int fd) {
         send_released(fd, p.c);
       }
       pthread_mutex_unlock(&g_lock);
+    } else if (p.magic == kDisplayFrameTiming) {
+      if (fence >= 0) close(fence);
+      int64_t work_ns = (int64_t)(((uint64_t)p.b << 32) | p.a);
+      int64_t target_ns = (int64_t)p.c;
+      pthread_mutex_lock(&g_lock);
+      adpf_report_locked(work_ns, target_ns, (int32_t)p.d);
+      pthread_mutex_unlock(&g_lock);
     } else {
       if (fence >= 0) close(fence);
       break;
@@ -228,8 +448,9 @@ static void serve(int fd) {
   g_client = -1;
   ++g_generation;
   g_on_screen = 0;
+  adpf_teardown_locked();
   forget_buffers();
-  apply(NULL, 0, 0, -1, 0);  // the layer hides: what is under it shows
+  apply(NULL, 0, 0, -1, 0);
   pthread_mutex_unlock(&g_lock);
   close(fd);
   LOGI("display link: the host is gone");
@@ -260,7 +481,26 @@ static void* listen_main(void* arg) {
   return NULL;
 }
 
-// The surface the layer lies on (null: none), from the panel's view.
+static void ensure_started_locked(void) {  // g_lock held
+  if (g_started) return;
+  g_started = 1;
+  resolve_ndk_apis();
+  if (fn_thermal_acquire && fn_thermal_register) {
+    g_thermal_mgr = fn_thermal_acquire();
+    if (g_thermal_mgr) {
+      if (fn_thermal_get_status) g_thermal_status = fn_thermal_get_status(g_thermal_mgr);
+      fn_thermal_register(g_thermal_mgr, on_thermal_status, NULL);
+    }
+  }
+  pthread_t t1, t2;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  pthread_create(&t1, &attr, listen_main, NULL);
+  pthread_create(&t2, &attr, vsync_main, NULL);
+  pthread_attr_destroy(&attr);
+}
+
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
   (void)cls;
   pthread_mutex_lock(&g_lock);
@@ -274,39 +514,33 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_layer->control = control;
     g_layer->holds = 1;
   }
-  g_rate_set = 0;  // a new layer has no rate yet
-  // The frame that was on the old layer went with it.
+  g_rate_set = 0;
   if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq);
   g_on_screen = 0;
   send_showing();
-  if (!g_started) {
-    g_started = 1;
-    pthread_t t;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
-    pthread_attr_destroy(&attr);
-  }
+  ensure_started_locked();
   pthread_mutex_unlock(&g_lock);
 }
 
-// How many pictures a second the host sends at most.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
+  if (hz > 0) {
+    g_adpf_target_ns = (int64_t)(1000000000.0 / (double)hz);
+    if (g_adpf_session && fn_adpf_update_target) fn_adpf_update_target(g_adpf_session, g_adpf_target_ns);
+  }
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
   }
+  send_pressure_locked();
   pthread_mutex_unlock(&g_lock);
 }
 
-// The panel's rectangle on the surface, in its pixels, and whether the panel is on.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
                                                                    jint width, jint height, jboolean on) {
   (void)env;
@@ -328,7 +562,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   pthread_mutex_unlock(&g_lock);
 }
 
-// How much the layer shows, from 0 (hidden) to 1: the panel fades in over the boot animation.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, jclass cls, jfloat alpha) {
   (void)env;
   (void)cls;
@@ -347,7 +580,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
   pthread_mutex_unlock(&g_lock);
 }
 
-// How many frames the host has sent: the panel tells from them when iOS's screen moves.
 JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
@@ -355,4 +587,37 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
   int64_t n = g_frames;
   pthread_mutex_unlock(&g_lock);
   return n;
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_nativeConfigureTuning(JNIEnv* env, jclass cls,
+                                                                               jboolean adpf, jboolean vsync,
+                                                                               jint glassPermille, jboolean adaptiveGlass) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_adpf_enabled = adpf ? 1 : 0;
+  if (!g_adpf_enabled) adpf_teardown_locked();
+  g_vsync_enabled = vsync ? 1 : 0;
+  g_glass_base_permille = glassPermille;
+  g_glass_adaptive = adaptiveGlass ? 1 : 0;
+  send_pressure_locked();
+  pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_nativeReportTrimMemory(JNIEnv* env, jclass cls, jint level) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_trim_level = level;
+  send_pressure_locked();
+  pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT jint JNICALL Java_dev_idroid_panel_DisplayLink_nativeThermalStatus(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  int32_t s = g_thermal_status;
+  pthread_mutex_unlock(&g_lock);
+  return s;
 }

@@ -35,6 +35,8 @@ add_executable(ikernel
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/hostlink.cpp
+  kernel/profile.cpp
+  kernel/stat_cache.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
 )

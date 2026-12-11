@@ -116,59 +116,103 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
+struct ScanBandState {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint64_t> band_hashes;
+};
+
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
-uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+// Uses 64-row dirty-band hashing so unchanged horizontal bands reuse the previously
+// swizzled RGBA rows in `out` while preserving 100% wire compatibility with clients.
+uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height, ScanBandState* bands) {
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
   Picture p;
   if (!lock || !unlock || !lock(&p)) return 0;
-  out->resize(static_cast<size_t>(p.width) * p.height * 4);
-  uint8_t* d = out->data();
+  const size_t total_bytes = static_cast<size_t>(p.width) * p.height * 4;
+  const bool reset_bands = !bands || bands->width != p.width || bands->height != p.height ||
+                           out->size() != total_bytes;
+  out->resize(total_bytes);
+  constexpr uint32_t kBandRows = 64;
+  const uint32_t nbands = (p.height + kBandRows - 1) / kBandRows;
+  if (bands && reset_bands) {
+    bands->width = p.width;
+    bands->height = p.height;
+    bands->band_hashes.assign(nbands, 0);
+  }
+
   constexpr uint64_t kPrime = 0x100000001b3ull;
-  uint64_t h0 = 0xcbf29ce484222325ull ^ (static_cast<uint64_t>(p.width) << 32 | p.height);
-  uint64_t h1 = 0x9e3779b97f4a7c15ull ^ h0;
-  uint64_t h2 = 0xbf58476d1ce4e5b9ull ^ h1;
-  uint64_t h3 = 0x94d049bb133111ebull ^ h2;
+  uint64_t frame_hash = 0xcbf29ce484222325ull ^ (static_cast<uint64_t>(p.width) << 32 | p.height);
 #ifdef __aarch64__
   const uint8x16_t kSwiz = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
 #endif
-  for (uint32_t y = 0; y < p.height; ++y) {
-    const uint8_t* s = p.bgra + y * p.bytes_per_row;
-    uint32_t x = 0;
+
+  for (uint32_t b = 0; b < nbands; ++b) {
+    const uint32_t y0 = b * kBandRows;
+    const uint32_t y1 = (y0 + kBandRows < p.height) ? (y0 + kBandRows) : p.height;
+
+    // Fast read-only hash pass over the 64-row band's source BGRA memory.
+    uint64_t h0 = 0xcbf29ce484222325ull ^ b;
+    uint64_t h1 = 0x9e3779b97f4a7c15ull ^ h0;
+    for (uint32_t y = y0; y < y1; ++y) {
+      const uint8_t* s = p.bgra + y * p.bytes_per_row;
+      uint32_t x = 0;
 #ifdef __aarch64__
-    for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
-      uint8x16_t v0 = vld1q_u8(s);
-      uint8x16_t v1 = vld1q_u8(s + 16);
-      uint8x16_t v2 = vld1q_u8(s + 32);
-      uint8x16_t v3 = vld1q_u8(s + 48);
-      vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
-      vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
-      vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
-      vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
-      uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
-      uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
-      h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
-      h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
-      h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
-      h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
-    }
+      for (; x + 16 <= p.width; x += 16, s += 64) {
+        uint64x2_t q0 = veorq_u64(vld1q_u64(reinterpret_cast<const uint64_t*>(s)),
+                                  vld1q_u64(reinterpret_cast<const uint64_t*>(s + 32)));
+        uint64x2_t q1 = veorq_u64(vld1q_u64(reinterpret_cast<const uint64_t*>(s + 16)),
+                                  vld1q_u64(reinterpret_cast<const uint64_t*>(s + 48)));
+        h0 = (h0 ^ vgetq_lane_u64(q0, 0) ^ vgetq_lane_u64(q1, 0)) * kPrime;
+        h1 = (h1 ^ vgetq_lane_u64(q0, 1) ^ vgetq_lane_u64(q1, 1)) * kPrime;
+      }
 #endif
-    for (; x < p.width; ++x, s += 4, d += 4) {
-      uint32_t px;
-      memcpy(&px, s, 4);
-      h0 = (h0 ^ px) * kPrime;
-      d[0] = s[2];
-      d[1] = s[1];
-      d[2] = s[0];
-      d[3] = 0xff;
+      for (; x < p.width; ++x, s += 4) {
+        uint32_t px;
+        memcpy(&px, s, 4);
+        h0 = (h0 ^ px) * kPrime;
+      }
+    }
+    uint64_t band_hash = h0 ^ (h1 * 0x9e3779b97f4a7c15ull);
+    if (band_hash == 0) band_hash = 1;
+    frame_hash = (frame_hash ^ band_hash) * kPrime;
+
+    // If this band is bit-identical to the previous scan, skip swizzling its RGBA rows.
+    if (bands && !reset_bands && bands->band_hashes[b] == band_hash) {
+      continue;
+    }
+    if (bands) bands->band_hashes[b] = band_hash;
+
+    for (uint32_t y = y0; y < y1; ++y) {
+      const uint8_t* s = p.bgra + y * p.bytes_per_row;
+      uint8_t* d = out->data() + static_cast<size_t>(y) * p.width * 4;
+      uint32_t x = 0;
+#ifdef __aarch64__
+      for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
+        uint8x16_t v0 = vld1q_u8(s);
+        uint8x16_t v1 = vld1q_u8(s + 16);
+        uint8x16_t v2 = vld1q_u8(s + 32);
+        uint8x16_t v3 = vld1q_u8(s + 48);
+        vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
+        vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
+        vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
+        vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
+      }
+#endif
+      for (; x < p.width; ++x, s += 4, d += 4) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 0xff;
+      }
     }
   }
   unlock();
   *width = p.width;
   *height = p.height;
-  uint64_t hash = h0 ^ (h1 * 0x9e3779b97f4a7c15ull) ^ (h2 * 0xbf58476d1ce4e5b9ull) ^ (h3 * 0x94d049bb133111ebull);
-  return hash ? hash : 1;
+  return frame_hash ? frame_hash : 1;
 }
 
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
@@ -185,6 +229,7 @@ void* serve_client(void* arg) {
   pthread_t reader;
   create_host_thread(&reader, nullptr, touch_main, &client);
   std::vector<uint8_t> out;
+  ScanBandState bands;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
   while (true) {
@@ -218,7 +263,7 @@ void* serve_client(void* arg) {
     if (skip) continue;
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
-    uint64_t hash = scan(&out, &w, &h);
+    uint64_t hash = scan(&out, &w, &h, &bands);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;
     hdr[0] = kFrameMagic;

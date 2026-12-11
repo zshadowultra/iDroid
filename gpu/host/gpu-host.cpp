@@ -42,6 +42,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -50,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -82,6 +84,7 @@
 
 #include "gpu_link.h"
 
+#include "device_profile.h"
 #include "display_out.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
@@ -201,6 +204,51 @@ bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+bool g_affinity_auto = false;  // --affinity auto: pin gpu-host ring/service threads to big cores
+bool g_probe_bench = false;    // --probe-bench: emit startup init & device latency telemetry
+std::atomic<bool> g_stopping{false};
+std::atomic<int> g_listener_fd{-1};
+std::atomic<uint32_t> g_live_glass_permille{1000};
+
+// Discovers high-capacity (big) CPU cores via sysfs cpu_capacity / cpufreq and binds the calling
+// thread when a heterogeneous topology exists. Invariant: never passes an empty cpu_set_t (0x0).
+void apply_big_core_affinity() {
+  if (!g_affinity_auto) return;
+  long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+  if (ncpus <= 1 || ncpus > CPU_SETSIZE) return;
+  std::vector<long> cap(static_cast<size_t>(ncpus), 0);
+  long max_cap = 0, min_cap = -1;
+  for (long i = 0; i < ncpus; ++i) {
+    char p[128];
+    long v = 0;
+    snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpu_capacity", i);
+    if (FILE* f = fopen(p, "r")) {
+      if (fscanf(f, "%ld", &v) != 1) v = 0;
+      fclose(f);
+    }
+    if (v <= 0) {
+      snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
+      if (FILE* f = fopen(p, "r")) {
+        if (fscanf(f, "%ld", &v) != 1) v = 0;
+        fclose(f);
+      }
+    }
+    cap[static_cast<size_t>(i)] = v;
+    if (v > max_cap) max_cap = v;
+    if (v > 0 && (min_cap < 0 || v < min_cap)) min_cap = v;
+  }
+  if (max_cap <= 0 || min_cap == max_cap) return;  // homogeneous or sysfs unreadable
+  const long threshold = min_cap + (max_cap - min_cap) / 2;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (long i = 0; i < ncpus; ++i) {
+    if (cap[static_cast<size_t>(i)] >= threshold) CPU_SET(static_cast<int>(i), &set);
+  }
+  if (CPU_COUNT(&set) == 0) return;  // invariant guard: never set empty affinity mask
+  if (sched_setaffinity(0, sizeof set, &set) == 0) {
+    (void)setpriority(PRIO_PROCESS, 0, -4);
+  }
+}
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -357,10 +405,17 @@ class Host {
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
+    const auto t0 = std::chrono::steady_clock::now();
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
+    const auto init_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     if (status != RVG_OK || !device_) {
-      say("no graphics device (status %u)", status);
+      say("no graphics device (status %u, %lld ms)", status, (long long)init_ms);
       return false;
+    }
+    if (g_probe_bench) {
+      say("probe-bench: create_ms=%lld surface_ram_mib=%llu", (long long)init_ms,
+          (unsigned long long)(ram_size_ >> 20));
     }
     region_ = static_cast<volatile uint8_t*>(rvg_graphics_device_region(device_, &size_));
     // The framebuffer driver's start (ReimsGraphics::start): the device checked, reset, its
@@ -401,7 +456,10 @@ class Host {
     }
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
-    service_ = std::thread([this] { service_loop(); });
+    service_ = std::thread([this] {
+      apply_big_core_affinity();
+      service_loop();
+    });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
     // A context's units hold twice the device's largest buffer.
@@ -418,6 +476,42 @@ class Host {
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
     return true;
+  }
+
+  // Graceful shutdown on SIGTERM/SIGINT: quiesces in-flight GPU work and releases the device so
+  // metal2vulkan flushes its VkPipelineCache to disk within `timeout_ms` (liveness bound: 1500 ms).
+  void shutdown_gracefully(int timeout_ms) {
+    if (shutdown_started_.exchange(true)) return;
+    say("shutting down gracefully (flushing pipeline cache, budget %d ms)", timeout_ms);
+    int ls = g_listener_fd.exchange(-1);
+    if (ls >= 0) {
+      shutdown(ls, SHUT_RDWR);
+      close(ls);
+    }
+    std::atomic<bool> done{false};
+    std::thread releaser([this, &done] {
+      // Call rvg_quiesce_for_exit if exported by libreims_vgpu.so, then release device_.
+      using QuiesceFn = void (*)();
+      auto quiesce = reinterpret_cast<QuiesceFn>(dlsym(RTLD_DEFAULT, "rvg_quiesce_for_exit"));
+      if (quiesce) quiesce();
+      if (device_) {
+        rvg_graphics_device_release(device_);
+        device_ = nullptr;
+      }
+      done.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+      usleep(10000);
+    }
+    if (done.load(std::memory_order_acquire)) {
+      if (releaser.joinable()) releaser.join();
+      say("pipeline cache flushed cleanly");
+      _exit(0);
+    }
+    releaser.detach();
+    say("graceful shutdown timed out after %d ms; exiting", timeout_ms);
+    _exit(0);
   }
 
   // One connection, to its end.
@@ -2667,6 +2761,7 @@ class Host {
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint32_t presents_refused_ = 0;
+  std::atomic<bool> shutdown_started_{false};
 };
 
 }  // namespace
@@ -2674,8 +2769,13 @@ class Host {
 int main(int argc, char** argv) {
   int arg = 1;
   const char* relay = nullptr;
+  const char* shaders_dir = nullptr;
+  const char* cache_dir = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
+  bool surface_ram_explicit = false;
+  bool profile_auto = true;
+  bool afbc_enabled = true;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -2686,6 +2786,7 @@ int main(int argc, char** argv) {
       arg++;
     } else if (!strcmp(argv[arg], "--surface-ram") && arg + 1 < argc) {
       surface_ram_mib = strtoull(argv[++arg], nullptr, 0);
+      surface_ram_explicit = true;
     } else if (!strcmp(argv[arg], "--trace")) {
       g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
@@ -2703,27 +2804,52 @@ int main(int argc, char** argv) {
       free(pair);
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
+    } else if (!strcmp(argv[arg], "--affinity") && arg + 1 < argc) {
+      g_affinity_auto = strcmp(argv[++arg], "auto") == 0;
+    } else if (!strcmp(argv[arg], "--probe-bench")) {
+      g_probe_bench = true;
+    } else if (!strcmp(argv[arg], "--profile") && arg + 1 < argc) {
+      profile_auto = strcmp(argv[++arg], "off") != 0;
+    } else if (!strcmp(argv[arg], "--afbc") && arg + 1 < argc) {
+      afbc_enabled = strcmp(argv[++arg], "0") != 0;
+    } else if (!strcmp(argv[arg], "--shaders-dir") && arg + 1 < argc) {
+      shaders_dir = argv[++arg];
+    } else if (!strcmp(argv[arg], "--cache-dir") && arg + 1 < argc) {
+      cache_dir = argv[++arg];
     } else {
       break;
     }
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--affinity auto] [--probe-bench] [--profile auto|off] [--afbc 0|1] [--shaders-dir DIR] [--cache-dir DIR] [--no-batch] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
-            "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
-            "                   long, its encoders, each render pass's first colour, load, store and draws\n"
-            "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
-            "                   it sets, with the draws made with it, its scissors and its fragment\n"
-            "                   textures; every texture with the low bits of its object\n"
+            "  --affinity auto  pin gpu-host ring/service threads to high-capacity big cores on big.LITTLE SoCs\n"
+            "  --probe-bench    emit startup device-create latency telemetry for auto-benchmarking\n"
+            "  --profile auto   probe Vulkan/RAM/CPU/Storage and auto-export DeviceProfile defaults\n"
+            "  --afbc 0|1       enable AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT for Arm AFBC zero-copy\n"
+            "  --shaders-dir D  directory of surgical SPIR-V replacement shaders (IDROID_SHADERS_DIR)\n"
+            "  --cache-dir D    root directory for decoupled SPIR-V & atomic VkPipelineCache persistence\n"
+            "  --trace          -v, and a line for each command buffer the GPU completed\n"
+            "  --trace-draws    --trace plus per-draw pipeline/scissor/texture detail\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
-            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n");
+            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers\n");
     return 2;
   }
+  if (shaders_dir && shaders_dir[0]) setenv("IDROID_SHADERS_DIR", shaders_dir, 1);
+  if (cache_dir && cache_dir[0]) setenv("IDROID_SHADER_CACHE_DIR", cache_dir, 1);
+  if (profile_auto) {
+    const idroid::profile::DeviceProfile detected = idroid::profile::DeviceProfile::detect_current(cache_dir);
+    detected.export_env();
+    if (!surface_ram_explicit && detected.recommended_surface_ram_mib > 0) {
+      surface_ram_mib = detected.recommended_surface_ram_mib;
+    }
+    say("device-profile: %s", detected.describe().c_str());
+  }
+  apply_big_core_affinity();
   const char* path = argv[arg];
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
@@ -2745,21 +2871,39 @@ int main(int argc, char** argv) {
     say("cannot listen on %s: %s", path, strerror(errno));
     return 1;
   }
-  // SIGUSR1 (the rings) and SIGUSR2 (the threads) are taken by one thread that waits for them
-  // (blocked in every other, from here).
+  g_listener_fd.store(listener, std::memory_order_release);
+  // SIGUSR1 (the rings), SIGUSR2 (the threads), and SIGTERM/SIGINT (graceful pipeline-cache flush)
+  // are handled by one dedicated signal thread (blocked in every other thread from here).
   sigset_t dump_set;
   sigemptyset(&dump_set);
   sigaddset(&dump_set, SIGUSR1);
   sigaddset(&dump_set, SIGUSR2);
+  sigaddset(&dump_set, SIGTERM);
+  sigaddset(&dump_set, SIGINT);
   pthread_sigmask(SIG_BLOCK, &dump_set, nullptr);
   threads::install();
   static Host host;
   static DisplayOut display(say);
-  if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
+  display.set_pressure_callback([](uint32_t thermal, uint32_t trim, uint32_t glass_permille, uint32_t hz) {
+    if (glass_permille >= 250 && glass_permille <= 1000) {
+      g_live_glass_permille.store(glass_permille, std::memory_order_release);
+      using SetGlassFn = void (*)(uint32_t);
+      static auto set_glass = reinterpret_cast<SetGlassFn>(dlsym(RTLD_DEFAULT, "rvg_set_liquid_glass_scale"));
+      if (set_glass) set_glass(glass_permille);
+    }
+    say("pressure-update: thermal=%u trim=%u glass=%.2fx target_hz=%u (keeping GPU active)",
+        thermal, trim, static_cast<double>(glass_permille) / 1000.0, hz);
+  });
+  if (relay && !display.start(mode_width, mode_height, relay, afbc_enabled)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   std::thread([dump_set] {
     for (int sig;;)
       if (sigwait(&dump_set, &sig) == 0) {
+        if (sig == SIGTERM || sig == SIGINT) {
+          g_stopping.store(true, std::memory_order_release);
+          host.shutdown_gracefully(1500);
+          return;
+        }
         if (sig == SIGUSR2) threads::dump_all();
         else host.dump();
       }
@@ -2768,6 +2912,7 @@ int main(int argc, char** argv) {
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
+      if (g_stopping.load(std::memory_order_acquire)) return 0;
       if (errno == EINTR) continue;
       say("accept: %s", strerror(errno));
       return 1;

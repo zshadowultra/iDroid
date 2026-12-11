@@ -23,8 +23,10 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "profile.h"
 #include "shm.h"
 #include "signals.h"
+#include "stat_cache.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -235,6 +237,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
     log_program(base ? base + 1 : path_buf);
   }
+  profile::apply_for_path(path_buf);
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
@@ -578,6 +581,7 @@ trap::Sys fork() {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
+  stat_cache::reset_after_fork();
   trap::reset_sync_after_fork();
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
@@ -606,6 +610,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
+  stat_cache::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
   exec_image(path_copy, argv, envp);

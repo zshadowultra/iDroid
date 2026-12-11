@@ -983,31 +983,96 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_setxattr: case B_fsetxattr: {
+      // Darwin options: XATTR_NOFOLLOW=0x1, XATTR_CREATE=0x2, XATTR_REPLACE=0x4
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      const uint32_t dopt = static_cast<uint32_t>(a[5]);
+      int lflags = 0;
+      if (dopt & 0x2) lflags |= XATTR_CREATE;
+      if (dopt & 0x4) lflags |= XATTR_REPLACE;
       int r;
-      if (n == B_fsetxattr) r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
-      else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+      if (n == B_fsetxattr) {
+        r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], lflags);
+      } else {
+        const bool follow = !(dopt & 0x1);
+        if ((e = path::resolve(gstr(a[0]), follow, hp))) { *out = Sys::fail(e); return true; }
+        r = follow ? setxattr(hp, nm, gp<void>(a[2]), a[3], lflags)
+                   : lsetxattr(hp, nm, gp<void>(a[2]), a[3], lflags);
       }
+      if (r < 0 && errno == ENODATA) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      const bool follow = !(a[2] & 0x1);
       int r;
       if (n == B_fremovexattr) r = fremovexattr(static_cast<int>(a[0]), nm);
       else {
-        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
-        r = removexattr(hp, nm);
+        if ((e = path::resolve(gstr(a[0]), follow, hp))) { *out = Sys::fail(e); return true; }
+        r = follow ? removexattr(hp, nm) : lremovexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
-    case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
+    case B_listxattr: case B_flistxattr: {
+      // (path|fd, namebuff, size, options)
+      const bool follow = !(a[3] & 0x1);
+      ssize_t raw_len = 0;
+      if (n == B_flistxattr) {
+        raw_len = flistxattr(static_cast<int>(a[0]), nullptr, 0);
+      } else {
+        if ((e = path::resolve(gstr(a[0]), follow, hp))) { *out = Sys::fail(e); return true; }
+        raw_len = follow ? listxattr(hp, nullptr, 0) : llistxattr(hp, nullptr, 0);
+      }
+      if (raw_len < 0) {
+        *out = (errno == ENOTSUP || errno == EOPNOTSUPP) ? Sys::ok(0) : host(raw_len);
+        return true;
+      }
+      if (raw_len == 0) {
+        *out = Sys::ok(0);
+        return true;
+      }
+      std::vector<char> raw(static_cast<size_t>(raw_len));
+      ssize_t got = (n == B_flistxattr)
+                        ? flistxattr(static_cast<int>(a[0]), raw.data(), raw.size())
+                        : (follow ? listxattr(hp, raw.data(), raw.size())
+                                  : llistxattr(hp, raw.data(), raw.size()));
+      if (got < 0) {
+        *out = (errno == ENOTSUP || errno == EOPNOTSUPP) ? Sys::ok(0) : host(got);
+        return true;
+      }
+      std::vector<char> filtered;
+      filtered.reserve(static_cast<size_t>(got));
+      size_t pos = 0;
+      while (pos < static_cast<size_t>(got)) {
+        const char* item = raw.data() + pos;
+        const size_t item_len = strnlen(item, static_cast<size_t>(got) - pos);
+        pos += item_len + 1;
+        // Expose only guest user.* xattrs (strip "user."), hiding internal user.idroid.* metadata.
+        if (item_len > 5 && strncmp(item, "user.", 5) == 0 &&
+            strncmp(item + 5, "idroid.", 7) != 0) {
+          const char* guest_attr = item + 5;
+          const size_t guest_len = item_len - 5;
+          filtered.insert(filtered.end(), guest_attr, guest_attr + guest_len);
+          filtered.push_back('\0');
+        }
+      }
+      const size_t need = filtered.size();
+      if (a[1] == 0) {
+        *out = Sys::ok(need);
+        return true;
+      }
+      if (a[2] < need) {
+        *out = Sys::fail(d::ERANGE_);
+        return true;
+      }
+      if (need > 0) memcpy(gp<void>(a[1]), filtered.data(), need);
+      *out = Sys::ok(need);
+      return true;
+    }
     case B_setsid:
       setsid();  // best effort on the host; the guest always becomes a session leader
       *out = Sys::ok(static_cast<uint64_t>(proc::self_pid()));

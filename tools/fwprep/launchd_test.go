@@ -60,3 +60,79 @@ func TestEnsureOwnJobsNoCache(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPruneLaunchdLowRamProfile(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	sample := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
+				"Label": "com.apple.SpringBoard", "RunAtLoad": true, "KeepAlive": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.iconservices.iconservicesagent.plist": map[string]any{
+				"Label": "com.apple.iconservices.iconservicesagent", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.bluetoothd.plist": map[string]any{
+				"Label": "com.apple.bluetoothd", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.ClarityBoard.plist": map[string]any{
+				"Label": "com.apple.ClarityBoard", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.diagnosticd.plist": map[string]any{
+				"Label": "com.apple.diagnosticd", "RunAtLoad": true,
+			},
+		},
+	}
+	if err := writePlist(cache, sample); err != nil {
+		t.Fatal(err)
+	}
+
+	// First prune in Low-RAM mode: ClarityBoard & diagnosticd removed, Tier-0 preserved.
+	if err := pruneLaunchdCache(root, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	for _, mustKeep := range []string{
+		"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist",
+		"/System/Library/LaunchDaemons/com.apple.iconservices.iconservicesagent.plist",
+		"/System/Library/LaunchDaemons/com.apple.bluetoothd.plist",
+	} {
+		if _, ok := lds[mustKeep]; !ok {
+			t.Errorf("Tier-0 job missing in Low-RAM mode: %s", mustKeep)
+		}
+	}
+	for _, mustDrop := range []string{
+		"/System/Library/LaunchDaemons/com.apple.ClarityBoard.plist",
+		"/System/Library/LaunchDaemons/com.apple.diagnosticd.plist",
+	} {
+		if _, ok := lds[mustDrop]; ok {
+			t.Errorf("Low-RAM bloat job not pruned: %s", mustDrop)
+		}
+	}
+
+	// Switch back to Standard mode: .orig restores ClarityBoard cleanly.
+	if err := pruneLaunchdCache(root, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(cache)
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds = doc["LaunchDaemons"].(map[string]any)
+	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.ClarityBoard.plist"]; !ok {
+		t.Errorf("Standard mode failed to restore ClarityBoard from launchd.plist.orig")
+	}
+}

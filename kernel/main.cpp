@@ -15,6 +15,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "profile.h"
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
@@ -36,7 +37,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] "
+          "[--affinity auto|off] [--low-ram] [--stat-cache 0|1] [--scratch DIR] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -77,6 +78,9 @@ int main(int argc, char** argv) {
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
+  bool affinity_auto = true;
+  bool low_ram = false;
+  bool stat_cache_enabled = true;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -124,6 +128,12 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
+    else if (!strcmp(argv[i], "--affinity") && i + 1 < argc) {
+      const char* mode = argv[++i];
+      affinity_auto = strcmp(mode, "off") != 0 && strcmp(mode, "0") != 0;
+    }
+    else if (!strcmp(argv[i], "--low-ram")) low_ram = true;
+    else if (!strcmp(argv[i], "--stat-cache") && i + 1 < argc) stat_cache_enabled = atoi(argv[++i]) != 0;
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
@@ -134,6 +144,7 @@ int main(int argc, char** argv) {
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
   log_init();
+  profile::init(affinity_auto, low_ram, stat_cache_enabled);
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   {

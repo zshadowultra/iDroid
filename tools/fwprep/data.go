@@ -17,7 +17,7 @@ import (
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
 // computer): what the system has made since is kept, except where it says otherwise.
 // lockscreen leaves the phone's lock screen as the firmware has it.
-func prepareData(root, ikernel string, lockscreen bool) error {
+func prepareData(root, ikernel string, lockscreen, lowRam bool) error {
 	v := filepath.Join(root, "private/var")
 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
 	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
@@ -27,7 +27,8 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
-		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches", "mobile/Media",
+		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
+		"mobile/Library/Caches/com.apple.IconsCache", "mobile/Library/SpringBoard", "mobile/Media",
 		"root/Library/Preferences", "root/Library/Caches", "db/timezone", "run/lockdown", "logs/CrashReporter",
 		"installd/Library/Caches", "keybags"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
@@ -91,13 +92,13 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := markMigrated(root, v); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCache(root); err != nil {
+	if err := pruneLaunchdCache(root, lowRam); err != nil {
 		return err
 	}
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"))
+	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), lowRam)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -256,7 +257,7 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string) error {
+func disableDaemons(dir string, lowRam bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -269,6 +270,13 @@ func disableDaemons(dir string) error {
 	}
 	for _, label := range launchdDisabledLabels {
 		disabled[label] = true
+	}
+	for _, label := range launchdLowRamDisabledLabels {
+		if lowRam {
+			disabled[label] = true
+		} else {
+			delete(disabled, label)
+		}
 	}
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
@@ -302,9 +310,10 @@ func dataCmd(args []string) error {
 	root := fl.String("root", "", "the root")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
+	lowRam := fl.Bool("low-ram", false, "apply 8 GB Low-RAM daemon pruning profile")
 	fl.Parse(args)
 	if *root == "" || *ikernel == "" || fl.NArg() != 0 {
 		usage()
 	}
-	return prepareData(*root, *ikernel, *lockscreen)
+	return prepareData(*root, *ikernel, *lockscreen, *lowRam)
 }

@@ -1,13 +1,17 @@
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory.
+#include <fcntl.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
 #include "darwin.h"
 #include "log.h"
+#include "profile.h"
 #include "trap.h"
 
 namespace idroid::trap {
@@ -38,6 +42,76 @@ int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
   return static_cast<int64_t>(si.totalram) * si.mem_unit;
+}
+
+struct LiveMemSnapshot {
+  uint64_t stamp_ms = 0;
+  int32_t memorystatus_level = 80;  // 0..100 (% memory available)
+  int32_t memory_pressure = 0;      // 0 = normal, 1 = warn, 2 = critical
+  int32_t page_free_count = 100000; // in 16 KiB guest pages
+};
+
+LiveMemSnapshot g_mem_cache{};
+
+uint64_t monotonic_ms() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+}
+
+const LiveMemSnapshot& live_mem_snapshot() {
+  const uint64_t now = monotonic_ms();
+  if (g_mem_cache.stamp_ms != 0 && (now - g_mem_cache.stamp_ms) < 250ull) {
+    return g_mem_cache;
+  }
+  g_mem_cache.stamp_ms = now;
+
+  uint64_t total_kb = 0;
+  uint64_t avail_kb = 0;
+  int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      const char* p = buf;
+      while (*p) {
+        if (strncmp(p, "MemTotal:", 9) == 0) {
+          total_kb = strtoull(p + 9, nullptr, 10);
+        } else if (strncmp(p, "MemAvailable:", 13) == 0) {
+          avail_kb = strtoull(p + 13, nullptr, 10);
+        }
+        const char* nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+      }
+    }
+  }
+
+  if (total_kb == 0) {
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0) {
+      total_kb = (static_cast<uint64_t>(si.totalram) * si.mem_unit) / 1024ull;
+      avail_kb = (static_cast<uint64_t>(si.freeram) * si.mem_unit) / 1024ull;
+    }
+  }
+
+  if (total_kb > 0) {
+    int32_t pct = static_cast<int32_t>((avail_kb * 100ull) / total_kb);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    g_mem_cache.memorystatus_level = pct;
+    const int32_t warn_pct = idroid::profile::low_ram_enabled() ? 22 : 16;
+    const int32_t crit_pct = idroid::profile::low_ram_enabled() ? 12 : 8;
+    if (pct <= crit_pct) g_mem_cache.memory_pressure = 2;
+    else if (pct <= warn_pct) g_mem_cache.memory_pressure = 1;
+    else g_mem_cache.memory_pressure = 0;
+    uint64_t pages16k = avail_kb / 16ull;
+    if (pages16k > 0x7fffffffu) pages16k = 0x7fffffffu;
+    g_mem_cache.page_free_count = static_cast<int32_t>(pages16k);
+  }
+  return g_mem_cache;
 }
 
 Value str(const char* s) { return {T::kStr, s}; }
@@ -104,7 +178,7 @@ const Entry kEntries[] = {
     {"kern.prng.user_reseed_count", {0}, [] { return i64(0); }},
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
-    {"kern.memorystatus_level", {0}, [] { return i32(80); }},
+    {"kern.memorystatus_level", {0}, [] { return i32(live_mem_snapshot().memorystatus_level); }},
     {"hw.machine", {6, 1}, [] { return str("iPhone14,7"); }},
     {"hw.model", {6, 2}, [] { return str("D27AP"); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
@@ -146,8 +220,8 @@ const Entry kEntries[] = {
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(1); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
-    {"vm.memory_pressure", {0}, [] { return i32(0); }},
-    {"vm.page_free_count", {0}, [] { return i32(100000); }},
+    {"vm.memory_pressure", {0}, [] { return i32(live_mem_snapshot().memory_pressure); }},
+    {"vm.page_free_count", {0}, [] { return i32(live_mem_snapshot().page_free_count); }},
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},
     {"vm.shared_region_pager_reclaimed", {0}, [] { return i32(0); }},
     {"vm.malloc_ranges", {0}, [] { return str("0x400000000:0x500000000 0x780000000:0xfc0000000"); }},

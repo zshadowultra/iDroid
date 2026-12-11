@@ -56,9 +56,16 @@ struct Surface {
   uint64_t ram_at, ram_len;
 };
 
+struct Span {
+  uint64_t at;
+  uint64_t len;
+};
+
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
+  uint32_t nspans;
+  Span spans[kMaxSurfaces];
   Surface s[kMaxSurfaces];
 };
 
@@ -86,17 +93,38 @@ Surface* find(uint32_t id) {
   return nullptr;
 }
 
+// Insert a surface-RAM span into the sorted span table (g->lock held).
+void span_insert(uint64_t at, uint64_t len) {
+  if (g->nspans >= kMaxSurfaces) return;
+  uint32_t pos = g->nspans;
+  while (pos > 0 && g->spans[pos - 1].at > at) {
+    g->spans[pos] = g->spans[pos - 1];
+    --pos;
+  }
+  g->spans[pos] = {at, len};
+  ++g->nspans;
+}
+
+// Remove a surface-RAM span from the sorted span table (g->lock held).
+void span_remove(uint64_t at, uint64_t len) {
+  for (uint32_t i = 0; i < g->nspans; ++i) {
+    if (g->spans[i].at == at && g->spans[i].len == len) {
+      if (i + 1 < g->nspans) {
+        memmove(&g->spans[i], &g->spans[i + 1], (g->nspans - i - 1) * sizeof(Span));
+      }
+      --g->nspans;
+      return;
+    }
+  }
+}
+
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
-// held): the lowest that fits, whole pages. False where none does.
+// held): the lowest that fits, whole pages, scanned in O(N) over the sorted span list.
 bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
-  // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
-  static thread_local std::vector<std::pair<uint64_t, uint64_t>> taken;
-  taken.clear();
-  for (const auto& s : g->s)
-    if (s.used && s.in_ram) taken.emplace_back(s.ram_at, s.ram_len);
-  std::sort(taken.begin(), taken.end());
   uint64_t from = 0;
-  for (const auto& [start, bytes] : taken) {
+  for (uint32_t i = 0; i < g->nspans; ++i) {
+    const uint64_t start = g->spans[i].at;
+    const uint64_t bytes = g->spans[i].len;
     if (start >= from && start - from >= len) break;
     if (start + bytes > from) from = start + bytes;
   }
@@ -246,7 +274,10 @@ void drop_global(uint32_t id) {
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
   for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+    if (s.used && s.dying && s.id == id) {
+      if (s.in_ram) span_remove(s.ram_at, s.ram_len);
+      s.used = false;
+    }
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -347,6 +378,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
           if (!s.used) {
             id = g->next_id++;
             s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+            if (in_ram) span_insert(ram_at, ram_len);
             break;
           }
       }

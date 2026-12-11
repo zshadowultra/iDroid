@@ -70,6 +70,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
     private PanelLink link;
 
+    interface UiListener {
+        void onIosVisibilityChanged(boolean iosVisible);
+        void onSettingsGesture();
+    }
+
+    private UiListener uiListener;
+    private boolean lastNotifiedIosVisible = false;
+    private final Runnable threeFingerHold = () -> {
+        if (uiListener != null) uiListener.onSettingsGesture();
+    };
+
     private final BootAnimation animation = new BootAnimation();
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
     private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
@@ -98,6 +109,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     void setLink(PanelLink link) {
         this.link = link;
+    }
+
+    void setUiListener(UiListener listener) {
+        this.uiListener = listener;
+        notifyUiVisibility();
+    }
+
+    private void notifyUiVisibility() {
+        final boolean vis = showsIos();
+        if (vis != lastNotifiedIosVisible) {
+            lastNotifiedIosVisible = vis;
+            final UiListener l = uiListener;
+            if (l != null) post(() -> l.onIosVisibilityChanged(vis));
+        }
     }
 
     // ---- drawing ----
@@ -180,6 +205,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             alpha = shown(SystemClock.uptimeMillis());
         }
         DisplayLink.alpha(alpha);
+        notifyUiVisibility();
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -496,6 +522,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 link.key(PanelLink.USAGE_POWER, false);
             }
             return true;
+        }
+        // 3-finger long-press (550 ms) opens SettingsActivity anytime while iOS is running.
+        if (e.getPointerCount() >= 3 && (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_DOWN)) {
+            removeCallbacks(threeFingerHold);
+            postDelayed(threeFingerHold, 550);
+        } else if (e.getPointerCount() < 3 || action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_CANCEL) {
+            removeCallbacks(threeFingerHold);
         }
         switch (action) {
             case MotionEvent.ACTION_DOWN:

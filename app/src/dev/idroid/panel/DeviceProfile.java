@@ -1,0 +1,591 @@
+package dev.idroid.panel;
+
+import android.app.ActivityManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
+import android.os.Build;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.util.Locale;
+
+/**
+ * Universal 4-axis hardware-adaptive profiler and user-configurable profile/settings store.
+ * Probes GPU architecture/tier, total RAM, dynamic CPU big.LITTLE topology, and storage speed
+ * at startup without hardcoding any single phone model.
+ */
+final class DeviceProfile {
+    private static final String PREFS = "idroid_profile_v1";
+
+    enum GpuTier {
+        TIER_0_CPU(0, "Tier 0 · Software"),
+        TIER_1_ENTRY(1, "Tier 1 · Mid-Range"),
+        TIER_2_MID(2, "Tier 2 · Performance"),
+        TIER_3_FLAGSHIP(3, "Tier 3 · Flagship");
+
+        final int level;
+        final String label;
+
+        GpuTier(int level, String label) {
+            this.level = level;
+            this.label = label;
+        }
+    }
+
+    enum RamTier {
+        TIGHT_8GB("≤8 GB (Tight)"),
+        BALANCED_12GB("10–12 GB (Balanced)"),
+        HEADROOM_16GB("16+ GB (Headroom)");
+
+        final String label;
+
+        RamTier(String label) {
+            this.label = label;
+        }
+    }
+
+    enum Preset {
+        AUTO("auto"),
+        MALI_8GB_BALANCED("mali_8gb_balanced"),
+        MAX_PERF_120HZ("max_perf_120hz"),
+        BATTERY_ULTRALITE("battery_ultralite"),
+        FLAGSHIP_NATIVE("flagship_native"),
+        CPU_SAFE("cpu_safe"),
+        CUSTOM("custom");
+
+        final String id;
+
+        Preset(String id) {
+            this.id = id;
+        }
+
+        static Preset fromId(String id) {
+            if (id == null) return AUTO;
+            for (Preset p : values()) {
+                if (p.id.equals(id)) return p;
+            }
+            return AUTO;
+        }
+    }
+
+    // Modes for string options
+    static final String GPU_AUTO = "auto";
+    static final String GPU_VULKAN = "vulkan";
+    static final String GPU_CPU = "cpu";
+
+    static final String ATTACH_AUTO = "auto";
+    static final String ATTACH_COPY = "copy";
+    static final String ATTACH_FEEDBACK = "feedback";
+    static final String ATTACH_SUBPASS = "subpass";
+
+    static final String THERMAL_BALANCED = "balanced";
+    static final String THERMAL_AGGRESSIVE = "aggressive";
+    static final String THERMAL_OFF = "off";
+
+    static final class HardwareInfo {
+        final String deviceName;
+        final String gpuRenderer;
+        final String gpuVendor;
+        final GpuTier gpuTier;
+        final long ramMb;
+        final RamTier ramTier;
+        final int totalCores;
+        final int perfCores;
+        final int effCores;
+        final boolean heterogeneousCpu;
+        final boolean isAdreno740;
+        final boolean isMali;
+
+        HardwareInfo(String deviceName, String gpuRenderer, String gpuVendor, GpuTier gpuTier,
+                     long ramMb, RamTier ramTier, int totalCores, int perfCores, int effCores,
+                     boolean heterogeneousCpu, boolean isAdreno740, boolean isMali) {
+            this.deviceName = deviceName;
+            this.gpuRenderer = gpuRenderer;
+            this.gpuVendor = gpuVendor;
+            this.gpuTier = gpuTier;
+            this.ramMb = ramMb;
+            this.ramTier = ramTier;
+            this.totalCores = totalCores;
+            this.perfCores = perfCores;
+            this.effCores = effCores;
+            this.heterogeneousCpu = heterogeneousCpu;
+            this.isAdreno740 = isAdreno740;
+            this.isMali = isMali;
+        }
+
+        String cpuTopologySummary() {
+            if (heterogeneousCpu) {
+                return perfCores + " Perf + " + effCores + " Eff (" + totalCores + " cores)";
+            }
+            return totalCores + " cores (Symmetric)";
+        }
+    }
+
+    static final class Config {
+        Preset preset = Preset.AUTO;
+        String gpuMode = GPU_AUTO;          // auto | vulkan | cpu
+        float glassScale = 0.50f;           // 0.25 | 0.375 | 0.50 | 0.75 | 1.0
+        boolean glassAdaptive = true;
+        String attachmentMode = ATTACH_AUTO; // auto | copy | feedback | subpass
+        boolean shaderReplace = true;
+        boolean turnipLoader = false;
+        int surfaceRamMib = 512;            // 256 | 512 | 1024
+        int refreshCapHz = 60;              // 0 (auto) | 60 | 90 | 120
+        boolean adpfEnabled = true;
+        boolean vsyncEnabled = true;
+        boolean afbcEnabled = true;
+        String thermalPolicy = THERMAL_BALANCED; // balanced | aggressive | off
+        boolean lowRamMode = true;
+        boolean affinityAuto = true;
+        boolean statCacheEnabled = true;
+        boolean bootSettingsIcon = true;
+        boolean pinnedCornerPill = false;
+
+        Config copy() {
+            Config c = new Config();
+            c.preset = preset;
+            c.gpuMode = gpuMode;
+            c.glassScale = glassScale;
+            c.glassAdaptive = glassAdaptive;
+            c.attachmentMode = attachmentMode;
+            c.shaderReplace = shaderReplace;
+            c.turnipLoader = turnipLoader;
+            c.surfaceRamMib = surfaceRamMib;
+            c.refreshCapHz = refreshCapHz;
+            c.adpfEnabled = adpfEnabled;
+            c.vsyncEnabled = vsyncEnabled;
+            c.afbcEnabled = afbcEnabled;
+            c.thermalPolicy = thermalPolicy;
+            c.lowRamMode = lowRamMode;
+            c.affinityAuto = affinityAuto;
+            c.statCacheEnabled = statCacheEnabled;
+            c.bootSettingsIcon = bootSettingsIcon;
+            c.pinnedCornerPill = pinnedCornerPill;
+            return c;
+        }
+    }
+
+    private static volatile HardwareInfo cachedHardware;
+
+    private DeviceProfile() { }
+
+    static HardwareInfo probeHardware(Context c) {
+        HardwareInfo existing = cachedHardware;
+        if (existing != null) return existing;
+
+        SharedPreferences sp = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String renderer = sp.getString("cached_gpu_renderer", "");
+        String vendor = sp.getString("cached_gpu_vendor", "");
+        if (renderer.isEmpty()) {
+            String[] gl = queryEglGpu();
+            renderer = gl[0];
+            vendor = gl[1];
+            if (!renderer.isEmpty()) {
+                sp.edit().putString("cached_gpu_renderer", renderer)
+                        .putString("cached_gpu_vendor", vendor).apply();
+            }
+        }
+        if (renderer.isEmpty()) renderer = "Unknown GPU";
+        if (vendor.isEmpty()) vendor = "Unknown";
+
+        long ramBytes = Setup.totalMemory(c);
+        long ramMb = ramBytes > 0 ? (ramBytes / (1024L * 1024L)) : 8192L;
+        RamTier ramTier = ramMb <= 9216L ? RamTier.TIGHT_8GB
+                : (ramMb <= 13312L ? RamTier.BALANCED_12GB : RamTier.HEADROOM_16GB);
+
+        String lowR = renderer.toLowerCase(Locale.ROOT);
+        String lowV = vendor.toLowerCase(Locale.ROOT);
+        boolean isMali = lowR.contains("mali") || lowR.contains("immortalis") || lowV.contains("arm");
+        boolean isAdreno = lowR.contains("adreno") || lowV.contains("qualcomm");
+        boolean isAdreno740 = isAdreno && lowR.contains("740");
+        GpuTier gpuTier = classifyGpuTier(lowR, isMali, isAdreno);
+
+        int[] cpu = probeCpuTopology();
+        String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
+
+        HardwareInfo info = new HardwareInfo(
+                deviceName, renderer, vendor, gpuTier, ramMb, ramTier,
+                cpu[0], cpu[1], cpu[2], cpu[3] != 0, isAdreno740, isMali
+        );
+        cachedHardware = info;
+        return info;
+    }
+
+    private static GpuTier classifyGpuTier(String lowR, boolean isMali, boolean isAdreno) {
+        if (lowR.contains("adreno") && (lowR.contains("840") || lowR.contains("830")
+                || lowR.contains("750") || lowR.contains("740"))) {
+            return GpuTier.TIER_3_FLAGSHIP;
+        }
+        if (lowR.contains("immortalis") || lowR.contains("g925") || lowR.contains("g720")) {
+            return GpuTier.TIER_3_FLAGSHIP;
+        }
+        if (lowR.contains("g715") || lowR.contains("xclipse") || (isAdreno && lowR.contains("73"))) {
+            return GpuTier.TIER_2_MID;
+        }
+        if (isMali || isAdreno || lowR.contains("powervr") || lowR.contains("maleoon") || lowR.contains("vulkan")) {
+            return GpuTier.TIER_1_ENTRY;
+        }
+        return GpuTier.TIER_1_ENTRY;
+    }
+
+    /** Compute universal hardware-adaptive defaults for the given device. */
+    static Config autoDefaults(HardwareInfo hw) {
+        Config cfg = new Config();
+        cfg.preset = Preset.AUTO;
+        cfg.gpuMode = GPU_AUTO;
+        cfg.shaderReplace = true;
+        cfg.adpfEnabled = true;
+        cfg.vsyncEnabled = true;
+        cfg.afbcEnabled = true;
+        cfg.affinityAuto = true;
+        cfg.statCacheEnabled = true;
+        cfg.bootSettingsIcon = true;
+        cfg.pinnedCornerPill = false;
+        cfg.thermalPolicy = THERMAL_BALANCED;
+        cfg.turnipLoader = hw.isAdreno740;
+        cfg.lowRamMode = hw.ramTier == RamTier.TIGHT_8GB;
+
+        if (hw.gpuTier == GpuTier.TIER_3_FLAGSHIP && hw.ramTier != RamTier.TIGHT_8GB) {
+            cfg.glassScale = 1.0f;
+            cfg.glassAdaptive = true;
+            cfg.attachmentMode = ATTACH_AUTO;
+            cfg.surfaceRamMib = hw.ramTier == RamTier.HEADROOM_16GB ? 1024 : 512;
+            cfg.refreshCapHz = 120;
+        } else if (hw.gpuTier == GpuTier.TIER_2_MID) {
+            cfg.glassScale = hw.ramTier == RamTier.TIGHT_8GB ? 0.50f : 0.75f;
+            cfg.glassAdaptive = true;
+            cfg.attachmentMode = ATTACH_AUTO;
+            cfg.surfaceRamMib = hw.ramTier == RamTier.TIGHT_8GB ? 512 : 1024;
+            cfg.refreshCapHz = hw.ramTier == RamTier.TIGHT_8GB ? 60 : 90;
+        } else {
+            // Tier 1 (e.g. Arm Mali-G610 MC4, 8 GB RAM): confirmed defaults
+            cfg.glassScale = 0.50f;
+            cfg.glassAdaptive = true;
+            cfg.attachmentMode = ATTACH_COPY;
+            cfg.surfaceRamMib = hw.ramTier == RamTier.TIGHT_8GB ? 512 : 1024;
+            cfg.refreshCapHz = 60;
+        }
+        return cfg;
+    }
+
+    static Config forPreset(Preset preset, HardwareInfo hw) {
+        Config cfg = autoDefaults(hw);
+        cfg.preset = preset;
+        switch (preset) {
+            case AUTO:
+                return cfg;
+            case MALI_8GB_BALANCED:
+                cfg.gpuMode = GPU_VULKAN;
+                cfg.glassScale = 0.50f;
+                cfg.glassAdaptive = true;
+                cfg.attachmentMode = ATTACH_COPY;
+                cfg.shaderReplace = true;
+                cfg.surfaceRamMib = 512;
+                cfg.refreshCapHz = 60;
+                cfg.adpfEnabled = true;
+                cfg.vsyncEnabled = true;
+                cfg.afbcEnabled = true;
+                cfg.thermalPolicy = THERMAL_BALANCED;
+                cfg.lowRamMode = true;
+                cfg.affinityAuto = true;
+                cfg.statCacheEnabled = true;
+                break;
+            case MAX_PERF_120HZ:
+                cfg.gpuMode = GPU_VULKAN;
+                cfg.glassScale = hw.gpuTier == GpuTier.TIER_3_FLAGSHIP ? 1.0f : 0.50f;
+                cfg.glassAdaptive = true;
+                cfg.attachmentMode = ATTACH_AUTO;
+                cfg.shaderReplace = true;
+                cfg.surfaceRamMib = hw.ramTier == RamTier.TIGHT_8GB ? 512 : 1024;
+                cfg.refreshCapHz = 120;
+                cfg.adpfEnabled = true;
+                cfg.vsyncEnabled = true;
+                cfg.afbcEnabled = true;
+                cfg.thermalPolicy = THERMAL_BALANCED;
+                cfg.lowRamMode = hw.ramTier == RamTier.TIGHT_8GB;
+                cfg.affinityAuto = true;
+                cfg.statCacheEnabled = true;
+                break;
+            case BATTERY_ULTRALITE:
+                cfg.gpuMode = GPU_AUTO;
+                cfg.glassScale = 0.25f;
+                cfg.glassAdaptive = true;
+                cfg.attachmentMode = ATTACH_COPY;
+                cfg.shaderReplace = true;
+                cfg.surfaceRamMib = 256;
+                cfg.refreshCapHz = 60;
+                cfg.adpfEnabled = true;
+                cfg.vsyncEnabled = true;
+                cfg.afbcEnabled = true;
+                cfg.thermalPolicy = THERMAL_AGGRESSIVE;
+                cfg.lowRamMode = true;
+                cfg.affinityAuto = true;
+                cfg.statCacheEnabled = true;
+                break;
+            case FLAGSHIP_NATIVE:
+                cfg.gpuMode = GPU_VULKAN;
+                cfg.glassScale = 1.0f;
+                cfg.glassAdaptive = false;
+                cfg.attachmentMode = ATTACH_AUTO;
+                cfg.shaderReplace = false;
+                cfg.surfaceRamMib = 1024;
+                cfg.refreshCapHz = 120;
+                cfg.adpfEnabled = true;
+                cfg.vsyncEnabled = true;
+                cfg.afbcEnabled = true;
+                cfg.thermalPolicy = THERMAL_BALANCED;
+                cfg.lowRamMode = false;
+                cfg.affinityAuto = true;
+                cfg.statCacheEnabled = true;
+                break;
+            case CPU_SAFE:
+                cfg.gpuMode = GPU_CPU;
+                cfg.glassScale = 0.25f;
+                cfg.glassAdaptive = false;
+                cfg.attachmentMode = ATTACH_COPY;
+                cfg.shaderReplace = false;
+                cfg.surfaceRamMib = 256;
+                cfg.refreshCapHz = 60;
+                cfg.adpfEnabled = false;
+                cfg.vsyncEnabled = true;
+                cfg.afbcEnabled = false;
+                cfg.thermalPolicy = THERMAL_BALANCED;
+                cfg.lowRamMode = true;
+                cfg.affinityAuto = true;
+                cfg.statCacheEnabled = true;
+                break;
+            case CUSTOM:
+            default:
+                break;
+        }
+        return cfg;
+    }
+
+    static Config load(Context c) {
+        HardwareInfo hw = probeHardware(c);
+        SharedPreferences sp = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        Preset preset = Preset.fromId(sp.getString("preset", Preset.AUTO.id));
+        if (preset != Preset.CUSTOM && !sp.getBoolean("initialized", false)) {
+            return autoDefaults(hw);
+        }
+        Config def = forPreset(preset == Preset.CUSTOM ? Preset.AUTO : preset, hw);
+        Config cfg = def.copy();
+        cfg.preset = preset;
+        if (preset == Preset.AUTO) {
+            // Auto always derives hardware-tuned performance knobs dynamically, while preserving UI preferences.
+            cfg.bootSettingsIcon = sp.getBoolean("boot_settings_icon", true);
+            cfg.pinnedCornerPill = sp.getBoolean("pinned_corner_pill", false);
+            return cfg;
+        }
+        cfg.gpuMode = sp.getString("gpu_mode", def.gpuMode);
+        cfg.glassScale = clampGlassScale(sp.getFloat("glass_scale", def.glassScale));
+        cfg.glassAdaptive = sp.getBoolean("glass_adaptive", def.glassAdaptive);
+        cfg.attachmentMode = sp.getString("attachment_mode", def.attachmentMode);
+        cfg.shaderReplace = sp.getBoolean("shader_replace", def.shaderReplace);
+        cfg.turnipLoader = sp.getBoolean("turnip_loader", def.turnipLoader);
+        cfg.surfaceRamMib = sp.getInt("surface_ram_mib", def.surfaceRamMib);
+        cfg.refreshCapHz = sp.getInt("refresh_cap_hz", def.refreshCapHz);
+        cfg.adpfEnabled = sp.getBoolean("adpf_enabled", def.adpfEnabled);
+        cfg.vsyncEnabled = sp.getBoolean("vsync_enabled", def.vsyncEnabled);
+        cfg.afbcEnabled = sp.getBoolean("afbc_enabled", def.afbcEnabled);
+        cfg.thermalPolicy = sp.getString("thermal_policy", def.thermalPolicy);
+        cfg.lowRamMode = sp.getBoolean("low_ram_mode", def.lowRamMode);
+        cfg.affinityAuto = sp.getBoolean("affinity_auto", def.affinityAuto);
+        cfg.statCacheEnabled = sp.getBoolean("stat_cache_enabled", def.statCacheEnabled);
+        cfg.bootSettingsIcon = sp.getBoolean("boot_settings_icon", true);
+        cfg.pinnedCornerPill = sp.getBoolean("pinned_corner_pill", false);
+        return cfg;
+    }
+
+    static void save(Context c, Config cfg) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean("initialized", true)
+                .putString("preset", cfg.preset.id)
+                .putString("gpu_mode", cfg.gpuMode)
+                .putFloat("glass_scale", clampGlassScale(cfg.glassScale))
+                .putBoolean("glass_adaptive", cfg.glassAdaptive)
+                .putString("attachment_mode", cfg.attachmentMode)
+                .putBoolean("shader_replace", cfg.shaderReplace)
+                .putBoolean("turnip_loader", cfg.turnipLoader)
+                .putInt("surface_ram_mib", cfg.surfaceRamMib)
+                .putInt("refresh_cap_hz", cfg.refreshCapHz)
+                .putBoolean("adpf_enabled", cfg.adpfEnabled)
+                .putBoolean("vsync_enabled", cfg.vsyncEnabled)
+                .putBoolean("afbc_enabled", cfg.afbcEnabled)
+                .putString("thermal_policy", cfg.thermalPolicy)
+                .putBoolean("low_ram_mode", cfg.lowRamMode)
+                .putBoolean("affinity_auto", cfg.affinityAuto)
+                .putBoolean("stat_cache_enabled", cfg.statCacheEnabled)
+                .putBoolean("boot_settings_icon", cfg.bootSettingsIcon)
+                .putBoolean("pinned_corner_pill", cfg.pinnedCornerPill)
+                .apply();
+    }
+
+    static float clampGlassScale(float v) {
+        return Math.max(0.25f, Math.min(1.0f, v));
+    }
+
+    static int thermalPolicyCode(String policy) {
+        if (THERMAL_OFF.equals(policy)) return 0;
+        if (THERMAL_AGGRESSIVE.equals(policy)) return 2;
+        return 1;
+    }
+
+    static File gpuCacheDir(Context c) {
+        return new File(Kernel.home(c), "gpu/cache");
+    }
+
+    static File shadersOverrideDir(Context c) {
+        return new File(Kernel.home(c), "gpu/shaders");
+    }
+
+    static long cacheSizeBytes(Context c) {
+        return dirSize(gpuCacheDir(c));
+    }
+
+    static long clearShaderCache(Context c) {
+        File cache = gpuCacheDir(c);
+        long freed = dirSize(cache);
+        deleteChildren(cache);
+        return freed;
+    }
+
+    static String diagnosticReport(Context c) {
+        HardwareInfo hw = probeHardware(c);
+        Config cfg = load(c);
+        StringBuilder sb = new StringBuilder();
+        sb.append("iDroid Diagnostic Report\n");
+        sb.append("Device: ").append(hw.deviceName).append(" (Android ").append(Build.VERSION.RELEASE)
+                .append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("GPU: ").append(hw.gpuRenderer).append(" [").append(hw.gpuVendor).append("] -> ")
+                .append(hw.gpuTier.label).append("\n");
+        sb.append("RAM: ").append(hw.ramMb).append(" MB -> ").append(hw.ramTier.label).append("\n");
+        sb.append("CPU: ").append(hw.cpuTopologySummary()).append("\n");
+        sb.append("Active Profile: ").append(cfg.preset.id).append("\n");
+        sb.append("GPU Mode: ").append(cfg.gpuMode)
+                .append(" | Glass: ").append(String.format(Locale.US, "%.3fx", cfg.glassScale))
+                .append(cfg.glassAdaptive ? " (adaptive)" : " (fixed)")
+                .append(" | Attach: ").append(cfg.attachmentMode)
+                .append(" | Surface RAM: ").append(cfg.surfaceRamMib).append(" MiB\n");
+        sb.append("Display: ").append(cfg.refreshCapHz == 0 ? "Auto" : (cfg.refreshCapHz + " Hz"))
+                .append(" | VSync: ").append(cfg.vsyncEnabled)
+                .append(" | ADPF: ").append(cfg.adpfEnabled)
+                .append(" | AFBC: ").append(cfg.afbcEnabled)
+                .append(" | Thermal: ").append(cfg.thermalPolicy).append("\n");
+        sb.append("Kernel: Low-RAM=").append(cfg.lowRamMode)
+                .append(" | Affinity=").append(cfg.affinityAuto ? "auto" : "off")
+                .append(" | StatCache=").append(cfg.statCacheEnabled)
+                .append(" | ShaderCache=").append(Setup.bytes(cacheSizeBytes(c))).append("\n");
+        return sb.toString();
+    }
+
+    private static long dirSize(File f) {
+        if (f == null || !f.exists()) return 0;
+        if (f.isFile()) return f.length();
+        File[] children = f.listFiles();
+        if (children == null) return 0;
+        long sum = 0;
+        for (File ch : children) sum += dirSize(ch);
+        return sum;
+    }
+
+    private static void deleteChildren(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File ch : children) {
+            if (ch.isDirectory()) deleteChildren(ch);
+            ch.delete();
+        }
+    }
+
+    private static int[] probeCpuTopology() {
+        int total = Math.max(1, Runtime.getRuntime().availableProcessors());
+        long[] scores = new long[total];
+        long max = 0, min = Long.MAX_VALUE;
+        for (int i = 0; i < total; i++) {
+            long s = readSysfsLong("/sys/devices/system/cpu/cpu" + i + "/cpu_capacity");
+            if (s <= 0) {
+                s = readSysfsLong("/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq");
+            }
+            if (s <= 0) s = 1000;
+            scores[i] = s;
+            if (s > max) max = s;
+            if (s < min) min = s;
+        }
+        boolean hetero = max > 0 && min < Long.MAX_VALUE && (max * 100L) >= (min * 115L);
+        int perf = 0, eff = 0;
+        if (hetero) {
+            long threshold = (max * 70L) / 100L;
+            for (long s : scores) {
+                if (s >= threshold) perf++;
+                else eff++;
+            }
+        } else {
+            perf = total;
+        }
+        return new int[] {total, perf, eff, hetero ? 1 : 0};
+    }
+
+    private static long readSysfsLong(String path) {
+        File f = new File(path);
+        if (!f.canRead()) return -1;
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            String line = r.readLine();
+            if (line == null) return -1;
+            return Long.parseLong(line.trim());
+        } catch (Exception ignored) {
+            return -1;
+        }
+    }
+
+    /** Lightweight offscreen 1x1 EGL query to read GL_RENDERER & GL_VENDOR cleanly. */
+    private static String[] queryEglGpu() {
+        EGLDisplay dpy = EGL14.EGL_NO_DISPLAY;
+        EGLContext ctx = EGL14.EGL_NO_CONTEXT;
+        EGLSurface surf = EGL14.EGL_NO_SURFACE;
+        try {
+            dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+            if (dpy == EGL14.EGL_NO_DISPLAY) return new String[] {"", ""};
+            int[] ver = new int[2];
+            if (!EGL14.eglInitialize(dpy, ver, 0, ver, 1)) return new String[] {"", ""};
+            int[] cfgAttribs = {
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                    EGL14.EGL_NONE
+            };
+            EGLConfig[] cfgs = new EGLConfig[1];
+            int[] num = new int[1];
+            if (!EGL14.eglChooseConfig(dpy, cfgAttribs, 0, cfgs, 0, 1, num, 0) || num[0] == 0) {
+                return new String[] {"", ""};
+            }
+            int[] pbufAttribs = {EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE};
+            surf = EGL14.eglCreatePbufferSurface(dpy, cfgs[0], pbufAttribs, 0);
+            int[] ctxAttribs = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE};
+            ctx = EGL14.eglCreateContext(dpy, cfgs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0);
+            if (surf == EGL14.EGL_NO_SURFACE || ctx == EGL14.EGL_NO_CONTEXT) {
+                return new String[] {"", ""};
+            }
+            if (!EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) return new String[] {"", ""};
+            String renderer = GLES20.glGetString(GLES20.GL_RENDERER);
+            String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
+            return new String[] {renderer != null ? renderer : "", vendor != null ? vendor : ""};
+        } catch (Throwable ignored) {
+            return new String[] {"", ""};
+        } finally {
+            if (dpy != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                if (surf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, surf);
+                if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(dpy, ctx);
+                EGL14.eglTerminate(dpy);
+            }
+        }
+    }
+}

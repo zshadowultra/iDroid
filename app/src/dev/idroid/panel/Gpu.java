@@ -41,11 +41,20 @@ final class Gpu {
      * the root, a GPU the library does not take): iOS then draws on the CPU.
      */
     static List<String> start(Context c, File home) {
+        DeviceProfile.Config cfg = DeviceProfile.load(c);
+        if (DeviceProfile.GPU_CPU.equals(cfg.gpuMode)) {
+            Log.i(TAG, "GPU disabled by profile (CPU Safe Mode)");
+            return Collections.emptyList();
+        }
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, "libgpuhost.so");
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
+        File cacheDir = DeviceProfile.gpuCacheDir(c);
+        File shadersDir = DeviceProfile.shadersOverrideDir(c);
         new File(dir, "tmp").mkdirs();
+        cacheDir.mkdirs();
+        shadersDir.mkdirs();
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
             log.delete();
@@ -57,20 +66,29 @@ final class Gpu {
             cmd.add(host.getPath());
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-            Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+            Collections.addAll(cmd,
+                    "--profile", cfg.preset == DeviceProfile.Preset.AUTO ? "auto" : "off",
+                    "--surface-ram", String.valueOf(cfg.surfaceRamMib),
+                    "--afbc", cfg.afbcEnabled ? "1" : "0",
+                    "--affinity", cfg.affinityAuto ? "auto" : "off",
+                    "--cache-dir", cacheDir.getPath(),
+                    "--shaders-dir", shadersDir.getPath(),
+                    "--display", libs + "/libidroidrelay.so",
+                    SOCKET);
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(dir)
                     .redirectErrorStream(true)
                     .redirectOutput(log);
-            // The library keeps its caches (compiled pipelines) under HOME.
+            // The library keeps its caches (compiled pipelines) under HOME and IDROID_CACHE_DIR.
             b.environment().put("HOME", dir.getPath());
             b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+            applyGpuEnv(b.environment(), cfg, cacheDir, shadersDir);
             Process p = b.start();
             // It listens once it has its device: a moment where there is one.
             for (int i = 0; i < 150 && p.isAlive(); i++) {
                 if (says(log, "listening on")) {
                     Log.i(TAG, "the GPU's host is up");
-                    return options(c);
+                    return options(c, cfg);
                 }
                 Thread.sleep(100);
             }
@@ -80,6 +98,23 @@ final class Gpu {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return Collections.emptyList();
+    }
+
+    private static void applyGpuEnv(java.util.Map<String, String> env, DeviceProfile.Config cfg,
+                                    File cacheDir, File shadersDir) {
+        env.put("IDROID_CACHE_DIR", cacheDir.getPath());
+        env.put("IDROID_SHADER_CACHE_DIR", cacheDir.getPath());
+        env.put("IDROID_LIQUID_GLASS_SCALE", String.format(java.util.Locale.US, "%.3f", cfg.glassScale));
+        env.put("IDROID_LIQUID_GLASS_ADAPTIVE", cfg.glassAdaptive ? "1" : "0");
+        if (!DeviceProfile.ATTACH_AUTO.equals(cfg.attachmentMode)) {
+            env.put("IDROID_ATTACHMENT_READ_MODE", cfg.attachmentMode);
+        }
+        env.put("IDROID_SHADER_REPLACE", cfg.shaderReplace ? "1" : "0");
+        if (cfg.shaderReplace) {
+            env.put("IDROID_SHADERS_DIR", shadersDir.getPath());
+        }
+        env.put("IDROID_USE_TURNIP", cfg.turnipLoader ? "1" : "0");
+        env.put("IDROID_THERMAL_POLICY", cfg.thermalPolicy);
     }
 
     enum Probe { YES, NO_HOST, REFUSED }
@@ -93,16 +128,22 @@ final class Gpu {
         File host = new File(c.getApplicationInfo().nativeLibraryDir, "libgpuhost.so");
         if (!host.exists()) return Probe.NO_HOST;
         File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
+        File cacheDir = DeviceProfile.gpuCacheDir(c);
+        File shadersDir = DeviceProfile.shadersOverrideDir(c);
         new File(dir, "tmp").mkdirs();
+        cacheDir.mkdirs();
         log.delete();
         Process p = null;
         try {
-            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
+            DeviceProfile.Config cfg = DeviceProfile.load(c);
+            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", "--profile", "auto", "--probe-bench",
+                    SOCKET + "-probe")
                     .directory(dir)
                     .redirectErrorStream(true)
                     .redirectOutput(log);
             b.environment().put("HOME", dir.getPath());
             b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+            applyGpuEnv(b.environment(), cfg, cacheDir, shadersDir);
             p = b.start();
             for (int i = 0; i < 150 && p.isAlive(); i++) {
                 if (says(log, "listening on")) return Probe.YES;
@@ -119,18 +160,21 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c) {
+    private static List<String> options(Context c, DeviceProfile.Config cfg) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET, "--gpu-not", "cameracaptured",
                 "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1");
-        // iOS draws as often as this screen refreshes at its fastest.
-        float fastest = 0;
+        // Honor configured refresh cap (60/90/120 Hz), or auto-select display max capped by profile.
+        float fastest = 60f;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        int targetHz = cfg.refreshCapHz > 0
+                ? Math.min(cfg.refreshCapHz, Math.round(fastest))
+                : Math.round(fastest);
+        if (targetHz >= 30) Collections.addAll(o, "--refresh", String.valueOf(targetHz));
         return o;
     }
 

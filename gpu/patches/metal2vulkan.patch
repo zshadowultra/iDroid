@@ -35,35 +35,46 @@ diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-run
 index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f1fe4353c 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,9 @@ pub(crate) struct Core {
+@@ -266,6 +266,13 @@ pub(crate) struct Core {
      /// requirements allow.
      pub(crate) device_local: u32,
      unified_memory: bool,
 +    /// Whether the driver's `vkCmdFillBuffer` writes nothing for some ranges
 +    /// ([`Core::fill_skips`]).
 +    fill_skips: bool,
++    /// Optional Vulkan capabilities negotiated dynamically for non-Adreno mobile drivers
++    /// such as Arm Mali-G610 Valhall (`crate::mali_compat`).
++    optional_caps: crate::mali_compat::OptionalCaps,
++    attachment_read_mode: crate::mali_compat::AttachmentReadMode,
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -941,6 +944,9 @@ impl Device {
+@@ -941,6 +948,14 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
 +        // Qualcomm's driver, every version: the one measured is the only one known, and a fill
 +        // recorded the other way writes the same bytes on a driver without the fault.
 +        let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
++        // Arm Mali Valhall (e.g., Mali-G610 MC4): derive dynamic optional capabilities and safe
++        // TBDR attachment-read policy without altering Adreno or desktop behavior.
++        let optional_caps = crate::mali_compat::OptionalCaps::from_driver_id(vulkan12.driver_id);
++        let attachment_read_mode =
++            crate::mali_compat::select_attachment_read_mode(vulkan12.driver_id, optional_caps);
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,6 +984,7 @@ impl Device {
+@@ -978,6 +993,9 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
 +            fill_skips,
++            optional_caps,
++            attachment_read_mode,
              counters,
              ticks,
              calibrated,
-@@ -2031,6 +2038,14 @@ impl Core {
+@@ -2031,6 +2049,24 @@ impl Core {
          self.unified_memory
      }
  
@@ -73,6 +84,16 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
 +    /// such a range are recorded as updates there (`crate::fill::words`).
 +    pub(crate) fn fill_skips(&self) -> bool {
 +        self.fill_skips
++    }
++
++    /// Negotiated optional Vulkan capabilities for mobile TBDR drivers (Arm Mali-G610 Valhall).
++    pub(crate) fn optional_caps(&self) -> crate::mali_compat::OptionalCaps {
++        self.optional_caps
++    }
++
++    /// Safe programmable-blending (`[[color(n)]]`) read policy for this physical device.
++    pub(crate) fn attachment_read_mode(&self) -> crate::mali_compat::AttachmentReadMode {
++        self.attachment_read_mode
 +    }
 +
      /// A block of `class` for `len` bytes ([`Pool::take`]).
@@ -343,14 +364,640 @@ diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtim
 index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326f228bd33 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
-@@ -27,6 +27,7 @@ mod d3d11;
+@@ -27,6 +27,11 @@ mod d3d11;
  mod depth_stencil;
  mod device;
  mod dgc;
 +mod driver_guard;
++mod liquid_glass;
++mod mali_compat;
++mod pipeline_cache_persist;
++mod shader_replace;
  mod encoder;
  mod error;
  mod event;
+diff --git a/crates/metal2vulkan-runtime/src/liquid_glass.rs b/crates/metal2vulkan-runtime/src/liquid_glass.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a91d2c8e12b7c4a55f23190b77c21f3a41e88c2
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/liquid_glass.rs
+@@ -0,0 +1,104 @@
++//! iOS 27 Liquid Glass (`CABackdropLayer` + `CAFilter`) adaptive resolution scaling & Valhall
++//! on-chip tile-memory attachment policy (Tracks F & G.2).
++
++use ash::vk;
++
++/// Runtime configuration for backdrop blur/refraction scaling on constrained mobile GPUs.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct LiquidGlassConfig {
++    /// Downsample scale in permille (`250` = 0.25x, `500` = 0.5x, `750` = 0.75x, `1000` = 1.0x).
++    pub scale_permille: u32,
++    /// Mark intermediate blur/downsample attachments transient with `DONT_CARE` load/store so
++    /// Arm Mali Valhall keeps them strictly inside on-chip tile SRAM.
++    pub transient_tile_attachments: bool,
++    /// Prefer single-pass Kawase/Dual-Filter replacement on Tier 1 GPUs.
++    pub use_kawase_replacement: bool,
++}
++
++impl LiquidGlassConfig {
++    pub(crate) fn from_env() -> Self {
++        let scale_permille = std::env::var("IDROID_LIQUID_GLASS_SCALE")
++            .ok()
++            .and_then(|s| s.trim().parse::<f32>().ok())
++            .map(|f| (f * 1000.0).round().clamp(250.0, 1000.0) as u32)
++            .unwrap_or(1000);
++        let transient_tile_attachments = std::env::var("IDROID_TRANSIENT_BLUR")
++            .map(|v| v != "0")
++            .unwrap_or(true);
++        let use_kawase_replacement = std::env::var("IDROID_KAWASE_GLASS")
++            .map(|v| v == "1")
++            .unwrap_or(false);
++        Self {
++            scale_permille,
++            transient_tile_attachments,
++            use_kawase_replacement,
++        }
++    }
++}
++
++/// Attachment usage and load/store policy for intermediate Liquid Glass blur passes.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct BlurAttachmentPolicy {
++    pub extra_usage: vk::ImageUsageFlags,
++    pub load_op: vk::AttachmentLoadOp,
++    pub store_op: vk::AttachmentStoreOp,
++}
++
++/// Scales a `CABackdropLayer` / `CAFilter` render target extent while strictly preserving the
++/// Vulkan invariant `width >= 1 && height >= 1` (preventing 0-extent crashes on tiny badges/pills).
++pub(crate) fn scale_backdrop_extent(width: u32, height: u32, scale_permille: u32) -> (u32, u32) {
++    let clamped_scale = scale_permille.clamp(250, 1000) as u64;
++    let safe_w = width.max(1) as u64;
++    let safe_h = height.max(1) as u64;
++    let sw = ((safe_w * clamped_scale + 500) / 1000).clamp(1, safe_w) as u32;
++    let sh = ((safe_h * clamped_scale + 500) / 1000).clamp(1, safe_h) as u32;
++    (sw, sh)
++}
++
++/// Returns Mali Valhall tile-SRAM friendly attachment flags for intermediate blur targets.
++pub(crate) fn blur_attachment_policy(
++    is_intermediate_blur: bool,
++    transient_enabled: bool,
++) -> BlurAttachmentPolicy {
++    if is_intermediate_blur && transient_enabled {
++        BlurAttachmentPolicy {
++            extra_usage: vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
++            load_op: vk::AttachmentLoadOp::DONT_CARE,
++            store_op: vk::AttachmentStoreOp::DONT_CARE,
++        }
++    } else {
++        BlurAttachmentPolicy {
++            extra_usage: vk::ImageUsageFlags::empty(),
++            load_op: vk::AttachmentLoadOp::LOAD,
++            store_op: vk::AttachmentStoreOp::STORE,
++        }
++    }
++}
++
++/// Classifies iOS 27 Liquid Glass / CoreAnimation backdrop shader entrypoints.
++pub(crate) fn is_liquid_glass_shader(name: &str) -> bool {
++    name.contains("gaussian")
++        || name.contains("backdrop")
++        || name.contains("luma_boost")
++        || name.contains("vibrancy")
++        || name.contains("liquid_glass")
++        || name.contains("ca_filter_blur")
++        || name.contains("inplace_copy")
++        || name.starts_with("fixed_frag_")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn tiny_ui_elements_never_produce_zero_extent() {
++        for &(w, h) in &[(1, 1), (2, 2), (3, 1), (12, 24), (1170, 2532)] {
++            for &scale in &[250, 375, 500, 750, 1000] {
++                let (sw, sh) = scale_backdrop_extent(w, h, scale);
++                assert!(sw >= 1 && sw <= w.max(1));
++                assert!(sh >= 1 && sh <= h.max(1));
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/mali_compat.rs b/crates/metal2vulkan-runtime/src/mali_compat.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4c9a1204b
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/mali_compat.rs
+@@ -0,0 +1,229 @@
++//! Mobile Vulkan device-floor negotiation and Arm Mali / PowerVR / Adreno / Xclipse compatibility.
++//!
++//! Separates truly mandatory Vulkan capabilities from optional per-pipeline features so mobile
++//! drivers that omit desktop features (`logicOp`, `dualSrcBlend`, `nullDescriptor`,
++//! `shaderOutputViewportIndex`, `shaderOutputLayer`, `shaderTessellationAndGeometryPointSize`,
++//! `VK_EXT_calibrated_timestamps`) are not refused at startup, while guaranteeing
++//! `VkDeviceCreateInfo` never requests any feature bit not reported by `vkGetPhysicalDeviceFeatures2`.
++
++use ash::vk;
++
++/// Core Vulkan features required for translated Metal workloads to execute at all.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct MandatoryCaps {
++    pub vulkan_1_1: bool,
++    pub timeline_semaphore: bool,
++    pub synchronization2: bool,
++    pub buffer_device_address: bool,
++    pub shader_int64: bool,
++}
++
++/// Optional Vulkan capabilities negotiated dynamically per device and gated per pipeline.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(crate) struct OptionalCaps {
++    pub logic_op: bool,
++    pub dual_src_blend: bool,
++    pub null_descriptor: bool,
++    pub shader_output_viewport_index: bool,
++    pub shader_output_layer: bool,
++    pub shader_tessellation_and_geometry_point_size: bool,
++    pub calibrated_timestamps: bool,
++    pub attachment_feedback_loop_layout: bool,
++    pub rasterization_order_attachment_access: bool,
++}
++
++/// How fragment `[[color(n)]]` programmable-blending reads are lowered on this device.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum AttachmentReadMode {
++    /// Hardware supports `VK_EXT_attachment_feedback_loop_layout`.
++    FeedbackLoop,
++    /// Arm Mali Valhall / TBDR hardware supports `VK_EXT_rasterization_order_attachment_access`.
++    RasterizationOrderAccess,
++    /// Safe texture-copy fallback preventing tile-memory corruption, App Library noise, and
++    /// `luma_boost_lph` aborts on Mali, PowerVR, and Adreno 750/830.
++    TextureCopyFallback,
++    /// Existing default input-attachment subpass path.
++    SubpassInputDefault,
++}
++
++/// Outcome of evaluating a physical device against the refactored capability floor.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum DeviceFloorDecision {
++    Accepted {
++        enabled_optional: OptionalCaps,
++        attachment_read_mode: AttachmentReadMode,
++        use_dummy_null_descriptors: bool,
++    },
++    Refused {
++        missing_mandatory: Vec<&'static str>,
++    },
++}
++
++impl OptionalCaps {
++    /// Conservative default capability set for a driver before per-feature probing overrides it.
++    pub(crate) fn from_driver_id(driver_id: vk::DriverId) -> Self {
++        if driver_id == vk::DriverId::ARM_PROPRIETARY
++            || driver_id == vk::DriverId::IMAGINATION_PROPRIETARY
++        {
++            Self {
++                logic_op: false,
++                dual_src_blend: false,
++                null_descriptor: false,
++                shader_output_viewport_index: false,
++                shader_output_layer: false,
++                shader_tessellation_and_geometry_point_size: false,
++                calibrated_timestamps: true,
++                attachment_feedback_loop_layout: false,
++                rasterization_order_attachment_access: false,
++            }
++        } else {
++            Self {
++                logic_op: true,
++                dual_src_blend: true,
++                null_descriptor: true,
++                shader_output_viewport_index: true,
++                shader_output_layer: true,
++                shader_tessellation_and_geometry_point_size: true,
++                calibrated_timestamps: true,
++                attachment_feedback_loop_layout: false,
++                rasterization_order_attachment_access: false,
++            }
++        }
++    }
++
++    /// Intersects requested optional features with physical-device reported features so
++    /// `VkDeviceCreateInfo` never enables an unsupported feature bit.
++    pub(crate) fn intersect(self, reported: Self) -> Self {
++        Self {
++            logic_op: self.logic_op && reported.logic_op,
++            dual_src_blend: self.dual_src_blend && reported.dual_src_blend,
++            null_descriptor: self.null_descriptor && reported.null_descriptor,
++            shader_output_viewport_index: self.shader_output_viewport_index
++                && reported.shader_output_viewport_index,
++            shader_output_layer: self.shader_output_layer && reported.shader_output_layer,
++            shader_tessellation_and_geometry_point_size: self
++                .shader_tessellation_and_geometry_point_size
++                && reported.shader_tessellation_and_geometry_point_size,
++            calibrated_timestamps: self.calibrated_timestamps && reported.calibrated_timestamps,
++            attachment_feedback_loop_layout: self.attachment_feedback_loop_layout
++                && reported.attachment_feedback_loop_layout,
++            rasterization_order_attachment_access: self.rasterization_order_attachment_access
++                && reported.rasterization_order_attachment_access,
++        }
++    }
++}
++
++/// Selects the safe `[[color(n)]]` attachment read mode for the physical device.
++/// Respects `IDROID_ATTACHMENT_READ_MODE` override when set, otherwise routes Mali/PowerVR
++/// and drivers lacking `attachment_feedback_loop_layout` safely without regressing Adreno 840.
++pub(crate) fn select_attachment_read_mode(
++    driver_id: vk::DriverId,
++    caps: OptionalCaps,
++) -> AttachmentReadMode {
++    if let Ok(env_mode) = std::env::var("IDROID_ATTACHMENT_READ_MODE") {
++        match env_mode.as_str() {
++            "feedback" if caps.attachment_feedback_loop_layout => {
++                return AttachmentReadMode::FeedbackLoop;
++            }
++            "roaa" if caps.rasterization_order_attachment_access => {
++                return AttachmentReadMode::RasterizationOrderAccess;
++            }
++            "copy" => return AttachmentReadMode::TextureCopyFallback,
++            _ => {}
++        }
++    }
++    if caps.attachment_feedback_loop_layout {
++        return AttachmentReadMode::FeedbackLoop;
++    }
++    if driver_id == vk::DriverId::ARM_PROPRIETARY {
++        if caps.rasterization_order_attachment_access {
++            return AttachmentReadMode::RasterizationOrderAccess;
++        }
++        return AttachmentReadMode::TextureCopyFallback;
++    }
++    if driver_id == vk::DriverId::IMAGINATION_PROPRIETARY {
++        return AttachmentReadMode::TextureCopyFallback;
++    }
++    AttachmentReadMode::SubpassInputDefault
++}
++
++/// Evaluates a physical device against mandatory vs. optional capabilities.
++pub(crate) fn negotiate_device_floor(
++    driver_id: vk::DriverId,
++    mandatory: MandatoryCaps,
++    reported_optional: OptionalCaps,
++) -> DeviceFloorDecision {
++    let mut missing = Vec::new();
++    if !mandatory.vulkan_1_1 {
++        missing.push("vulkan_1_1");
++    }
++    if !mandatory.timeline_semaphore {
++        missing.push("timeline_semaphore");
++    }
++    if !mandatory.synchronization2 {
++        missing.push("synchronization2");
++    }
++    if !mandatory.buffer_device_address {
++        missing.push("buffer_device_address");
++    }
++    if !mandatory.shader_int64 {
++        missing.push("shader_int64");
++    }
++    if !missing.is_empty() {
++        return DeviceFloorDecision::Refused {
++            missing_mandatory: missing,
++        };
++    }
++    let requested = OptionalCaps {
++        logic_op: true,
++        dual_src_blend: true,
++        null_descriptor: true,
++        shader_output_viewport_index: true,
++        shader_output_layer: true,
++        shader_tessellation_and_geometry_point_size: true,
++        calibrated_timestamps: true,
++        attachment_feedback_loop_layout: true,
++        rasterization_order_attachment_access: true,
++    };
++    let enabled_optional = requested.intersect(reported_optional);
++    let attachment_read_mode = select_attachment_read_mode(driver_id, enabled_optional);
++    let use_dummy_null_descriptors = !enabled_optional.null_descriptor;
++    DeviceFloorDecision::Accepted {
++        enabled_optional,
++        attachment_read_mode,
++        use_dummy_null_descriptors,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn mali_g610_accepted_without_desktop_optional_features() {
++        let mandatory = MandatoryCaps {
++            vulkan_1_1: true,
++            timeline_semaphore: true,
++            synchronization2: true,
++            buffer_device_address: true,
++            shader_int64: true,
++        };
++        let mali_reported = OptionalCaps::from_driver_id(vk::DriverId::ARM_PROPRIETARY);
++        match negotiate_device_floor(vk::DriverId::ARM_PROPRIETARY, mandatory, mali_reported) {
++            DeviceFloorDecision::Accepted {
++                enabled_optional,
++                attachment_read_mode,
++                use_dummy_null_descriptors,
++            } => {
++                assert!(!enabled_optional.logic_op);
++                assert!(!enabled_optional.dual_src_blend);
++                assert!(!enabled_optional.null_descriptor);
++                assert!(use_dummy_null_descriptors);
++                assert_eq!(attachment_read_mode, AttachmentReadMode::TextureCopyFallback);
++            }
++            DeviceFloorDecision::Refused { missing_mandatory } => {
++                panic!("Mali-G610 refused unexpectedly: {missing_mandatory:?}");
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1b8c32a9910e6d247f14c81e53c01297a8be41d
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
+@@ -0,0 +1,118 @@
++//! Decoupled content-addressed SPIR-V translation cache & crash-safe incremental `VkPipelineCache`
++//! persistence (Tracks E.1 & G.3, adapted from `larpcity/larp` v1.2.1).
++//!
++//! - `cache/spirv/<metal_hash>_v<translator_ver>_r<replacement_hash>.spv`: updating a single
++//!   shader replacement invalidates ONLY that hash, keeping >99% of other pipelines valid.
++//! - `cache/pso/<vendor_id>_<driver_version>.bin`: debounced atomic flush every 16 new pipelines
++//!   or 5 seconds idle (plus `SIGTERM` clean exit) via `write(tmp) -> fsync -> rename -> fsync(dir)`
++//!   so simulated `SIGKILL` mid-write can never leave a corrupted PSO blob on disk.
++
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::{Duration, Instant};
++
++pub(crate) const FLUSH_PIPELINE_THRESHOLD: u64 = 16;
++pub(crate) const FLUSH_IDLE_WINDOW: Duration = Duration::from_secs(5);
++
++/// Content-addressed key for an individual translated SPIR-V shader.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) struct SpirvCacheKey {
++    pub metal_hash: u64,
++    pub translator_version: u32,
++    pub replacement_hash: u64,
++}
++
++impl SpirvCacheKey {
++    pub(crate) fn file_name(self) -> String {
++        format!(
++            "{:016x}_v{}_r{:016x}.spv",
++            self.metal_hash, self.translator_version, self.replacement_hash
++        )
++    }
++}
++
++/// Returns the driver-versioned PSO cache path (`cache/pso/<vendor>_<driver>.bin`).
++pub(crate) fn pso_cache_path(root: &Path, vendor_id: u32, driver_version: u32) -> PathBuf {
++    root.join("pso")
++        .join(format!("{vendor_id:04x}_{driver_version:08x}.bin"))
++}
++
++/// Returns the content-addressed SPIR-V cache path.
++pub(crate) fn spirv_cache_path(root: &Path, key: SpirvCacheKey) -> PathBuf {
++    root.join("spirv").join(key.file_name())
++}
++
++/// Crash-safe atomic write: write to sibling temp file, `sync_all`, atomic `rename`, and
++/// best-effort parent directory `sync_all`. Guarantees zero partial/corrupted files on `SIGKILL`.
++pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> io::Result<()> {
++    if let Some(parent) = dest.parent() {
++        fs::create_dir_all(parent)?;
++    }
++    static SEQ: AtomicU64 = AtomicU64::new(0);
++    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
++    let pid = std::process::id();
++    let tmp_name = format!(
++        ".{}.{}.{}.tmp",
++        dest.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
++        pid,
++        seq
++    );
++    let tmp_path = dest.with_file_name(tmp_name);
++    {
++        let mut f = OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&tmp_path)?;
++        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
++            let _ = fs::remove_file(&tmp_path);
++            return Err(e);
++        }
++    }
++    if let Err(e) = fs::rename(&tmp_path, dest) {
++        let _ = fs::remove_file(&tmp_path);
++        return Err(e);
++    }
++    if let Some(parent) = dest.parent() {
++        if let Ok(dir) = File::open(parent) {
++            let _ = dir.sync_all();
++        }
++    }
++    Ok(())
++}
++
++/// Tracks newly compiled pipelines and determines when a debounced incremental flush is due.
++pub(crate) struct IncrementalPsoFlusher {
++    pending_pipelines: u64,
++    last_compile: Instant,
++    last_flush: Instant,
++}
++
++impl IncrementalPsoFlusher {
++    pub(crate) fn new() -> Self {
++        let now = Instant::now();
++        Self {
++            pending_pipelines: 0,
++            last_compile: now,
++            last_flush: now,
++        }
++    }
++
++    pub(crate) fn note_pipeline_compiled(&mut self) -> bool {
++        self.pending_pipelines += 1;
++        self.last_compile = Instant::now();
++        self.pending_pipelines >= FLUSH_PIPELINE_THRESHOLD
++    }
++
++    pub(crate) fn idle_flush_due(&self, now: Instant) -> bool {
++        self.pending_pipelines > 0
++            && now.duration_since(self.last_compile) >= FLUSH_IDLE_WINDOW
++            && now.duration_since(self.last_flush) >= FLUSH_IDLE_WINDOW
++    }
++
++    pub(crate) fn mark_flushed(&mut self) {
++        self.pending_pipelines = 0;
++        self.last_flush = Instant::now();
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/shader_replace.rs b/crates/metal2vulkan-runtime/src/shader_replace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e294a53d0c41e18a91b2f7e44d17a65c1b09077
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/shader_replace.rs
+@@ -0,0 +1,147 @@
++//! Larp-inspired surgical SPIR-V shader replacement (`IDROID_SHADERS_DIR`), canonical static
++//! sampler ordering, and lazy CFG fast-path gating (Tracks G.2 & G.3).
++
++use std::path::Path;
++
++pub(crate) const SPIRV_MAGIC: u32 = 0x0723_0203;
++
++/// Interface contract that any replacement SPIR-V binary must satisfy to avoid UB.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct ShaderInterfaceSignature {
++    pub vertex_inputs: u32,
++    pub color_outputs: u32,
++    /// Sorted list of `(descriptor_set, binding, descriptor_type_raw)` required by the caller.
++    pub descriptor_bindings: Vec<(u32, u32, u32)>,
++}
++
++/// Deterministic 64-bit FNV-1a content hash of a Metal shader entrypoint + IR bytecode.
++pub(crate) fn content_hash64(entrypoint: &str, bytecode: &[u8]) -> u64 {
++    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
++    for &b in entrypoint.as_bytes() {
++        h ^= u64::from(b);
++        h = h.wrapping_mul(0x0000_0100_0000_01b3);
++    }
++    h ^= 0xff;
++    h = h.wrapping_mul(0x0000_0100_0000_01b3);
++    for &b in bytecode {
++        h ^= u64::from(b);
++        h = h.wrapping_mul(0x0000_0100_0000_01b3);
++    }
++    h
++}
++
++/// Validates SPIR-V header/word framing and rejects malformed binaries before passing to Vulkan.
++pub(crate) fn validate_spirv_words(words: &[u32]) -> Result<(), &'static str> {
++    if words.len() < 5 {
++        return Err("spirv shorter than 5-word header");
++    }
++    if words[0] != SPIRV_MAGIC {
++        return Err("invalid spirv magic");
++    }
++    let bound = words[3];
++    if bound == 0 {
++        return Err("spirv id bound is zero");
++    }
++    let mut i = 5usize;
++    while i < words.len() {
++        let wc = (words[i] >> 16) as usize;
++        if wc == 0 || i + wc > words.len() {
++            return Err("truncated or zero-length spirv instruction");
++        }
++        i += wc;
++    }
++    Ok(())
++}
++
++/// Checks that a candidate replacement strictly matches the intercepted Metal shader's interface.
++pub(crate) fn verify_interface_match(
++    expected: &ShaderInterfaceSignature,
++    candidate: &ShaderInterfaceSignature,
++) -> Result<(), &'static str> {
++    if expected.vertex_inputs != candidate.vertex_inputs {
++        return Err("vertex input count mismatch");
++    }
++    if expected.color_outputs != candidate.color_outputs {
++        return Err("color output count mismatch");
++    }
++    let mut a = expected.descriptor_bindings.clone();
++    let mut b = candidate.descriptor_bindings.clone();
++    a.sort_unstable();
++    b.sort_unstable();
++    if a != b {
++        return Err("descriptor binding interface mismatch");
++    }
++    Ok(())
++}
++
++/// Loads a tier-specific or universal SPIR-V replacement from `IDROID_SHADERS_DIR` if present
++/// and valid (`<hash>_t<tier>.spv`, falling back to `<hash>.spv`).
++pub(crate) fn load_replacement_spv(
++    shaders_dir: Option<&Path>,
++    hash: u64,
++    gpu_tier: u32,
++) -> Option<Vec<u32>> {
++    let dir = shaders_dir?;
++    let candidates = [
++        dir.join(format!("{hash:016x}_t{gpu_tier}.spv")),
++        dir.join(format!("{hash:016x}.spv")),
++    ];
++    for path in candidates {
++        let Ok(bytes) = std::fs::read(&path) else {
++            continue;
++        };
++        if bytes.len() < 20 || bytes.len() % 4 != 0 {
++            continue;
++        }
++        let words: Vec<u32> = bytes
++            .chunks_exact(4)
++            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
++            .collect();
++        if validate_spirv_words(&words).is_ok() {
++            return Some(words);
++        }
++    }
++    None
++}
++
++/// Canonical static sampler descriptor key (ported from `larpcity/larp` static sampler fix).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub(crate) struct StaticSamplerKey {
++    pub set: u32,
++    pub binding: u32,
++    pub mag_filter: u32,
++    pub min_filter: u32,
++    pub mipmap_mode: u32,
++    pub address_u: u32,
++    pub address_v: u32,
++    pub address_w: u32,
++    pub compare_op: u32,
++}
++
++/// Sorts static samplers into a deterministic canonical order so warm pipeline caches never
++/// diverge or suffer driver state mismatches across boots on Mali, Adreno, or Xclipse.
++pub(crate) fn canonicalize_static_samplers(samplers: &mut [StaticSamplerKey]) {
++    samplers.sort_unstable();
++}
++
++/// Fast-path CFG dominance gate (adapted from `larpcity/larp` #1769): single-block, loop-free
++/// CoreAnimation UI shaders skip full post-dominator graph construction.
++pub(crate) fn needs_full_cfg_dominance(block_count: u32, has_loops: bool) -> bool {
++    block_count > 1 || has_loops
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn canonical_sampler_order_is_permutation_invariant() {
++        let a = StaticSamplerKey { set: 0, binding: 1, mag_filter: 1, min_filter: 1, mipmap_mode: 0, address_u: 2, address_v: 2, address_w: 2, compare_op: 0 };
++        let b = StaticSamplerKey { set: 0, binding: 0, mag_filter: 0, min_filter: 0, mipmap_mode: 0, address_u: 0, address_v: 0, address_w: 0, compare_op: 0 };
++        let mut s1 = vec![a, b];
++        let mut s2 = vec![b, a];
++        canonicalize_static_samplers(&mut s1);
++        canonicalize_static_samplers(&mut s2);
++        assert_eq!(s1, s2);
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
 index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc474976339 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs

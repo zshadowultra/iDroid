@@ -26,7 +26,9 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "profile.h"
 #include "signals.h"
+#include "stat_cache.h"
 #include "threads.h"
 #include "kevent.h"
 #include "proc.h"
@@ -155,11 +157,17 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
+  if (fd >= 0) profile::prewarm_if_icon_cache(fd, host_path);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out) {
+  d::stat64_ cached{};
+  if (stat_cache::lookup(host_path, follow, &cached)) {
+    *gp<d::stat64_>(out) = cached;
+    return Sys::ok();
+  }
   struct stat st;
   int r = follow ? stat(host_path, &st) : lstat(host_path, &st);
   bool raw;
@@ -174,6 +182,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   d::stat_from_linux(st, gp<d::stat64_>(out));
   gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
   if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
+  stat_cache::store(host_path, follow, *gp<d::stat64_>(out));
   return Sys::ok();
 }
 
@@ -220,6 +229,8 @@ Sys do_mmap(const uint64_t* a) {
       loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
     }
     mprotect(r, len, prot);
+  } else if (!anon && fd >= 0 && (prot & PROT_READ) && !(prot & PROT_WRITE)) {
+    profile::prewarm_mmap_if_icon_cache(fd, r, len);
   }
   vm::mark(addr, len, true);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,

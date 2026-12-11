@@ -61,6 +61,40 @@ final class GuestFiles {
     }
 
     /**
+     * Keeps launchd.plist synchronized with the user's 8 GB Low-RAM profile toggle by
+     * checking `.launchd.pruned` and invoking `fwprep job -apply-profile [-low-ram]`.
+     */
+    static void syncLaunchdProfile(Context c, File root, boolean lowRam) {
+        File stamp = new File(root, "System/Library/xpc/.launchd.pruned");
+        String want = lowRam ? "p1-2-v4-lowram\n" : "p1-2-v4-std\n";
+        try {
+            if (stamp.exists()) {
+                String have = new String(readAll(stamp), java.nio.charset.StandardCharsets.UTF_8);
+                if (want.equals(have)) return;
+            }
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            if (!fwprep.exists()) return;
+            java.util.List<String> cmd = new java.util.ArrayList<>();
+            cmd.add(fwprep.getPath());
+            cmd.add("job");
+            cmd.add("-root");
+            cmd.add(root.getPath());
+            cmd.add("-apply-profile");
+            if (lowRam) cmd.add("-low-ram");
+            Process p = new ProcessBuilder(cmd)
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep profile sync failed (files/fwprep-job.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot sync launchd profile", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
      */

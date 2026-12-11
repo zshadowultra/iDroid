@@ -10,10 +10,43 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
-// Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
-// launchdCoreKeepLabels changes so existing roots automatically re-prune from
-// launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v3\n"
+// Bump whenever launchdDisabledLabels, launchdLowRamDisabledLabels,
+// launchdDisabledAppExtensions, or launchdCoreKeepLabels changes so existing roots
+// automatically re-prune from launchd.plist.orig on the next `fwprep data` or `fwprep job`.
+const (
+	launchdPruneVersionStd    = "p1-2-v4-std\n"
+	launchdPruneVersionLowRam = "p1-2-v4-lowram\n"
+)
+
+func pruneVersionFor(lowRam bool) string {
+	if lowRam {
+		return launchdPruneVersionLowRam
+	}
+	return launchdPruneVersionStd
+}
+
+// Additional non-essential daemons pruned ONLY when the 8 GB Low-RAM profile is active.
+// Never includes Tier-0 boot-critical jobs (SpringBoard, backboardd, runningboardd, lsd,
+// iconservicesagent, containermanagerd, audiomxd, dev.idroid.installd, etc.) or
+// retry-loop-sensitive jobs (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices,
+// seld, aonsensed, biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd).
+var launchdLowRamDisabledLabels = []string{
+	"com.apple.ClarityBoard",
+	"com.apple.checkerboard",
+	"com.apple.devicerecoveryassistant",
+	"com.apple.dhcp6d",
+	"com.apple.sntpd",
+	"com.apple.diagnosticd",
+	"com.apple.storekitd",
+	"com.apple.itunescloudd",
+	"com.apple.corespotlightd",
+	"com.apple.mediaremoted",
+	"com.apple.AssetCacheLocatorService",
+	"com.apple.geod",
+	"com.apple.tipsd",
+	"com.apple.weatherd",
+	"com.apple.stocks.daemon",
+}
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -274,50 +307,53 @@ var launchdDisabledAppExtensions = []string{
 	"/System/Library/PrivateFrameworks/ClockPoster.framework/PlugIns/ClockPosterExtension.appex",
 }
 
-// Core system daemons whose launchd.plist definitions stay completely untouched (eager
-// RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
-// clients spin-loop or stall backboardd if disabled or deferred.
+// Tier-0 boot-critical and retry-loop-sensitive system daemons whose launchd.plist
+// definitions ALWAYS stay completely untouched across both Standard and Low-RAM profiles.
 var launchdCoreKeepLabels = map[string]bool{
-	"com.apple.SpringBoard":                      true,
-	"com.apple.backboardd":                       true,
-	"com.apple.runningboardd":                    true,
-	"com.apple.logd":                             true,
-	"com.apple.UserEventAgent-System":            true,
-	"com.apple.containermanagerd":                true,
-	"com.apple.configd":                          true,
-	"com.apple.distnoted.xpc.daemon":             true,
-	"com.apple.fseventsd":                        true,
-	"com.apple.mobile.keybagd":                   true,
-	"com.apple.mobile.usermanagerd":              true,
-	"com.apple.MobileFileIntegrity":              true,
-	"com.apple.powerd":                           true,
-	"com.apple.powerexceptionsd":                 true,
-	"com.apple.timed":                            true,
-	"com.apple.syslogd":                          true,
-	"com.apple.securityd":                        true,
-	"com.apple.tccd":                             true,
-	"com.apple.trustd":                           true,
-	"com.apple.notifyd":                          true,
-	"com.apple.cfprefsd.xpc.daemon.system":       true,
-	"com.apple.lsd":                              true,
-	"com.apple.mDNSResponder.reloaded":           true,
-	"com.apple.audiomxd":                         true,
-	"com.apple.iconservices.iconservicesagent":   true,
-	"com.apple.pluginkit.pkd":                    true,
-	"com.apple.fonts.fontservicesd":              true,
-	"com.apple.filesystems.apfs_iosd":            true,
-	"com.apple.ClarityBoard":                     true,
-	"com.apple.checkerboard":                     true,
-	"com.apple.devicerecoveryassistant":          true,
-	"com.apple.dhcp6d":                           true,
-	"com.apple.sntpd":                            true,
-	"com.apple.bluetoothd":                       true,
-	"com.apple.wifid":                            true,
-	"com.apple.WirelessRadioManager":             true,
-	"com.apple.PerfPowerServices":                true,
-	"com.apple.seld":                             true,
-	"com.apple.aonsensed":                        true,
-	"dev.idroid.installd":                        true,
+	"com.apple.SpringBoard":                    true,
+	"com.apple.backboardd":                     true,
+	"com.apple.runningboardd":                  true,
+	"com.apple.logd":                           true,
+	"com.apple.UserEventAgent-System":          true,
+	"com.apple.containermanagerd":              true,
+	"com.apple.configd":                        true,
+	"com.apple.distnoted.xpc.daemon":           true,
+	"com.apple.fseventsd":                      true,
+	"com.apple.mobile.keybagd":                 true,
+	"com.apple.mobile.usermanagerd":            true,
+	"com.apple.MobileFileIntegrity":            true,
+	"com.apple.powerd":                         true,
+	"com.apple.powerexceptionsd":               true,
+	"com.apple.timed":                          true,
+	"com.apple.syslogd":                        true,
+	"com.apple.securityd":                      true,
+	"com.apple.tccd":                           true,
+	"com.apple.trustd":                         true,
+	"com.apple.notifyd":                        true,
+	"com.apple.cfprefsd.xpc.daemon.system":     true,
+	"com.apple.lsd":                            true,
+	"com.apple.mDNSResponder.reloaded":         true,
+	"com.apple.audiomxd":                       true,
+	"com.apple.iconservices.iconservicesagent": true,
+	"com.apple.pluginkit.pkd":                  true,
+	"com.apple.fonts.fontservicesd":            true,
+	"com.apple.filesystems.apfs_iosd":          true,
+	"com.apple.bluetoothd":                     true,
+	"com.apple.wifid":                          true,
+	"com.apple.WirelessRadioManager":           true,
+	"com.apple.PerfPowerServices":              true,
+	"com.apple.seld":                           true,
+	"com.apple.aonsensed":                      true,
+	"dev.idroid.installd":                      true,
+}
+
+// Non-Tier-0 jobs kept eager in Standard mode, but pruned in 8 GB Low-RAM mode.
+var launchdStdOnlyKeepLabels = map[string]bool{
+	"com.apple.ClarityBoard":            true,
+	"com.apple.checkerboard":            true,
+	"com.apple.devicerecoveryassistant": true,
+	"com.apple.dhcp6d":                  true,
+	"com.apple.sntpd":                   true,
 }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
@@ -325,17 +361,18 @@ var launchdCoreKeepLabels = map[string]bool{
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
 // keeping their MachServices intact so they still launch on demand.
-func pruneLaunchdCache(root string) error {
+func pruneLaunchdCache(root string, lowRam bool) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
+	wantStamp := pruneVersionFor(lowRam)
 
 	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
 		return nil
 	}
 	if _, err := os.Stat(origPath); err == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == wantStamp {
 			return nil
 		}
 	} else if os.IsNotExist(err) {
@@ -364,7 +401,7 @@ func pruneLaunchdCache(root string) error {
 		return fmt.Errorf("unmarshal launchd.plist: %w", err)
 	}
 
-	pruneLaunchdDoc(doc)
+	pruneLaunchdDoc(doc, lowRam)
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
@@ -378,14 +415,19 @@ func pruneLaunchdCache(root string) error {
 		os.Remove(tmp)
 		return fmt.Errorf("replace launchd.plist: %w", err)
 	}
-	return os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644)
+	return os.WriteFile(stampPath, []byte(wantStamp), 0o644)
 }
 
-func pruneLaunchdDoc(doc map[string]any) {
+func pruneLaunchdDoc(doc map[string]any, lowRam bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
-		disabled := make(map[string]bool, len(launchdDisabledLabels))
+		disabled := make(map[string]bool, len(launchdDisabledLabels)+len(launchdLowRamDisabledLabels))
 		for _, l := range launchdDisabledLabels {
 			disabled[l] = true
+		}
+		if lowRam {
+			for _, l := range launchdLowRamDisabledLabels {
+				disabled[l] = true
+			}
 		}
 		for key, rawJob := range lds {
 			job, ok := rawJob.(map[string]any)
@@ -393,7 +435,11 @@ func pruneLaunchdDoc(doc map[string]any) {
 				continue
 			}
 			label, _ := job["Label"].(string)
+			// Tier-0 boot-critical jobs are ALWAYS preserved regardless of profile.
 			if launchdCoreKeepLabels[label] {
+				continue
+			}
+			if !lowRam && launchdStdOnlyKeepLabels[label] {
 				continue
 			}
 			if disabled[label] {
@@ -471,9 +517,19 @@ func ensureOwnJobs(root string) error {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	lowRam := fl.Bool("low-ram", false, "apply 8 GB Low-RAM daemon pruning profile")
+	applyProfile := fl.Bool("apply-profile", false, "re-prune launchd.plist from .orig for current low-ram setting")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if *applyProfile || *lowRam {
+		if err := pruneLaunchdCache(*root, *lowRam); err != nil {
+			return err
+		}
+		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), *lowRam); err != nil {
+			return err
+		}
 	}
 	return ensureOwnJobs(*root)
 }

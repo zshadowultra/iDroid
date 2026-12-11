@@ -163,6 +163,8 @@ public final class SetupActivity extends Activity {
     private void welcome() {
         title.setText(R.string.welcome_title);
         text(body, getString(R.string.welcome_body, Setup.bytes(FirmwareDownload.TOTAL)), 16, WHITE);
+        button(body, getString(R.string.settings_title),
+                v -> startActivity(new Intent(this, SettingsActivity.class)));
         next.setText(R.string.welcome_start);
     }
 
@@ -234,6 +236,8 @@ public final class SetupActivity extends Activity {
         }
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES ? GREEN : AMBER);
+        button(body, getString(R.string.settings_title),
+                v -> startActivity(new Intent(this, SettingsActivity.class)));
     }
 
     private void background() {

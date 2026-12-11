@@ -3,6 +3,7 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.File;
@@ -41,12 +42,20 @@ final class Kernel {
         killAll();  // what is left of a boot that no longer serves the panel
         File home = home(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        DeviceProfile.Config cfg = DeviceProfile.load(c);
+        File rootDir = new File(home, "root");
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
         cmd.add("--root");
-        cmd.add(new File(home, "root").getPath());
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer
+        cmd.add(rootDir.getPath());
+        cmd.add("--affinity");
+        cmd.add(cfg.affinityAuto ? "auto" : "off");
+        if (cfg.lowRamMode) cmd.add("--low-ram");
+        cmd.add("--stat-cache");
+        cmd.add(cfg.statCacheEnabled ? "1" : "0");
+        GuestFiles.install(c, rootDir);  // the speaker's driver, the app installer
+        GuestFiles.syncLaunchdProfile(c, rootDir, cfg.lowRamMode);
         cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
         cmd.addAll(lines(new File(home, "ikernel.args")));
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
@@ -106,6 +115,8 @@ final class Kernel {
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = android.os.Process.myPid();
+        java.util.List<Integer> gpuHostPids = new java.util.ArrayList<>();
+        java.util.List<Integer> otherPids = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
             try {
@@ -116,11 +127,49 @@ final class Kernel {
             if (pid == self) continue;
             try {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
-                boolean ours = exe.endsWith("/libikernel.so");
-                for (String program : Gpu.PROGRAMS) ours |= exe.endsWith("/" + program);
-                if (ours) android.os.Process.killProcess(pid);
+                if (exe.endsWith("/libgpuhost.so")) {
+                    gpuHostPids.add(pid);
+                } else {
+                    boolean ours = exe.endsWith("/libikernel.so");
+                    for (String program : Gpu.PROGRAMS) ours |= exe.endsWith("/" + program);
+                    if (ours) otherPids.add(pid);
+                }
             } catch (ErrnoException x) {
                 // not ours, or gone
+            }
+        }
+        // Gracefully SIGTERM libgpuhost.so first so it flushes compiled PSO blobs atomically (<= 1500 ms).
+        for (int pid : gpuHostPids) {
+            try {
+                Os.kill(pid, OsConstants.SIGTERM);
+            } catch (ErrnoException ignored) {
+            }
+        }
+        for (int pid : otherPids) {
+            android.os.Process.killProcess(pid);
+        }
+        if (!gpuHostPids.isEmpty()) {
+            long deadline = android.os.SystemClock.uptimeMillis() + 1500L;
+            while (android.os.SystemClock.uptimeMillis() < deadline) {
+                boolean anyAlive = false;
+                for (int pid : gpuHostPids) {
+                    if (new File("/proc/" + pid).exists()) {
+                        anyAlive = true;
+                        break;
+                    }
+                }
+                if (!anyAlive) break;
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            for (int pid : gpuHostPids) {
+                if (new File("/proc/" + pid).exists()) {
+                    android.os.Process.killProcess(pid);
+                }
             }
         }
     }

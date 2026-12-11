@@ -18,6 +18,7 @@
 #include <new>
 
 #include "gpu_link.h"
+#include "gpu_ring.h"
 #include "iosurface.h"
 #include "log.h"
 #include "shm.h"
@@ -701,6 +702,7 @@ namespace {
 // The display's connection to the host: the thread that shows swaps is its only user.
 int g_display_fd = -1;
 int g_display_pid = 0;
+DefaultAsyncSubmitRing g_async_ring{};
 
 int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
@@ -708,6 +710,7 @@ int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_
     if (g_display_fd >= 0) ::close(g_display_fd);
     g_display_fd = -1;
     g_display_pid = getpid();
+    g_async_ring.reset();
   }
   if (g_display_fd < 0) g_display_fd = dial();
   if (g_display_fd < 0) return kIOReturnNotReady;
@@ -718,15 +721,38 @@ int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_
   }
   return r;
 }
+
+void drain_async_ring() {
+  AsyncSubmitEntry entry{};
+  while (g_async_ring.try_pop(&entry)) {
+    display_call(static_cast<gpulink::Op>(entry.op), {entry.arg0, entry.arg1});
+  }
+}
 }  // namespace
 
 bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
+  drain_async_ring();
   return display_call(gpulink::kEventWait, {name, value, timeout_ms}) == 0;
 }
 
-void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
+void event_signal(uint64_t name, uint64_t value) {
+  if (g_host.empty()) return;
+  if (g_display_pid != getpid()) {
+    g_async_ring.reset();
+    g_display_pid = getpid();
+  }
+  AsyncSubmitEntry entry{};
+  entry.op = static_cast<uint32_t>(gpulink::kEventSignal);
+  entry.arg0 = name;
+  entry.arg1 = value;
+  if (!g_async_ring.try_push(entry)) {
+    drain_async_ring();
+    display_call(gpulink::kEventSignal, {name, value});
+  }
+}
 
 bool present_surface(uint32_t surface, bool* copied) {
+  drain_async_ring();
   uint64_t out = 0;
   const bool shown = display_call(gpulink::kPresent, {surface}, &out) == 0;
   if (copied) *copied = shown && out == 1;

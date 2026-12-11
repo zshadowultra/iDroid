@@ -6,9 +6,12 @@
 // sets it on its panel layer and says when it is off the screen; then the image goes back to
 // the queue. Nothing reads or copies a pixel here.
 //
-// The app listens on a socket this process (adb's shell user) may not connect to, so a relay
-// run as the app's user carries the packets: `relay` is its command line, to which the number
-// of the inherited socket is appended.
+// Track D additions:
+//   - Allocates with AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | GPU_SAMPLED_IMAGE | COMPOSER_OVERLAY
+//     so Mali/Adreno gralloc enables Arm AFBC compression with zero CPU readback.
+//   - Receives hardware AChoreographer VSync timestamps ('IDVS') and thermal/memory pressure
+//     signals ('IDPR') from Android, and reports frame work durations + render TID ('IDFT')
+//     back to Android's ADPF APerformanceHintSession.
 #pragma once
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
@@ -18,11 +21,14 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -33,14 +39,30 @@
 
 class DisplayOut {
  public:
+  using PressureCallback = std::function<void(uint32_t thermal, uint32_t trim, uint32_t glass_permille, uint32_t hz)>;
+
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
-  bool start(uint32_t width, uint32_t height, const std::string& relay) {
+  void set_pressure_callback(PressureCallback cb) {
+    std::lock_guard<std::mutex> hold(lock_);
+    on_pressure_ = std::move(cb);
+  }
+
+  bool start(uint32_t width, uint32_t height, const std::string& relay, bool afbc = true) {
     width_ = width, height_ = height, relay_ = relay;
-    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    // Include GPU_COLOR_OUTPUT so Arm Mali / Adreno gralloc allocates AFBC-compressed direct render targets.
+    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                           AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
+                           (afbc ? AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT : 0ull);
     media_status_t r = AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
                                                  AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader_);
+    if (r != AMEDIA_OK || !reader_) {
+      // Graceful fallback if a vendor gralloc rejects GPU_COLOR_OUTPUT on an AImageReader.
+      const uint64_t fallback = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+      r = AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
+                                    AIMAGE_FORMAT_RGBA_8888, fallback, kImages, &reader_);
+    }
     if (r != AMEDIA_OK || !reader_) {
       say_("the display: no image reader (%d)", r);
       return false;
@@ -60,6 +82,20 @@ class DisplayOut {
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
+
+  // Hardware AChoreographer VSync state delivered by Android ('IDVS').
+  uint64_t last_vsync_ns() const { return last_vsync_ns_.load(std::memory_order_acquire); }
+  uint32_t vsync_period_ns() const { return vsync_period_ns_.load(std::memory_order_acquire); }
+  uint32_t vsync_hz() const { return vsync_hz_.load(std::memory_order_acquire); }
+  uint32_t thermal_status() const { return thermal_status_.load(std::memory_order_acquire); }
+  uint32_t trim_level() const { return trim_level_.load(std::memory_order_acquire); }
+
+  // Waits for the next hardware VSync tick (bounded to `timeout_ms`) when VSync is active.
+  bool wait_next_vsync(uint64_t after_seq, int timeout_ms) {
+    std::unique_lock<std::mutex> hold(lock_);
+    return vsync_changed_.wait_for(hold, std::chrono::milliseconds(timeout_ms),
+                                   [&] { return vsync_seq_ > after_seq; });
+  }
 
   // Whether the app shows what is presented now.
   bool showing() {
@@ -83,10 +119,17 @@ class DisplayOut {
   void note_presented() {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
+    last_present_start_ns_ = steady_ns();
   }
 
  private:
-  static constexpr int32_t kImages = 5;
+  static constexpr int32_t kImages = 5;  // triple-buffered + 2 in-flight slack
+
+  static uint64_t steady_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -95,6 +138,7 @@ class DisplayOut {
   // The reader's thread: a frame the library presented.
   void image_available() {
     std::lock_guard<std::mutex> hold(lock_);
+    const uint64_t frame_done_ns = steady_ns();
     AImage* image = nullptr;
     int fence = -1;
     media_status_t r = AImageReader_acquireNextImageAsync(reader_, &image, &fence);
@@ -158,12 +202,27 @@ class DisplayOut {
     }
     held_[seq] = image;
     ++frames_;
+
+    // Report actual frame work duration & render TID to Android ADPF session ('IDFT').
+    if (last_present_start_ns_ > 0 && frame_done_ns >= last_present_start_ns_) {
+      uint64_t work_ns = frame_done_ns - last_present_start_ns_;
+      if (work_ns < 500000ull) work_ns = 500000ull;        // clamp >= 0.5 ms
+      if (work_ns > 100000000ull) work_ns = 100000000ull;  // clamp <= 100 ms
+      const uint32_t target_ns = vsync_period_ns_.load(std::memory_order_relaxed);
+      const uint32_t tid = static_cast<uint32_t>(syscall(SYS_gettid));
+      DisplayPacket timing = {kDisplayFrameTiming, static_cast<uint32_t>(work_ns),
+                              static_cast<uint32_t>(work_ns >> 32),
+                              target_ns > 0 ? target_ns : 16666666u, tid};
+      (void)send(link_, &timing, sizeof timing, MSG_NOSIGNAL);
+    }
+
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u taken "
-          "back, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, forced_, held_.size());
+           "back, %zu held, vsync %u Hz, thermal %u)",
+           frames_, t - since_, presented_, released_, dropped_, forced_, held_.size(),
+           vsync_hz_.load(std::memory_order_relaxed), thermal_status_.load(std::memory_order_relaxed));
       since_ = t, frames_ = presented_ = released_ = dropped_ = forced_ = 0;
     }
   }
@@ -208,20 +267,35 @@ class DisplayOut {
         do n = recv(sv[0], &p, sizeof p, 0);
         while (n < 0 && errno == EINTR);
         if (n != static_cast<ssize_t>(sizeof p)) break;
-        std::lock_guard<std::mutex> hold(lock_);
-        if (p.magic == kDisplayReleased) {
-          auto it = held_.find(p.a);
-          if (it != held_.end()) {
-            AImage_delete(it->second);
-            held_.erase(it);
-            ++released_;
+        PressureCallback cb;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (p.magic == kDisplayReleased) {
+            auto it = held_.find(p.a);
+            if (it != held_.end()) {
+              AImage_delete(it->second);
+              held_.erase(it);
+              ++released_;
+            }
+          } else if (p.magic == kDisplayShowing) {
+            const bool showing = p.a != 0;
+            if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
+            if (!showing) forget_link();
+            showing_ = showing;
+          } else if (p.magic == kDisplayVsync) {
+            const uint64_t ts = (static_cast<uint64_t>(p.b) << 32) | p.a;
+            last_vsync_ns_.store(ts, std::memory_order_release);
+            if (p.c > 0) vsync_period_ns_.store(p.c, std::memory_order_release);
+            if (p.d > 0) vsync_hz_.store(p.d, std::memory_order_release);
+            ++vsync_seq_;
+            vsync_changed_.notify_all();
+          } else if (p.magic == kDisplayPressure) {
+            thermal_status_.store(p.a, std::memory_order_release);
+            trim_level_.store(p.b, std::memory_order_release);
+            cb = on_pressure_;
           }
-        } else if (p.magic == kDisplayShowing) {
-          const bool showing = p.a != 0;
-          if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
-          if (!showing) forget_link();  // (its buffers stay known to it, but cost little to send again)
-          showing_ = showing;
         }
+        if (cb) cb(p.a, p.b, p.c, p.d);
       }
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -232,8 +306,6 @@ class DisplayOut {
       close(sv[0]);
       int status = 0;
       waitpid(pid, &status, 0);
-      // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
-      // that cannot run, or run-as refusing the package.
       if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
         say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
             status);
@@ -251,7 +323,10 @@ class DisplayOut {
 
   std::mutex lock_;  // all below
   std::condition_variable drawn_changed_;
+  std::condition_variable vsync_changed_;
   uint64_t drawn_ = 0;  // images the library queued
+  uint64_t vsync_seq_ = 0;
+  uint64_t last_present_start_ns_ = 0;
   int link_ = -1;
   bool showing_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
@@ -259,4 +334,11 @@ class DisplayOut {
   uint32_t seq_ = 0;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, forced_ = 0, failures_ = 0;
+  PressureCallback on_pressure_;
+
+  std::atomic<uint64_t> last_vsync_ns_{0};
+  std::atomic<uint32_t> vsync_period_ns_{16666666};
+  std::atomic<uint32_t> vsync_hz_{60};
+  std::atomic<uint32_t> thermal_status_{0};
+  std::atomic<uint32_t> trim_level_{0};
 };

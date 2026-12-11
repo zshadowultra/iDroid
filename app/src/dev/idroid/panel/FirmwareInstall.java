@@ -79,10 +79,13 @@ final class FirmwareInstall {
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
         try {
-            ProcessBuilder b = new ProcessBuilder(libs + "/libfwprep.so", "install",
+            java.util.List<String> cmd = new java.util.ArrayList<>();
+            java.util.Collections.addAll(cmd, libs + "/libfwprep.so", "install",
                     "-firmware", FirmwareDownload.dir(context).getPath(),
                     "-root", staging.getPath(),
-                    "-ikernel", libs + "/libikernel.so")
+                    "-ikernel", libs + "/libikernel.so");
+            if (DeviceProfile.load(context).lowRamMode) cmd.add("-low-ram");
+            ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));
             process = b.start();

@@ -46,6 +46,21 @@ final class DisplayLink {
         if (LOADED) setFrameRate(hz);
     }
 
+    /** Push live ADPF, hardware AChoreographer VSync, and Liquid Glass scaling config into native display bridge. */
+    static void configureTuning(boolean adpf, boolean vsync, int glassPermille, boolean adaptiveGlass) {
+        if (LOADED) nativeConfigureTuning(adpf, vsync, glassPermille, adaptiveGlass);
+    }
+
+    /** Forward Android ComponentCallbacks2.onTrimMemory() pressure level to gpu-host. */
+    static void reportTrimMemory(int level) {
+        if (LOADED) nativeReportTrimMemory(level);
+    }
+
+    /** Current Android AThermalManager status (0=NONE, 1=LIGHT, 2=MODERATE, 3=SEVERE+). */
+    static int thermalStatus() {
+        return LOADED ? nativeThermalStatus() : 0;
+    }
+
     private static native void setSurface(Surface surface);
 
     private static native void setFrameRate(float hz);
@@ -55,6 +70,12 @@ final class DisplayLink {
     private static native long frameCount();
 
     private static native void setPanel(int left, int top, int width, int height, boolean on);
+
+    private static native void nativeConfigureTuning(boolean adpf, boolean vsync, int glassPermille, boolean adaptiveGlass);
+
+    private static native void nativeReportTrimMemory(int level);
+
+    private static native int nativeThermalStatus();
 
     private DisplayLink() {}
 }

@@ -1,11 +1,18 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -20,12 +27,14 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private PanelView panel;
     private HomeReady homeReady;
+    private ImageButton bootSettingsBtn;
+    private boolean iosCurrentlyVisible;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
-            startActivity(new android.content.Intent(this, SetupActivity.class));
+            startActivity(new Intent(this, SetupActivity.class));
             finish();
             return;
         }
@@ -37,20 +46,137 @@ public final class MainActivity extends Activity {
         getWindow().setAttributes(attrs);
         if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
+        FrameLayout container = new FrameLayout(this);
         panel = new PanelView(this);
         link = new PanelLink(panel);
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
-        setContentView(panel);
+        container.addView(panel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Boot-Time Floating Settings Gear Icon: pops up smoothly while iOS is booting,
+        // fades out once iOS Home Screen appears (unless pinned in Settings).
+        bootSettingsBtn = buildBootSettingsButton();
+        FrameLayout.LayoutParams btnLp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
+        btnLp.topMargin = dp(20);
+        btnLp.rightMargin = dp(16);
+        container.addView(bootSettingsBtn, btnLp);
+        container.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getSystemWindowInsetTop();
+            int right = insets.getSystemWindowInsetRight();
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) bootSettingsBtn.getLayoutParams();
+            lp.topMargin = Math.max(dp(16), top + dp(12));
+            lp.rightMargin = Math.max(dp(16), right + dp(16));
+            bootSettingsBtn.setLayoutParams(lp);
+            return insets;
+        });
+
+        panel.setUiListener(new PanelView.UiListener() {
+            @Override
+            public void onIosVisibilityChanged(boolean iosVisible) {
+                iosCurrentlyVisible = iosVisible;
+                updateSettingsOverlay(true);
+            }
+
+            @Override
+            public void onSettingsGesture() {
+                openSettings();
+            }
+        });
+
+        setContentView(container);
+        updateSettingsOverlay(false);
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
     }
 
+    private ImageButton buildBootSettingsButton() {
+        ImageButton btn = new ImageButton(this);
+        btn.setImageResource(R.drawable.ic_settings);
+        btn.setContentDescription(getString(R.string.settings_title));
+        btn.setScaleType(ImageButton.ScaleType.CENTER_INSIDE);
+        btn.setPadding(dp(11), dp(11), dp(11), dp(11));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xCC141715);
+        bg.setStroke(dp(1), 0x883DDC84);
+        btn.setBackground(bg);
+        btn.setElevation(dp(8));
+        btn.setAlpha(0f);
+        btn.setScaleX(0.85f);
+        btn.setScaleY(0.85f);
+        btn.setOnClickListener(v -> openSettings());
+        return btn;
+    }
+
+    private void openSettings() {
+        startActivity(new Intent(this, SettingsActivity.class));
+    }
+
+    private void updateSettingsOverlay(boolean animate) {
+        if (bootSettingsBtn == null) return;
+        DeviceProfile.Config cfg = DeviceProfile.load(this);
+        boolean shouldShow = (!iosCurrentlyVisible && cfg.bootSettingsIcon) || cfg.pinnedCornerPill;
+        bootSettingsBtn.animate().cancel();
+        if (shouldShow) {
+            float targetAlpha = (iosCurrentlyVisible && cfg.pinnedCornerPill) ? 0.55f : 0.96f;
+            bootSettingsBtn.setVisibility(View.VISIBLE);
+            if (animate) {
+                bootSettingsBtn.animate()
+                        .alpha(targetAlpha)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(220)
+                        .start();
+            } else {
+                bootSettingsBtn.setAlpha(targetAlpha);
+                bootSettingsBtn.setScaleX(1f);
+                bootSettingsBtn.setScaleY(1f);
+            }
+        } else {
+            if (animate && bootSettingsBtn.getVisibility() == View.VISIBLE) {
+                bootSettingsBtn.animate()
+                        .alpha(0f)
+                        .scaleX(0.85f)
+                        .scaleY(0.85f)
+                        .setDuration(250)
+                        .withEndAction(() -> bootSettingsBtn.setVisibility(View.GONE))
+                        .start();
+            } else {
+                bootSettingsBtn.setAlpha(0f);
+                bootSettingsBtn.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private int dp(float v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
     @Override
-    protected void onNewIntent(android.content.Intent intent) {
+    protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         Installer.handle(this, intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        DeviceProfile.Config cfg = DeviceProfile.load(this);
+        int glassPermille = Math.round(cfg.glassScale * 1000f);
+        boolean adaptive = cfg.glassAdaptive && !DeviceProfile.THERMAL_OFF.equals(cfg.thermalPolicy);
+        DisplayLink.configureTuning(cfg.adpfEnabled, cfg.vsyncEnabled, glassPermille, adaptive);
+        updateSettingsOverlay(true);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        DeviceProfile.Config cfg = DeviceProfile.load(this);
+        if (!DeviceProfile.THERMAL_OFF.equals(cfg.thermalPolicy)) {
+            DisplayLink.reportTrimMemory(level);
+        }
     }
 
     /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
