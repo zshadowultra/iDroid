@@ -281,6 +281,13 @@ direct non-coherent imports so escaped GPU-address-only accesses receive submiss
 and completion invalidate without CPU copy-in. All other platforms and drivers keep the
 `HOST_COHERENT`-only requirement and copy fallback.
 
+For Mali drivers without `VK_EXT_robustness2` (Immortalis-G925, driver `v1.r49p1`, Galaxy Tab
+S11 Ultra) or without `nullDescriptor`, `logicOp` or `dualSrcBlend` (Mali-G720), the series takes
+the extension and the three features off the floor too: each is enabled where listed or reported,
+the translator refuses only the pipelines that need `logicOp` or `dualSrcBlend`, and a device
+without null descriptors holds stand-ins in their place (a zeroed 1x1 image, buffer and texel view,
+`stand.rs`). On the Tab S11 Ultra iOS boots and draws on the GPU (up to 90 frames a second).
+
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
