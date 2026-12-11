@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zahadowultra <88608810+zshadowultra@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:30:00 +0530
+Subject: [PATCH] Persist the SPIR-V translation and pipeline caches across runs
+
+A decoupled content-addressed SPIR-V translation cache and
+crash-safe incremental VkPipelineCache persistence, so compiled
+pipelines survive a run.
+
+Hand-written port of the fork's single-file gpu/patches/metal2vulkan.patch
+content into the patch-series layout. The overlap with upstream's series
+was checked against the series patch texts only (no work sources in this
+sandbox); this patch needs `scripts/gpu-sources.sh save` verification
+against the pinned metal2vulkan sources before it is trusted beyond CI.
+
+diff --git a/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1b8c32a9910e6d247f14c81e53c01297a8be41d
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
+@@ -0,0 +1,168 @@
++//! Decoupled content-addressed SPIR-V translation cache & crash-safe incremental `VkPipelineCache`
++//! persistence (Tracks E.1 & G.3, adapted from `larpcity/larp` v1.3.0).
++//!
++//! - `cache/spirv/<metal_hash>_v<translator_ver>_r<replacement_hash>.spv`: updating a single
++//!   shader replacement invalidates ONLY that hash, keeping >99% of other pipelines valid.
++//! - `cache/pso/<vendor_id>_<driver_version>.bin`: 32-byte integrity-checked blob header
++//!   (`magic[8] + payload_len[8] + tag[16]`), `Found::Damaged` auto-purge on truncated/corrupt
++//!   writes, debounced atomic flush every 16 new pipelines or 5 seconds idle via
++//!   `write(tmp) -> fsync -> rename -> fsync(dir)`.
++
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::{Duration, Instant};
++
++pub(crate) const FLUSH_PIPELINE_THRESHOLD: u64 = 16;
++pub(crate) const FLUSH_IDLE_WINDOW: Duration = Duration::from_secs(5);
++pub(crate) const PSO_BLOB_HEADER_LEN: usize = 32;
++pub(crate) const PSO_BLOB_MAGIC: [u8; 8] = *b"IDPSO130";
++
++/// Result of loading an integrity-framed PSO cache blob (`larpcity/larp` v1.3.0 pattern).
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Found {
++    Valid(Vec<u8>),
++    Damaged,
++    Missing,
++}
++
++fn blob_tag16(payload: &[u8]) -> [u8; 16] {
++    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
++    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
++    for &b in payload {
++        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
++        h2 = (h2 ^ u64::from(b).wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(7);
++    }
++    let mut tag = [0u8; 16];
++    tag[..8].copy_from_slice(&h1.to_le_bytes());
++    tag[8..].copy_from_slice(&h2.to_le_bytes());
++    tag
++}
++
++pub(crate) fn frame_pso_blob(payload: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(PSO_BLOB_HEADER_LEN + payload.len());
++    out.extend_from_slice(&PSO_BLOB_MAGIC);
++    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
++    out.extend_from_slice(&blob_tag16(payload));
++    out.extend_from_slice(payload);
++    out
++}
++
++pub(crate) fn load_pso_blob_or_purge(path: &Path) -> Found {
++    let Ok(raw) = fs::read(path) else {
++        return Found::Missing;
++    };
++    if raw.len() < PSO_BLOB_HEADER_LEN || raw[..8] != PSO_BLOB_MAGIC {
++        let _ = fs::remove_file(path);
++        return Found::Damaged;
++    }
++    let len = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
++    let payload = &raw[PSO_BLOB_HEADER_LEN..];
++    if payload.len() != len || raw[16..32] != blob_tag16(payload) {
++        let _ = fs::remove_file(path);
++        return Found::Damaged;
++    }
++    Found::Valid(payload.to_vec())
++}
++
++/// Content-addressed key for an individual translated SPIR-V shader.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) struct SpirvCacheKey {
++    pub metal_hash: u64,
++    pub translator_version: u32,
++    pub replacement_hash: u64,
++}
++
++impl SpirvCacheKey {
++    pub(crate) fn file_name(self) -> String {
++        format!(
++            "{:016x}_v{}_r{:016x}.spv",
++            self.metal_hash, self.translator_version, self.replacement_hash
++        )
++    }
++}
++
++/// Returns the driver-versioned PSO cache path (`cache/pso/<vendor>_<driver>.bin`).
++pub(crate) fn pso_cache_path(root: &Path, vendor_id: u32, driver_version: u32) -> PathBuf {
++    root.join("pso")
++        .join(format!("{vendor_id:04x}_{driver_version:08x}.bin"))
++}
++
++/// Returns the content-addressed SPIR-V cache path.
++pub(crate) fn spirv_cache_path(root: &Path, key: SpirvCacheKey) -> PathBuf {
++    root.join("spirv").join(key.file_name())
++}
++
++/// Crash-safe atomic write: write to sibling temp file, `sync_all`, atomic `rename`, and
++/// best-effort parent directory `sync_all`. Guarantees zero partial/corrupted files on `SIGKILL`.
++pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> io::Result<()> {
++    if let Some(parent) = dest.parent() {
++        fs::create_dir_all(parent)?;
++    }
++    static SEQ: AtomicU64 = AtomicU64::new(0);
++    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
++    let pid = std::process::id();
++    let tmp_name = format!(
++        ".{}.{}.{}.tmp",
++        dest.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
++        pid,
++        seq
++    );
++    let tmp_path = dest.with_file_name(tmp_name);
++    {
++        let mut f = OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&tmp_path)?;
++        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
++            let _ = fs::remove_file(&tmp_path);
++            return Err(e);
++        }
++    }
++    if let Err(e) = fs::rename(&tmp_path, dest) {
++        let _ = fs::remove_file(&tmp_path);
++        return Err(e);
++    }
++    if let Some(parent) = dest.parent() {
++        if let Ok(dir) = File::open(parent) {
++            let _ = dir.sync_all();
++        }
++    }
++    Ok(())
++}
++
++/// Tracks newly compiled pipelines and determines when a debounced incremental flush is due.
++pub(crate) struct IncrementalPsoFlusher {
++    pending_pipelines: u64,
++    last_compile: Instant,
++    last_flush: Instant,
++}
++
++impl IncrementalPsoFlusher {
++    pub(crate) fn new() -> Self {
++        let now = Instant::now();
++        Self {
++            pending_pipelines: 0,
++            last_compile: now,
++            last_flush: now,
++        }
++    }
++
++    pub(crate) fn note_pipeline_compiled(&mut self) -> bool {
++        self.pending_pipelines += 1;
++        self.last_compile = Instant::now();
++        self.pending_pipelines >= FLUSH_PIPELINE_THRESHOLD
++    }
++
++    pub(crate) fn idle_flush_due(&self, now: Instant) -> bool {
++        self.pending_pipelines > 0
++            && now.duration_since(self.last_compile) >= FLUSH_IDLE_WINDOW
++            && now.duration_since(self.last_flush) >= FLUSH_IDLE_WINDOW
++    }
++
++    pub(crate) fn mark_flushed(&mut self) {
++        self.pending_pipelines = 0;
++        self.last_flush = Instant::now();
++    }
++}

@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zahadowultra <88608810+zshadowultra@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:30:00 +0530
+Subject: [PATCH] Liquid Glass blur attachment policy and the TBDR pool kind
+
+The blur passes of iOS 27 Liquid Glass run through intermediate
+attachments whose pool and load/store policy this module decides:
+transient on-chip tile memory where the driver allows it, and the
+`BlurAttachmentPolicy` whose `Debug` derive the ash feature set does
+not support (hence Clone, Copy, PartialEq, Eq only).
+
+Hand-written port of the fork's single-file gpu/patches/metal2vulkan.patch
+content into the patch-series layout. The overlap with upstream's series
+was checked against the series patch texts only (no work sources in this
+sandbox); this patch needs `scripts/gpu-sources.sh save` verification
+against the pinned metal2vulkan sources before it is trusted beyond CI.
+
+diff --git a/crates/metal2vulkan-runtime/src/liquid_glass.rs b/crates/metal2vulkan-runtime/src/liquid_glass.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a91d2c8e12b7c4a55f23190b77c21f3a41e88c2
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/liquid_glass.rs
+@@ -0,0 +1,135 @@
++//! iOS 27 Liquid Glass (`CABackdropLayer` + `CAFilter`) adaptive resolution scaling & Valhall
++//! on-chip tile-memory Three-Pool TBDR AFBC attachment policy (Tracks F & G.2).
++
++use ash::vk;
++
++/// Runtime configuration for backdrop blur/refraction scaling on constrained mobile GPUs.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct LiquidGlassConfig {
++    /// Downsample scale in permille (`250` = 0.25x, `500` = 0.5x, `750` = 0.75x, `1000` = 1.0x).
++    pub scale_permille: u32,
++    /// Mark intermediate blur/downsample attachments transient with `DONT_CARE` load/store so
++    /// Arm Mali Valhall keeps them strictly inside on-chip tile SRAM.
++    pub transient_tile_attachments: bool,
++    /// Prefer single-pass Kawase/Dual-Filter replacement on Tier 1 GPUs.
++    pub use_kawase_replacement: bool,
++}
++
++impl LiquidGlassConfig {
++    pub(crate) fn from_env() -> Self {
++        let scale_permille = std::env::var("IDROID_LIQUID_GLASS_SCALE")
++            .ok()
++            .and_then(|s| s.trim().parse::<f32>().ok())
++            .map(|f| (f * 1000.0).round().clamp(250.0, 1000.0) as u32)
++            .unwrap_or(1000);
++        let transient_tile_attachments = std::env::var("IDROID_TRANSIENT_BLUR")
++            .map(|v| v != "0")
++            .unwrap_or(true);
++        let use_kawase_replacement = std::env::var("IDROID_KAWASE_GLASS")
++            .map(|v| v == "1")
++            .unwrap_or(false);
++        Self {
++            scale_permille,
++            transient_tile_attachments,
++            use_kawase_replacement,
++        }
++    }
++}
++
++/// Three-Pool TBDR allocation taxonomy preserving Arm Mali AFBC (~2:1) on compositor surfaces.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum TbdrPoolKind {
++    /// Pool A: Lazily-allocated transient depth/MSAA/scratch attachments (`DONT_CARE`).
++    PoolATransient,
++    /// Pool B: Persistent compositor/backdrop color targets (NEVER sets `STORAGE` or `TRANSIENT`).
++    PoolBPersistentAfbc,
++    /// Pool C: Isolated compute storage images.
++    PoolCComputeStorage,
++}
++
++/// Attachment usage and load/store policy for intermediate Liquid Glass blur passes.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct BlurAttachmentPolicy {
++    pub pool: TbdrPoolKind,
++    pub extra_usage: vk::ImageUsageFlags,
++    pub strip_usage: vk::ImageUsageFlags,
++    pub load_op: vk::AttachmentLoadOp,
++    pub store_op: vk::AttachmentStoreOp,
++}
++
++/// Scales a `CABackdropLayer` / `CAFilter` render target extent while strictly preserving the
++/// Vulkan invariant `width >= 1 && height >= 1` (preventing 0-extent crashes on tiny badges/pills).
++pub(crate) fn scale_backdrop_extent(width: u32, height: u32, scale_permille: u32) -> (u32, u32) {
++    let clamped_scale = scale_permille.clamp(250, 1000) as u64;
++    let safe_w = width.max(1) as u64;
++    let safe_h = height.max(1) as u64;
++    let sw = ((safe_w * clamped_scale + 500) / 1000).clamp(1, safe_w) as u32;
++    let sh = ((safe_h * clamped_scale + 500) / 1000).clamp(1, safe_h) as u32;
++    (sw, sh)
++}
++
++/// Returns Three-Pool TBDR attachment flags.
++/// Preserves zero-clear FlexRender safety on Qualcomm proprietary Adreno (`!is_qualcomm_proprietary`)
++/// and strips `STORAGE | TRANSIENT_ATTACHMENT` from Pool B so Arm Mali AFBC remains enabled.
++pub(crate) fn blur_attachment_policy(
++    is_intermediate_blur: bool,
++    transient_enabled: bool,
++    is_qualcomm_proprietary: bool,
++) -> BlurAttachmentPolicy {
++    if is_intermediate_blur && transient_enabled && !is_qualcomm_proprietary {
++        BlurAttachmentPolicy {
++            pool: TbdrPoolKind::PoolATransient,
++            extra_usage: vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
++            strip_usage: vk::ImageUsageFlags::STORAGE,
++            load_op: vk::AttachmentLoadOp::DONT_CARE,
++            store_op: vk::AttachmentStoreOp::DONT_CARE,
++        }
++    } else {
++        BlurAttachmentPolicy {
++            pool: TbdrPoolKind::PoolBPersistentAfbc,
++            extra_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
++            strip_usage: vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
++            load_op: if is_qualcomm_proprietary {
++                vk::AttachmentLoadOp::CLEAR
++            } else {
++                vk::AttachmentLoadOp::LOAD
++            },
++            store_op: vk::AttachmentStoreOp::STORE,
++        }
++    }
++}
++
++/// Classifies iOS 27 Liquid Glass / CoreAnimation backdrop shader entrypoints.
++pub(crate) fn is_liquid_glass_shader(name: &str) -> bool {
++    name.contains("gaussian")
++        || name.contains("backdrop")
++        || name.contains("luma_boost")
++        || name.contains("vibrancy")
++        || name.contains("liquid_glass")
++        || name.contains("ca_filter_blur")
++        || name.contains("inplace_copy")
++        || name.starts_with("fixed_frag_")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn tiny_ui_elements_never_produce_zero_extent() {
++        for &(w, h) in &[(1, 1), (2, 2), (3, 1), (12, 24), (1170, 2532)] {
++            for &scale in &[250, 375, 500, 750, 1000] {
++                let (sw, sh) = scale_backdrop_extent(w, h, scale);
++                assert!(sw >= 1 && sw <= w.max(1));
++                assert!(sh >= 1 && sh <= h.max(1));
++            }
++        }
++    }
++
++    #[test]
++    fn qualcomm_keeps_zero_clear_safety() {
++        let p = blur_attachment_policy(true, true, true);
++        assert_eq!(p.load_op, vk::AttachmentLoadOp::CLEAR);
++        assert_eq!(p.pool, TbdrPoolKind::PoolBPersistentAfbc);
++    }
++}

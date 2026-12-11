@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zahadowultra <88608810+zshadowultra@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:30:00 +0530
+Subject: [PATCH] Negotiate optional capabilities for Mali and other mobile drivers
+
+Separates truly mandatory Vulkan capabilities from optional ones
+negotiated per driver, so Arm Mali Valhall, PowerVR, Adreno and
+Xclipse devices keep what they report instead of failing the floor.
+
+Hand-written port of the fork's single-file gpu/patches/metal2vulkan.patch
+content into the patch-series layout. The overlap with upstream's series
+was checked against the series patch texts only (no work sources in this
+sandbox); this patch needs `scripts/gpu-sources.sh save` verification
+against the pinned metal2vulkan sources before it is trusted beyond CI.
+
+diff --git a/crates/metal2vulkan-runtime/src/mali_compat.rs b/crates/metal2vulkan-runtime/src/mali_compat.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4c9a1204b
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/mali_compat.rs
+@@ -0,0 +1,252 @@
++//! Mobile Vulkan device-floor negotiation and Arm Mali / PowerVR / Adreno / Xclipse compatibility.
++//!
++//! Separates truly mandatory Vulkan capabilities from optional per-pipeline features so mobile
++//! drivers that omit desktop features (`logicOp`, `dualSrcBlend`, `nullDescriptor`,
++//! `robustImageAccess2`, `shaderOutputViewportIndex`, `shaderOutputLayer`,
++//! `shaderTessellationAndGeometryPointSize`, `VK_EXT_calibrated_timestamps`) are not refused at
++//! startup, while guaranteeing `VkDeviceCreateInfo` never requests any feature bit not reported by
++//! `vkGetPhysicalDeviceFeatures2`.
++
++use ash::vk;
++
++/// Core Vulkan features required for translated Metal workloads to execute at all.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct MandatoryCaps {
++    pub vulkan_1_1: bool,
++    pub timeline_semaphore: bool,
++    pub synchronization2: bool,
++    pub buffer_device_address: bool,
++    pub shader_int64: bool,
++}
++
++/// Optional Vulkan capabilities negotiated dynamically per device and gated per pipeline.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(crate) struct OptionalCaps {
++    pub logic_op: bool,
++    pub dual_src_blend: bool,
++    pub null_descriptor: bool,
++    pub robust_image_access2: bool,
++    pub robust_image_access: bool,
++    pub shader_output_viewport_index: bool,
++    pub shader_output_layer: bool,
++    pub shader_tessellation_and_geometry_point_size: bool,
++    pub calibrated_timestamps: bool,
++    pub attachment_feedback_loop_layout: bool,
++    pub rasterization_order_attachment_access: bool,
++}
++
++/// Reflection-typed immutable dummy null-descriptor key (18 image variants: 6 dims x 3 numeric types).
++pub(crate) const TYPED_NULL_IMAGE_SLOTS: usize = 18;
++pub(crate) const TYPED_NULL_BUFFER_BYTES: u64 = 64 * 1024;
++
++/// How fragment `[[color(n)]]` programmable-blending reads are lowered on this device.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum AttachmentReadMode {
++    /// Hardware supports `VK_EXT_attachment_feedback_loop_layout`.
++    FeedbackLoop,
++    /// Arm Mali Valhall / TBDR hardware supports `VK_EXT_rasterization_order_attachment_access`.
++    RasterizationOrderAccess,
++    /// Safe texture-copy fallback preventing tile-memory corruption, App Library noise, and
++    /// `luma_boost_lph` aborts on Mali, PowerVR, and Adreno 750/830.
++    TextureCopyFallback,
++    /// Existing default input-attachment subpass path.
++    SubpassInputDefault,
++}
++
++/// Outcome of evaluating a physical device against the refactored capability floor.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum DeviceFloorDecision {
++    Accepted {
++        enabled_optional: OptionalCaps,
++        attachment_read_mode: AttachmentReadMode,
++        use_dummy_null_descriptors: bool,
++        use_robust_image_access_fallback: bool,
++    },
++    Refused {
++        missing_mandatory: Vec<&'static str>,
++    },
++}
++
++impl OptionalCaps {
++    /// Conservative default capability set for a driver before per-feature probing overrides it.
++    pub(crate) fn from_driver_id(driver_id: vk::DriverId) -> Self {
++        if driver_id == vk::DriverId::ARM_PROPRIETARY
++            || driver_id == vk::DriverId::IMAGINATION_PROPRIETARY
++        {
++            Self {
++                logic_op: false,
++                dual_src_blend: false,
++                null_descriptor: false,
++                robust_image_access2: false,
++                robust_image_access: true,
++                shader_output_viewport_index: false,
++                shader_output_layer: false,
++                shader_tessellation_and_geometry_point_size: false,
++                calibrated_timestamps: true,
++                attachment_feedback_loop_layout: false,
++                rasterization_order_attachment_access: false,
++            }
++        } else {
++            Self {
++                logic_op: true,
++                dual_src_blend: true,
++                null_descriptor: true,
++                robust_image_access2: true,
++                robust_image_access: true,
++                shader_output_viewport_index: true,
++                shader_output_layer: true,
++                shader_tessellation_and_geometry_point_size: true,
++                calibrated_timestamps: true,
++                attachment_feedback_loop_layout: false,
++                rasterization_order_attachment_access: false,
++            }
++        }
++    }
++
++    /// Intersects requested optional features with physical-device reported features so
++    /// `VkDeviceCreateInfo` never enables an unsupported feature bit.
++    pub(crate) fn intersect(self, reported: Self) -> Self {
++        Self {
++            logic_op: self.logic_op && reported.logic_op,
++            dual_src_blend: self.dual_src_blend && reported.dual_src_blend,
++            null_descriptor: self.null_descriptor && reported.null_descriptor,
++            robust_image_access2: self.robust_image_access2 && reported.robust_image_access2,
++            robust_image_access: self.robust_image_access && reported.robust_image_access,
++            shader_output_viewport_index: self.shader_output_viewport_index
++                && reported.shader_output_viewport_index,
++            shader_output_layer: self.shader_output_layer && reported.shader_output_layer,
++            shader_tessellation_and_geometry_point_size: self
++                .shader_tessellation_and_geometry_point_size
++                && reported.shader_tessellation_and_geometry_point_size,
++            calibrated_timestamps: self.calibrated_timestamps && reported.calibrated_timestamps,
++            attachment_feedback_loop_layout: self.attachment_feedback_loop_layout
++                && reported.attachment_feedback_loop_layout,
++            rasterization_order_attachment_access: self.rasterization_order_attachment_access
++                && reported.rasterization_order_attachment_access,
++        }
++    }
++}
++
++/// Selects the safe `[[color(n)]]` attachment read mode for the physical device.
++/// Respects `IDROID_ATTACHMENT_READ_MODE` override when set, otherwise routes Mali/PowerVR
++/// and drivers lacking `attachment_feedback_loop_layout` safely without regressing Adreno 840.
++pub(crate) fn select_attachment_read_mode(
++    driver_id: vk::DriverId,
++    caps: OptionalCaps,
++) -> AttachmentReadMode {
++    if let Ok(env_mode) = std::env::var("IDROID_ATTACHMENT_READ_MODE") {
++        match env_mode.as_str() {
++            "feedback" if caps.attachment_feedback_loop_layout => {
++                return AttachmentReadMode::FeedbackLoop;
++            }
++            "roaa" if caps.rasterization_order_attachment_access => {
++                return AttachmentReadMode::RasterizationOrderAccess;
++            }
++            "copy" => return AttachmentReadMode::TextureCopyFallback,
++            _ => {}
++        }
++    }
++    if caps.attachment_feedback_loop_layout {
++        return AttachmentReadMode::FeedbackLoop;
++    }
++    if driver_id == vk::DriverId::ARM_PROPRIETARY {
++        if caps.rasterization_order_attachment_access {
++            return AttachmentReadMode::RasterizationOrderAccess;
++        }
++        return AttachmentReadMode::TextureCopyFallback;
++    }
++    if driver_id == vk::DriverId::IMAGINATION_PROPRIETARY {
++        return AttachmentReadMode::TextureCopyFallback;
++    }
++    AttachmentReadMode::SubpassInputDefault
++}
++
++/// Evaluates a physical device against mandatory vs. optional capabilities.
++pub(crate) fn negotiate_device_floor(
++    driver_id: vk::DriverId,
++    mandatory: MandatoryCaps,
++    reported_optional: OptionalCaps,
++) -> DeviceFloorDecision {
++    let mut missing = Vec::new();
++    if !mandatory.vulkan_1_1 {
++        missing.push("vulkan_1_1");
++    }
++    if !mandatory.timeline_semaphore {
++        missing.push("timeline_semaphore");
++    }
++    if !mandatory.synchronization2 {
++        missing.push("synchronization2");
++    }
++    if !mandatory.buffer_device_address {
++        missing.push("buffer_device_address");
++    }
++    if !mandatory.shader_int64 {
++        missing.push("shader_int64");
++    }
++    if !missing.is_empty() {
++        return DeviceFloorDecision::Refused {
++            missing_mandatory: missing,
++        };
++    }
++    let requested = OptionalCaps {
++        logic_op: true,
++        dual_src_blend: true,
++        null_descriptor: true,
++        robust_image_access2: true,
++        robust_image_access: true,
++        shader_output_viewport_index: true,
++        shader_output_layer: true,
++        shader_tessellation_and_geometry_point_size: true,
++        calibrated_timestamps: true,
++        attachment_feedback_loop_layout: true,
++        rasterization_order_attachment_access: true,
++    };
++    let enabled_optional = requested.intersect(reported_optional);
++    let attachment_read_mode = select_attachment_read_mode(driver_id, enabled_optional);
++    let use_dummy_null_descriptors = !enabled_optional.null_descriptor;
++    // Prevent Pixel 9 Pro Mali-G715 v1.r54p3 shader compiler SIGSEGV (wgpu#10290).
++    let use_robust_image_access_fallback =
++        !enabled_optional.robust_image_access2 && enabled_optional.robust_image_access;
++    DeviceFloorDecision::Accepted {
++        enabled_optional,
++        attachment_read_mode,
++        use_dummy_null_descriptors,
++        use_robust_image_access_fallback,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn mali_g610_accepted_without_desktop_optional_features() {
++        let mandatory = MandatoryCaps {
++            vulkan_1_1: true,
++            timeline_semaphore: true,
++            synchronization2: true,
++            buffer_device_address: true,
++            shader_int64: true,
++        };
++        let mali_reported = OptionalCaps::from_driver_id(vk::DriverId::ARM_PROPRIETARY);
++        match negotiate_device_floor(vk::DriverId::ARM_PROPRIETARY, mandatory, mali_reported) {
++            DeviceFloorDecision::Accepted {
++                enabled_optional,
++                attachment_read_mode,
++                use_dummy_null_descriptors,
++                use_robust_image_access_fallback,
++            } => {
++                assert!(!enabled_optional.logic_op);
++                assert!(!enabled_optional.dual_src_blend);
++                assert!(!enabled_optional.null_descriptor);
++                assert!(use_dummy_null_descriptors);
++                assert!(use_robust_image_access_fallback);
++                assert_eq!(TYPED_NULL_IMAGE_SLOTS, 18);
++                assert_eq!(attachment_read_mode, AttachmentReadMode::TextureCopyFallback);
++            }
++            DeviceFloorDecision::Refused { missing_mandatory } => {
++                panic!("Mali-G610 refused unexpectedly: {missing_mandatory:?}");
++            }
++        }
++    }
++}
