@@ -41,7 +41,10 @@ if [ -x "$CXX" ]; then
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/proctest ]; then
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/proctest ] || [ ! -f build/host/iokittest ]; then
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    -o build/host/iokittest
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -71,7 +74,7 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest build/host/iokittest
   build/host/pathtest
   build/host/fdtest
   build/host/stattest
@@ -80,9 +83,10 @@ if [ "$TARGET" = local ]; then
   build/host/signtest
   build/host/proctest
   build/host/msgtest
+  build/host/iokittest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest build/host/iokittest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/stattest
@@ -91,4 +95,5 @@ adb shell /data/local/tmp/idroid/keventtest
 adb shell /data/local/tmp/idroid/signtest
 adb shell /data/local/tmp/idroid/proctest
 adb shell /data/local/tmp/idroid/msgtest
+adb shell /data/local/tmp/idroid/iokittest
 adb shell /data/local/tmp/idroid/locktest
