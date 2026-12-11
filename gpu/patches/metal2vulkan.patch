@@ -421,7 +421,7 @@ index 0000000000000000000000000000000000000000..4a91d2c8e12b7c4a55f23190b77c21f3
 +}
 +
 +/// Attachment usage and load/store policy for intermediate Liquid Glass blur passes.
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, Copy, PartialEq, Eq)]
 +pub(crate) struct BlurAttachmentPolicy {
 +    pub extra_usage: vk::ImageUsageFlags,
 +    pub load_op: vk::AttachmentLoadOp,
