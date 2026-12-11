@@ -38,13 +38,15 @@ if [ -x "$CXX" ]; then
     tests/host/proctest.cpp kernel/proc.cpp kernel/shm.cpp -o build/host/proctest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp -o build/host/msgtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    -o build/host/iokittest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/exctest.cpp kernel/exc.cpp -o build/host/exctest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
 elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/proctest ] || [ ! -f build/host/iokittest ]; then
-  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
-    -o build/host/iokittest
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -71,10 +73,15 @@ if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp -o build/host/msgtest
 fi
+# exctest needs nothing of Android either.
+if [ "$TARGET" = local ] && [ ! -x build/host/exctest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/exctest.cpp kernel/exc.cpp -o build/host/exctest
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest build/host/iokittest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest build/host/iokittest build/host/exctest
   build/host/pathtest
   build/host/fdtest
   build/host/stattest
@@ -84,9 +91,10 @@ if [ "$TARGET" = local ]; then
   build/host/proctest
   build/host/msgtest
   build/host/iokittest
+  build/host/exctest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest build/host/iokittest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/keventtest build/host/signtest build/host/proctest build/host/msgtest build/host/iokittest build/host/exctest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/stattest
@@ -96,4 +104,5 @@ adb shell /data/local/tmp/idroid/signtest
 adb shell /data/local/tmp/idroid/proctest
 adb shell /data/local/tmp/idroid/msgtest
 adb shell /data/local/tmp/idroid/iokittest
+adb shell /data/local/tmp/idroid/exctest
 adb shell /data/local/tmp/idroid/locktest
