@@ -408,6 +408,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        WindowBrightness.apply(this);
         applyImmersiveMode();
     }
 
@@ -422,6 +423,7 @@ public final class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            WindowBrightness.apply(this);
             applyImmersiveMode();
         } else {
             View decor = getWindow().peekDecorView();
