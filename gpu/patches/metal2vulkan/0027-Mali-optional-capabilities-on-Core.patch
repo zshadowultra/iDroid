@@ -55,7 +55,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
              counters,
              ticks,
              calibrated,
-@@ -2044,6 +2051,16 @@ impl Core {
+@@ -2044,7 +2051,17 @@ impl Core {
      pub(crate) fn fill_skips(&self) -> bool {
          self.fill_skips
      }
