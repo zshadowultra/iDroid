@@ -34,7 +34,7 @@ index 3ce0f37c60ca401a25f5a4060026ee851fe674f2..68b9a9a214dddbff9690ac5a3587b589
 --- a/crates/metal2vulkan-validation/runtime-sources.sha256
 +++ b/crates/metal2vulkan-validation/runtime-sources.sha256
 @@ -1 +1 @@
--afa2b5e30482e1b5e75870c93cb3ef1301c02c4293d5d5a6f2c115df560a886c
+-6f69079a4a049d70a50fdea3b4de53e77a1e30a4389861c54af7ae18f46316dc
 +694f13a872e3f1c341759724eeed83d8290ebcf175226d15eae9ce6ad252bbaf
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
 index 5269245cf2d8f44cc3795fb87933964fd00ce529..700be4b46ac845b831db80439e59918e6d8e2bef 100644
@@ -44,8 +44,8 @@ index 5269245cf2d8f44cc3795fb87933964fd00ce529..700be4b46ac845b831db80439e59918e
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2426;
-+pub const SEMANTICS_VERSION: u32 = 2427;
+-pub const SEMANTICS_VERSION: u32 = 2429;
++pub const SEMANTICS_VERSION: u32 = 2430;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -53,8 +53,8 @@ index 5269245cf2d8f44cc3795fb87933964fd00ce529..700be4b46ac845b831db80439e59918e
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2596;
-+pub const RUNTIME_VERSION: u32 = 2597;
+-pub const RUNTIME_VERSION: u32 = 2598;
++pub const RUNTIME_VERSION: u32 = 2599;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
