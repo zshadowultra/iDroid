@@ -16,7 +16,7 @@ sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..0000000000000000000000000000000000000000 100644
+index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -269,9 +269,13 @@ pub(crate) struct Core {

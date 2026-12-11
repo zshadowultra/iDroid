@@ -15,7 +15,7 @@ against the pinned metal2vulkan sources before it is trusted beyond CI.
 
 diff --git a/crates/metal2vulkan-runtime/src/shader_replace.rs b/crates/metal2vulkan-runtime/src/shader_replace.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8e294a53d0c41e18a91b2f7e44d17a65c1b09077
+index 0000000000000000000000000000000000000000..ed559e8989aa6710e767b8d1c52545c780ae042d
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/shader_replace.rs
 @@ -0,0 +1,147 @@

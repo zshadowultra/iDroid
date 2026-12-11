@@ -21,7 +21,7 @@ into `reims-vgpu`:
 
 diff --git a/crates/reims-vgpu/src/shader_override.rs b/crates/reims-vgpu/src/shader_override.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6666666666666666666666666666666666666666
+index 0000000000000000000000000000000000000000..a8d63ac23c5a290bf7d0b20e85707d4f78cbf7c2
 --- /dev/null
 +++ b/crates/reims-vgpu/src/shader_override.rs
 @@ -0,0 +1,111 @@

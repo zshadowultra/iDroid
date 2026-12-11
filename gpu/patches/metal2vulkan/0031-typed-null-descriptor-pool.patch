@@ -19,7 +19,7 @@ Mali-G610 lacking VK_EXT_robustness2::nullDescriptor.
 
 diff --git a/crates/metal2vulkan-runtime/src/typed_null_pool.rs b/crates/metal2vulkan-runtime/src/typed_null_pool.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3333333333333333333333333333333333333333
+index 0000000000000000000000000000000000000000..84760b052aefe2e64e8160d4911a42b2da392397
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/typed_null_pool.rs
 @@ -0,0 +1,124 @@

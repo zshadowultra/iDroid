@@ -15,7 +15,7 @@ against the pinned metal2vulkan sources before it is trusted beyond CI.
 
 diff --git a/crates/metal2vulkan-runtime/src/mali_compat.rs b/crates/metal2vulkan-runtime/src/mali_compat.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c7129f30d6e4a8c3221a9e74b54210f4c9a1204b
+index 0000000000000000000000000000000000000000..85f26ca35f6bb5572258de4f10a707e7f38d039b
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/mali_compat.rs
 @@ -0,0 +1,252 @@

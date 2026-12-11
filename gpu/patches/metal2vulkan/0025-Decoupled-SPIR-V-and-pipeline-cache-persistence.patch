@@ -15,7 +15,7 @@ against the pinned metal2vulkan sources before it is trusted beyond CI.
 
 diff --git a/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1b8c32a9910e6d247f14c81e53c01297a8be41d
+index 0000000000000000000000000000000000000000..c8fa6e499f8da609ecc1aa9f006b230d88c6315d
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
 @@ -0,0 +1,168 @@

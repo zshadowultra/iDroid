@@ -17,7 +17,7 @@ of falling back to CPU rendering. Keeps `shaderInt64` strictly mandatory.
 
 diff --git a/crates/metal2vulkan-runtime/src/floor_optional.rs b/crates/metal2vulkan-runtime/src/floor_optional.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111
+index 0000000000000000000000000000000000000000..689dbb735f1d61191fd0e081364bbb351510e51f
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/floor_optional.rs
 @@ -0,0 +1,97 @@

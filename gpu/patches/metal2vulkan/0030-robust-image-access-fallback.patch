@@ -17,7 +17,7 @@ polyfills that trigger a null-pointer SIGSEGV inside Mali's shader compiler.
 
 diff --git a/crates/metal2vulkan-runtime/src/robust_image_fallback.rs b/crates/metal2vulkan-runtime/src/robust_image_fallback.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2222222222222222222222222222222222222222
+index 0000000000000000000000000000000000000000..a3caf179a1559ede46ffba3824c88bdc64117813
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/robust_image_fallback.rs
 @@ -0,0 +1,54 @@
