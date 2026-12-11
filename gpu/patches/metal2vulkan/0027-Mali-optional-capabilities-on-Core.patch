@@ -33,10 +33,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -944,6 +948,11 @@ impl Device {
-         // Qualcomm's driver, every version: the one measured is the only one known, and a fill
-         // recorded the other way writes the same bytes on a driver without the fault.
-         let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+@@ -981,6 +981,11 @@ impl Device {
+         imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
+             && coherence.is_some()
+             && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
 +        // Arm Mali Valhall (e.g., Mali-G610 MC4): derive dynamic optional capabilities and safe
 +        // TBDR attachment-read policy without altering Adreno or desktop behavior.
 +        let optional_caps = crate::mali_compat::OptionalCaps::from_driver_id(vulkan12.driver_id);
