@@ -18,17 +18,20 @@
     <string name="device_body">iOS 直接在这台设备的处理器上运行，需要：</string>
     <string name="device_cpu">处理器</string>
     <string name="device_cpu_ok">64 位 ARM，支持 iOS 用到的指令</string>
+    <string name="device_cpu_emulated">缺少 %1$s，由软件代为执行，iOS 启动可能会慢一些。</string>
     <string name="device_cpu_bad">缺少：%1$s。iOS 无法在这个处理器上运行。</string>
     <string name="device_cpu_not64">不是 64 位 ARM 处理器，iOS 无法运行。</string>
     <string name="device_kernel">Linux 内核</string>
     <string name="device_kernel_ok">%1$s</string>
-    <string name="device_kernel_bad">%1$s：需要 5.13 或更新。系统更新也许能带来新内核。</string>
+    <string name="device_kernel_bad">%1$s：需要 %2$s 或更新。系统更新也许能带来新内核。</string>
+    <string name="device_kernel_bad_pac">未找到具有所需 PAC 功能的内核。</string>
     <string name="device_memory">内存</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s：建议 8 GB。iOS 可能较慢，或被 Android 结束。</string>
     <string name="device_storage">可用存储</string>
     <string name="device_storage_ok">可用 %1$s</string>
     <string name="device_storage_low">可用 %1$s，需要 %2$s。请清理空间后重新检测。</string>
+    <string name="device_storage_local">可用 %1$s：够从手机上的 IPSW 安装；在线下载需要 %2$s。</string>
     <string name="device_storage_installed">可用 %1$s（固件已安装）</string>
     <string name="device_unsupported">这台设备无法运行 iOS。</string>
 
@@ -36,8 +39,11 @@
     <string name="gpu_body">iOS 尽量用这台设备的 GPU 绘制。没有 GPU 时 iOS 用处理器绘制：能用，但很慢。</string>
     <string name="gpu_checking">正在检测 GPU…</string>
     <string name="gpu_ok">GPU 可以为 iOS 绘制。</string>
+    <string name="gpu_apps">GPU 可以绘制手表的表盘和应用；屏幕由处理器合成。</string>
     <string name="gpu_no_host">这个版本的 App 不带 GPU 支持：iOS 将用处理器绘制。</string>
     <string name="gpu_refused">GPU 无法为 iOS 绘制：iOS 将用处理器绘制（较慢）。</string>
+    <string name="gpu_detail_missing">没有记录 GPU 检测的详情。</string>
+    <string name="gpu_copy">复制</string>
 
     <string name="background_title">后台运行</string>
     <string name="background_body">iOS 由几百个进程组成。Android 会结束一个 App 超过 32 个的子进程（“幽灵进程”限制），除非解除这个限制，否则 iOS 会被结束。</string>
@@ -64,7 +70,7 @@
     <string name="vendor_hint">部分手机（小米、华为、OPPO、vivo 等）还需要在系统的应用设置中允许 iDroid 自启动和后台运行。</string>
 
     <string name="firmware_title">iOS 固件</string>
-    <string name="firmware_body">适用于 %3$s 的 iOS %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
+    <string name="firmware_body">适用于 %3$s 的 %5$s %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
     <string name="firmware_installed">固件已安装。</string>
     <string name="firmware_metered">当前是计费网络（移动数据？），下载量为 %1$s。</string>
     <string name="firmware_download">下载</string>
@@ -111,18 +117,67 @@
     <string name="ipa_no_payload">%1$s 里没有 App（缺少 Payload 文件夹）。</string>
     <string name="ipa_no_ios">请先在 iDroid 中完成 iOS 的设置。</string>
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
+    <string name="ipa_phone_only">App 只能安装到 iPhone：请先在设置中切换到 iPhone。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
 
-    <!-- 设置、硬件配置文件与启动悬浮图标 -->
+    <string name="local_open">打开本地 IPSW</string>
+    <string name="local_install">正在从本地 IPSW 准备系统</string>
+    <string name="local_cancel">取消准备</string>
+    <string name="local_hint">请选择手机本地的原始 iPhone 14 IPSW。首次安装可能仍需联网获取少量 Apple 密钥数据。</string>
+
+
+    <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
+    <string name="settings_title">设置与配置文件</string>
+    <string name="settings_version">版本 %1$s</string>
+    <string name="settings_update">检查更新</string>
+    <string name="settings_device">设备</string>
+    <string name="settings_device_current">当前运行</string>
+    <string name="settings_device_switch">切换到 %1$s？</string>
+    <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>
+    <string name="settings_watch_charger">手表放在充电器上</string>
+    <string name="settings_watch_charger_on">开：随手机充电，闲置时进入床头钟模式</string>
+    <string name="settings_watch_charger_off">关：戴在手上，使用电池</string>
+    <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
+    <string name="settings_feedback">反馈问题</string>
+    <string name="settings_feedback_detail">在 GitHub 上提交：问题报告、提问或建议</string>
+    <string name="settings_logs">分享日志</string>
+    <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
+    <string name="logs_collecting">正在收集日志…</string>
+    <string name="logs_failed">收集日志失败：%1$s</string>
+    <string name="settings_about">关于</string>
+    <string name="settings_licenses">开源许可</string>
+    <string name="about_body">iDroid 在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
+    <string name="about_site">网站</string>
+    <string name="about_source">源代码</string>
+    <string name="about_releases">所有版本</string>
+    <string name="about_firmware">iOS 固件是 Apple 的软件，从 Apple 的服务器下载，按 Apple 的许可协议使用；iDroid 本身不含任何固件。iDroid 与 Apple、Google 均无关联。</string>
+    <string name="about_trademark">iDroid 的名称和图标属于本项目：代码的许可证不授予对它们的任何权利（见源代码中的 TRADEMARKS.md）。</string>
+    <string name="licenses_body">iDroid 是自由软件：你可以按 GNU 通用公共许可证第 3 版或（由你选择）任何更新的版本分发和修改它。它不提供任何担保。</string>
+    <string name="licenses_gpl">GNU 通用公共许可证</string>
+    <string name="licenses_notices">各组件的许可声明</string>
+    <string name="licenses_components">第三方组件</string>
+    <string name="licenses_robot">Android 机器人（Google）</string>
+    <string name="licenses_missing">这个版本没有 %1$s。</string>
+
+    <string name="update_title">iDroid %1$s 已发布（当前 %2$s）</string>
+    <string name="update_no_notes">这个版本没有更新说明。</string>
+    <string name="update_download">下载</string>
+    <string name="update_later">稍后</string>
+    <string name="update_skip">跳过此版本</string>
+    <string name="update_page">发布页面</string>
+    <string name="update_checking">正在检查…</string>
+    <string name="update_latest">%1$s 已是最新版本</string>
+    <string name="update_available">有新版本 %1$s</string>
+    <string name="update_failed">检查失败：%1$s</string>
+
+
+    <!-- Fork profiles UI (af0c5afa/5f6203a): hardware profiles and graphics knobs. -->
     <string name="shortcut_settings_short">设置</string>
     <string name="shortcut_settings_long">性能与图形配置文件</string>
-
-    <string name="settings_title">设置与配置文件</string>
     <string name="settings_reset_auto">恢复自动检测</string>
     <string name="settings_reset_done">已恢复为自动检测的硬件配置</string>
     <string name="settings_apply_restart">应用并重启 iOS</string>
     <string name="settings_restarting">正在应用配置并重启 iOS…</string>
-
     <string name="settings_hw_header">检测到的硬件</string>
     <string name="settings_profiles_header">性能配置文件</string>
     <string name="settings_profiles_desc">自动模式会根据 GPU、内存、CPU 架构与刷新率选择最佳方案。手动调整下方选项会自动切换为自定义。</string>
@@ -133,7 +188,6 @@
     <string name="profile_flagship">旗舰原生</string>
     <string name="profile_cpu_safe">CPU 安全模式</string>
     <string name="profile_custom">自定义</string>
-
     <string name="settings_gpu_header">图形与着色器</string>
     <string name="setting_gpu_mode">GPU 后端</string>
     <string name="setting_glass_scale">Liquid Glass 模糊分辨率</string>
@@ -149,9 +203,6 @@
     <string name="setting_cache_cleared">已清理 %1$s 着色器/管线缓存</string>
     <string name="setting_reset_quarantine">重置着色器隔离列表（已隔离 %1$d 项）</string>
     <string name="setting_quarantine_cleared">已清空 %1$d 项着色器隔离记录</string>
-    <string name="setting_reset_quarantine">重置着色器隔离列表（已隔离 %1$d 项）</string>
-    <string name="setting_quarantine_cleared">已清空 %1$d 项着色器隔离记录</string>
-
     <string name="settings_display_header">显示、垂直同步与帧率控制</string>
     <string name="setting_refresh_cap">刷新率上限</string>
     <string name="setting_vsync">硬件 VSync（AChoreographer）</string>
@@ -163,7 +214,6 @@
     <string name="setting_native_aaudio">低延迟原生音频（AAudio）</string>
     <string name="setting_native_aaudio_desc">使用无锁原生 AAudio 环形缓冲直出音频，消除 Java GC 抖动并降低延迟。</string>
     <string name="setting_thermal_policy">温控与内存回收策略</string>
-
     <string name="settings_system_header">内存、调度与悬浮按钮</string>
     <string name="setting_low_ram">8 GB 低内存守护进程精简</string>
     <string name="setting_low_ram_desc">精简非必要的 iOS 后台守护进程，同时完整保留主屏幕、图标、辅助触控、分享菜单与音频。</string>
@@ -177,7 +227,6 @@
     <string name="setting_boot_icon_desc">在 iOS 启动期间于右上角显示设置齿轮按钮，进入主屏幕后自动隐去。</string>
     <string name="setting_pinned_pill">始终保持悬浮设置按钮</string>
     <string name="setting_pinned_pill_desc">进入 iOS 主屏幕后仍保留半透明设置按钮（三指长按随时可打开设置）。</string>
-
     <string name="settings_diag_header">诊断与日志</string>
     <string name="setting_log_viewer">查看 %1$s</string>
     <string name="settings_log_empty">尚未在 files/%1$s 生成日志。</string>
