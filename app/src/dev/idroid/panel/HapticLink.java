@@ -41,7 +41,7 @@ final class HapticLink implements Closeable {
     static HapticLink open(Context c) {
         try {
             return new HapticLink(c);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException | LinkageError e) {
             Log.w(TAG, "cannot serve haptics", e);
             return null;
         }

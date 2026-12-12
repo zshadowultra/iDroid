@@ -351,9 +351,11 @@ public final class SetupActivity extends Activity {
             text(body, detail, 14, GREY);
             Button copy = button(body, getString(R.string.gpu_copy), null);
             copy.setOnClickListener(v -> {
-                getSystemService(ClipboardManager.class).setPrimaryClip(
-                        ClipData.newPlainText(getString(R.string.gpu_title), detail));
-                copy.setText(R.string.phantom_copied);
+                ClipboardManager cm = getSystemService(ClipboardManager.class);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.gpu_title), detail));
+                    copy.setText(R.string.phantom_copied);
+                }
             });
         }
     }
@@ -392,8 +394,11 @@ public final class SetupActivity extends Activity {
             LinearLayout row = new LinearLayout(this);
             Button copy = button(row, getString(R.string.phantom_copy), null);
             copy.setOnClickListener(v -> {
-                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("adb", Setup.PHANTOM_ADB_COMMANDS));
-                copy.setText(R.string.phantom_copied);
+                ClipboardManager cm = getSystemService(ClipboardManager.class);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("adb", Setup.PHANTOM_ADB_COMMANDS));
+                    copy.setText(R.string.phantom_copied);
+                }
             });
             button(row, getString(R.string.phantom_did_adb), v -> {
                 Setup.phantomLiftedWithAdb(this);
@@ -506,7 +511,8 @@ public final class SetupActivity extends Activity {
             return;
         }
         boolean running = DownloadService.running();
-        if (!running && getSystemService(ConnectivityManager.class).isActiveNetworkMetered())
+        ConnectivityManager conn = getSystemService(ConnectivityManager.class);
+        if (!running && conn != null && conn.isActiveNetworkMetered())
             text(body, getString(R.string.firmware_metered, total), 15, AMBER);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);

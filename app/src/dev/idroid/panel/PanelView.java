@@ -525,7 +525,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (byFrame) layoutByFrameSize();
             synchronized (lock) {
                 if (!surfaceReady) return;
-                Canvas c = getHolder().lockHardwareCanvas();
+                SurfaceHolder holder = getHolder();
+                Canvas c = null;
+                try {
+                    c = holder.lockHardwareCanvas();
+                } catch (RuntimeException ignored) {
+                    try { c = holder.lockCanvas(); } catch (RuntimeException ignored2) { return; }
+                }
                 if (c == null) return;
                 try {
                     c.drawColor(Color.BLACK);
@@ -549,7 +555,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     }
                     c.restore();
                 } finally {
-                    getHolder().unlockCanvasAndPost(c);
+                    try { holder.unlockCanvasAndPost(c); } catch (RuntimeException ignored) { }
                 }
                 alpha = shown(SystemClock.uptimeMillis());
             }
@@ -865,8 +871,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         post(() -> {
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
-            Display.Mode now = display.getMode(), best = null;
-            for (Display.Mode m : display.getSupportedModes()) {
+            Display.Mode now = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            if (now == null || modes == null) return;
+            Display.Mode best = null;
+            for (Display.Mode m : modes) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
                 boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
@@ -877,10 +886,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
+            if (window == null) return;
             WindowManager.LayoutParams attrs = window.getAttributes();
             if (attrs.preferredDisplayModeId == best.getModeId()) return;
             attrs.preferredDisplayModeId = best.getModeId();
-            window.setAttributes(attrs);
+            try { window.setAttributes(attrs); } catch (RuntimeException ignored) { }
         });
     }
 

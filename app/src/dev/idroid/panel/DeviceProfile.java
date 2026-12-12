@@ -787,14 +787,30 @@ final class DeviceProfile {
         }
     }
 
-    /** Lightweight offscreen 1x1 EGL query to read GL_RENDERER & GL_VENDOR cleanly. */
+    /**
+     * Lightweight offscreen 1x1 EGL query to read GL_RENDERER & GL_VENDOR cleanly.
+     *
+     * CRITICAL: Never call EGL14.eglTerminate(EGL_DEFAULT_DISPLAY) on Android — that display
+     * handle is process-wide and shared with HWUI's RenderThread. Terminating it destroys HWUI's
+     * active EGL state and crashes the app immediately on Mali/Valhall and Adreno drivers.
+     */
     private static String[] queryEglGpu() {
+        EGLDisplay prevDisplay = EGL14.EGL_NO_DISPLAY;
+        EGLSurface prevDraw = EGL14.EGL_NO_SURFACE;
+        EGLSurface prevRead = EGL14.EGL_NO_SURFACE;
+        EGLContext prevCtx = EGL14.EGL_NO_CONTEXT;
         EGLDisplay dpy = EGL14.EGL_NO_DISPLAY;
         EGLContext ctx = EGL14.EGL_NO_CONTEXT;
         EGLSurface surf = EGL14.EGL_NO_SURFACE;
+        boolean madeCurrent = false;
         try {
+            prevDisplay = EGL14.eglGetCurrentDisplay();
+            prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW);
+            prevRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ);
+            prevCtx = EGL14.eglGetCurrentContext();
+
             dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
-            if (dpy == EGL14.EGL_NO_DISPLAY) return new String[] {"", ""};
+            if (dpy == null || dpy == EGL14.EGL_NO_DISPLAY) return new String[] {"", ""};
             int[] ver = new int[2];
             if (!EGL14.eglInitialize(dpy, ver, 0, ver, 1)) return new String[] {"", ""};
             int[] cfgAttribs = {
@@ -804,29 +820,40 @@ final class DeviceProfile {
             };
             EGLConfig[] cfgs = new EGLConfig[1];
             int[] num = new int[1];
-            if (!EGL14.eglChooseConfig(dpy, cfgAttribs, 0, cfgs, 0, 1, num, 0) || num[0] == 0) {
+            if (!EGL14.eglChooseConfig(dpy, cfgAttribs, 0, cfgs, 0, 1, num, 0)
+                    || num[0] == 0 || cfgs[0] == null) {
                 return new String[] {"", ""};
             }
             int[] pbufAttribs = {EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE};
             surf = EGL14.eglCreatePbufferSurface(dpy, cfgs[0], pbufAttribs, 0);
             int[] ctxAttribs = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE};
             ctx = EGL14.eglCreateContext(dpy, cfgs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0);
-            if (surf == EGL14.EGL_NO_SURFACE || ctx == EGL14.EGL_NO_CONTEXT) {
+            if (surf == null || surf == EGL14.EGL_NO_SURFACE
+                    || ctx == null || ctx == EGL14.EGL_NO_CONTEXT) {
                 return new String[] {"", ""};
             }
             if (!EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) return new String[] {"", ""};
+            madeCurrent = true;
             String renderer = GLES20.glGetString(GLES20.GL_RENDERER);
             String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
             return new String[] {renderer != null ? renderer : "", vendor != null ? vendor : ""};
         } catch (Throwable ignored) {
             return new String[] {"", ""};
         } finally {
-            if (dpy != EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
-                if (surf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, surf);
-                if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(dpy, ctx);
-                EGL14.eglTerminate(dpy);
-            }
+            try {
+                if (madeCurrent && dpy != null && dpy != EGL14.EGL_NO_DISPLAY) {
+                    if (prevDisplay != null && prevDisplay != EGL14.EGL_NO_DISPLAY
+                            && prevCtx != null && prevCtx != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglMakeCurrent(prevDisplay, prevDraw, prevRead, prevCtx);
+                    } else {
+                        EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                    }
+                }
+                if (dpy != null && dpy != EGL14.EGL_NO_DISPLAY) {
+                    if (surf != null && surf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, surf);
+                    if (ctx != null && ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(dpy, ctx);
+                }
+            } catch (Throwable ignored) { }
         }
     }
 }

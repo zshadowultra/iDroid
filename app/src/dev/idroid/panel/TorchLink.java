@@ -173,8 +173,10 @@ final class TorchLink {
 
     private static int maxStrengthFor(CameraCharacteristics cc) {
         if (Build.VERSION.SDK_INT >= 33) {
-            Integer max = maxStrengthApi33(cc);
-            if (max != null && max > 1) return max;
+            try {
+                Integer max = maxStrengthApi33(cc);
+                if (max != null && max > 1) return max;
+            } catch (Throwable ignored) { }
         }
         return 1;
     }

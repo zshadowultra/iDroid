@@ -321,7 +321,19 @@ static void on_vsync_frame64(int64_t frame_time_ns, void* data) {
 
 static void* vsync_main(void* arg) {
   (void)arg;
-  resolve_ndk_apis();
+  if (fn_thermal_acquire && fn_thermal_register) {
+    AThermalManager* mgr = fn_thermal_acquire();
+    if (mgr) {
+      int32_t st = fn_thermal_get_status ? fn_thermal_get_status(mgr) : 0;
+      pthread_mutex_lock(&g_lock);
+      g_thermal_mgr = mgr;
+      g_thermal_status = st;
+      pthread_mutex_unlock(&g_lock);
+      // Register outside g_lock: AThermal_registerThermalStatusListener may invoke
+      // on_thermal_status synchronously on Android 14/15, which acquires g_lock.
+      fn_thermal_register(mgr, on_thermal_status, NULL);
+    }
+  }
   ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
   if (!looper || !fn_choreo_get) return NULL;
   AChoreographer* ch = fn_choreo_get();
@@ -601,18 +613,22 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
-      *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
-                                     .forward_fence = (flags & kDisplayReleaseFences) != 0};
+      if (frame) {
+        *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
+                                       .forward_fence = (flags & kDisplayReleaseFences) != 0};
+      }
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
-      shown->generation = g_generation;
-      shown->replaced = g_on_screen;
-      shown->replaced_seq = g_on_screen_seq;
-      shown->layer = g_layer;
-      ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      if (shown) {
+        shown->generation = g_generation;
+        shown->replaced = g_on_screen;
+        shown->replaced_seq = g_on_screen_seq;
+        shown->layer = g_layer;
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      }
     }
     ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     ARect source = {0, 0, (int32_t)width, (int32_t)height};
@@ -858,7 +874,7 @@ static void* listen_main(void* arg) {
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
-  hint_init_for_tid((int32_t)syscall(SYS_gettid));
+  if (g_adpf_enabled) hint_init_for_tid((int32_t)syscall(SYS_gettid));
   pthread_mutex_unlock(&g_lock);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
@@ -887,13 +903,6 @@ static void ensure_started_locked(void) {  // g_lock held
   if (g_started) return;
   g_started = 1;
   resolve_ndk_apis();
-  if (fn_thermal_acquire && fn_thermal_register) {
-    g_thermal_mgr = fn_thermal_acquire();
-    if (g_thermal_mgr) {
-      if (fn_thermal_get_status) g_thermal_status = fn_thermal_get_status(g_thermal_mgr);
-      fn_thermal_register(g_thermal_mgr, on_thermal_status, NULL);
-    }
-  }
   pthread_t t1, t2;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -919,9 +928,11 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     if (!set && g_on_screen && g_client >= 0) {
       // Removing the layer is the transaction that releases its last buffer.
       struct Shown* shown = malloc(sizeof *shown);
-      *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
-      ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      if (shown) {
+        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      }
     }
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
@@ -933,8 +944,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   ASurfaceControl* control = g_window ? ASurfaceControl_createFromWindow(g_window, "iDroid panel") : NULL;
   if (control) {
     g_layer = calloc(1, sizeof *g_layer);
-    g_layer->control = control;
-    g_layer->holds = 1;
+    if (g_layer) {
+      g_layer->control = control;
+      g_layer->holds = 1;
+    } else {
+      ASurfaceControl_release(control);
+    }
   }
   g_rate_set = 0;  // a new layer has no rate yet
   g_on_screen = 0;

@@ -53,7 +53,8 @@ final class VolumeLink {
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        thread.interrupt();
+        Thread t = thread;
+        if (t != null) t.interrupt();
     }
 
     private void run() {

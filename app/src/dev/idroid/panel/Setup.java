@@ -167,6 +167,9 @@ final class Setup {
             // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
             // version fallback there; a known-PAuth CPU with no prctl is a real failure.
             return pauth == null && kernelVersionOk(kernelMinor(true));
+        } catch (Throwable e) {
+            // Hidden-API / seccomp restriction on newer Android releases: fall back to kernel version.
+            return kernelVersionOk(kernelMinor(pauth));
         }
     }
 
@@ -181,13 +184,21 @@ final class Setup {
     }
 
     static long totalMemory(Context c) {
+        ActivityManager am = c.getSystemService(ActivityManager.class);
+        if (am == null) return 0;
         ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
-        c.getSystemService(ActivityManager.class).getMemoryInfo(m);
+        am.getMemoryInfo(m);
         return m.totalMem;
     }
 
     static long freeStorage(Context c) {
-        return new StatFs(Kernel.home(c).getPath()).getAvailableBytes();
+        try {
+            File dir = Kernel.home(c);
+            if (!dir.exists()) dir.mkdirs();
+            return new StatFs(dir.getPath()).getAvailableBytes();
+        } catch (IllegalArgumentException e) {
+            return 0;
+        }
     }
 
     /**
@@ -273,7 +284,8 @@ final class Setup {
     }
 
     static boolean batteryUnrestricted(Context c) {
-        return c.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(c.getPackageName());
+        PowerManager pm = c.getSystemService(PowerManager.class);
+        return pm != null && pm.isIgnoringBatteryOptimizations(c.getPackageName());
     }
 
     private static String property(String name) {

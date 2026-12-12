@@ -140,7 +140,10 @@ final class UpdateCheck {
             b.setNegativeButton(R.string.update_later, null);
             b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
         }
-        b.show();
+        if (a == null || a.isFinishing() || a.isDestroyed()) return;
+        try {
+            b.show();
+        } catch (RuntimeException ignored) { }
     }
 
     static String currentVersion(Context c) {

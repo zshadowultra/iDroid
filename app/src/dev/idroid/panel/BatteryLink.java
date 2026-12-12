@@ -54,18 +54,22 @@ final class BatteryLink {
         BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                publish(intent);
+                if (intent != null) publish(intent);
             }
         };
         IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-        if (Build.VERSION.SDK_INT >= 33)
-            app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        else
-            app.registerReceiver(receiver, filter);
-        // The sticky broadcast holds the state as it is now; registering gives it to no
-        // receiver.
-        Intent now = app.registerReceiver(null, filter);
-        if (now != null) publish(now);
+        try {
+            if (Build.VERSION.SDK_INT >= 33)
+                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            else
+                app.registerReceiver(receiver, filter);
+            // The sticky broadcast holds the state as it is now; registering gives it to no
+            // receiver.
+            Intent now = app.registerReceiver(null, filter);
+            if (now != null) publish(now);
+        } catch (RuntimeException e) {
+            android.util.Log.w("iDroid", "battery receiver unavailable", e);
+        }
         new Thread(this::run, "battery-link").start();
     }
 
@@ -109,10 +113,16 @@ final class BatteryLink {
         BatteryManager bm = app.getSystemService(BatteryManager.class);
         // Microamperes, by the documentation; the sign is not the same from one vendor to
         // the next, the charging status is: into the battery while it charges, out otherwise.
-        int microamps = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+        int microamps = Integer.MIN_VALUE;
+        int microampHours = Integer.MIN_VALUE;
+        if (bm != null) {
+            try {
+                microamps = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+                microampHours = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+            } catch (RuntimeException ignored) { }
+        }
         int current = microamps == Integer.MIN_VALUE ? 0 : Math.abs(microamps / 1000);
         if (status != BatteryManager.BATTERY_STATUS_CHARGING) current = -current;
-        int microampHours = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
         int charge = microampHours == Integer.MIN_VALUE || microampHours <= 0 ? -1 : microampHours / 1000;
         int cycles = Build.VERSION.SDK_INT >= 34 ? i.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1) : -1;
         ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);

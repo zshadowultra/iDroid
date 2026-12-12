@@ -91,9 +91,10 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 28) configureDisplayCutout();
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
-        FrameLayout container = new FrameLayout(this);
         audio = getSystemService(android.media.AudioManager.class);
-        maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+        maxVolume = audio != null
+                ? Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC))
+                : 15;
         Device device = Device.current(this);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
@@ -119,17 +120,23 @@ public final class MainActivity extends Activity {
             FrameLayout.LayoutParams btnLp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
             btnLp.topMargin = dp(20);
             btnLp.rightMargin = dp(16);
-            FrameLayout content = (FrameLayout) findViewById(android.R.id.content);
-            content.addView(bootSettingsBtn, btnLp);
-            content.setOnApplyWindowInsetsListener((v, insets) -> {
-                int top = insets.getSystemWindowInsetTop();
-                int right = insets.getSystemWindowInsetRight();
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) bootSettingsBtn.getLayoutParams();
-                lp.topMargin = Math.max(dp(16), top + dp(12));
-                lp.rightMargin = Math.max(dp(16), right + dp(16));
-                bootSettingsBtn.setLayoutParams(lp);
-                return insets;
-            });
+            View contentView = findViewById(android.R.id.content);
+            if (contentView instanceof FrameLayout) {
+                FrameLayout content = (FrameLayout) contentView;
+                content.addView(bootSettingsBtn, btnLp);
+                content.setOnApplyWindowInsetsListener((v, insets) -> {
+                    if (insets != null && bootSettingsBtn != null
+                            && bootSettingsBtn.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+                        int top = insets.getSystemWindowInsetTop();
+                        int right = insets.getSystemWindowInsetRight();
+                        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) bootSettingsBtn.getLayoutParams();
+                        lp.topMargin = Math.max(dp(16), top + dp(12));
+                        lp.rightMargin = Math.max(dp(16), right + dp(16));
+                        bootSettingsBtn.setLayoutParams(lp);
+                    }
+                    return insets;
+                });
+            }
             panel.setUiListener(new PanelView.UiListener() {
                 @Override
                 public void onIosVisibilityChanged(boolean iosVisible) {
@@ -146,8 +153,12 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         updateSettingsOverlay(false);
-        if (Build.VERSION.SDK_INT >= 34) followBackGestures();
-        else if (Build.VERSION.SDK_INT >= 33) takeBack();
+        try {
+            if (Build.VERSION.SDK_INT >= 34) followBackGestures();
+            else if (Build.VERSION.SDK_INT >= 33) takeBack();
+        } catch (RuntimeException e) {
+            android.util.Log.w("iDroid", "Back callback unavailable", e);
+        }
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         if (device == Device.PHONE) quickActions = new GuestQuickActions(this);
@@ -227,12 +238,13 @@ public final class MainActivity extends Activity {
     }
 
     private void handleQuickActions(android.content.Intent intent) {
-        if (quickActions == null || !GuestQuickActions.ACTION.equals(intent.getAction())) return;
+        if (quickActions == null || intent == null || !GuestQuickActions.ACTION.equals(intent.getAction())) return;
         if (hasWindowFocus()) quickActions.show();
         else pendingQuickActions = true;
     }
 
     private boolean pendingQuickActions;
+    private boolean ringerRegistered;
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
 
@@ -485,7 +497,7 @@ public final class MainActivity extends Activity {
     private void openCameraLink() {
         if (camera != null) return;
         try { camera = new CameraLink(this); }
-        catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+        catch (java.io.IOException | RuntimeException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
 
     @Override
@@ -540,7 +552,7 @@ public final class MainActivity extends Activity {
             WindowBrightness.apply(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;
-                quickActions.show();
+                if (quickActions != null) quickActions.show();
             }
             applyImmersiveMode();
         } else {
@@ -583,12 +595,21 @@ public final class MainActivity extends Activity {
         haptics = HapticLink.open(this);
         volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
         volume.start();
-        audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
+        if (audio != null) {
+            audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
+        }
         volumeHandler.postDelayed(volumePoll, 1000);
-        android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(ringerMode, ringer);
-        startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        try {
+            android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(ringerMode, ringer);
+            ringerRegistered = true;
+        } catch (RuntimeException e) {
+            android.util.Log.w("iDroid", "Cannot register ringer receiver", e);
+        }
+        if (audio != null && startLink != null) {
+            startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        }
     }
 
     /**
@@ -598,7 +619,9 @@ public final class MainActivity extends Activity {
     private final android.content.BroadcastReceiver ringerMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
-            link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+            if (audio != null && link != null) {
+                link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+            }
         }
     };
 
@@ -635,13 +658,15 @@ public final class MainActivity extends Activity {
     private final Runnable volumePoll = new Runnable() {
         @Override
         public void run() {
-            panel.sampleFrames();
-            float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
-            boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
-            if (!landing && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
-                sentVolume = v;
-                VolumeLink l = volume;
-                if (l != null) l.set(v);
+            if (panel != null) panel.sampleFrames();
+            if (audio != null) {
+                float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+                boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
+                if (!landing && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
+                    sentVolume = v;
+                    VolumeLink l = volume;
+                    if (l != null) l.set(v);
+                }
             }
             volumeHandler.postDelayed(this, 1000);
         }
@@ -674,13 +699,16 @@ public final class MainActivity extends Activity {
     /** iOS's volume on the media stream; applied again as the output changes (a route, a
      *  device of its own volume), which Android does without telling this app. */
     private void applyGuestVolume() {
+        if (audio == null) return;
         float v = guestVolume;
         if (v < 0) return;
         int step = Math.round(v * maxVolume);
         if (step < 0) step = 0;
         if (step > maxVolume) step = maxVolume;
-        if (audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) != step)
-            audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, step, 0);
+        try {
+            if (audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) != step)
+                audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, step, 0);
+        } catch (RuntimeException ignored) { }
     }
 
     @Override
@@ -688,15 +716,22 @@ public final class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
-        panel.sampleFrames();
-        audio.unregisterAudioDeviceCallback(deviceCallback);
-        unregisterReceiver(ringerMode);
+        if (panel != null) panel.sampleFrames();
+        if (audio != null) {
+            try { audio.unregisterAudioDeviceCallback(deviceCallback); } catch (RuntimeException ignored) { }
+        }
+        if (ringerRegistered) {
+            ringerRegistered = false;
+            try { unregisterReceiver(ringerMode); } catch (IllegalArgumentException ignored) { }
+        }
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
-        link.stop();
+        if (link != null) link.stop();
         if (homeReady != null) homeReady.stop();
-        link = new PanelLink(panel, this);
-        panel.setLink(link);
+        if (panel != null) {
+            link = new PanelLink(panel, this);
+            panel.setLink(link);
+        }
         super.onStop();
     }
 }

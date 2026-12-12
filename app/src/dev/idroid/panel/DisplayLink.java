@@ -31,22 +31,35 @@ final class DisplayLink {
     static synchronized void surface(PanelView view, Surface surface) {
         if (!LOADED || (surface == null && owner != view)) return;
         owner = surface == null ? null : view;
-        setSurface(surface);
+        try {
+            setSurface(surface);
+        } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /** The panel's rectangle on that surface, and whether the panel is on. */
     static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, on);
+        if (view != owner) return;
+        try {
+            setPanel(left, top, width, height, on);
+        } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
     static synchronized void alpha(PanelView view, float alpha) {
-        if (view == owner) setAlpha(alpha);
+        if (view != owner) return;
+        try {
+            setAlpha(alpha);
+        } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /** How many frames the layer has been given, all told (0 where there is no layer). */
     static long frames() {
-        return LOADED ? frameCount() : 0;
+        if (!LOADED) return 0;
+        try {
+            return frameCount();
+        } catch (UnsatisfiedLinkError ignored) {
+            return 0;
+        }
     }
 
     /**
@@ -55,7 +68,12 @@ final class DisplayLink {
      * no frame reaches the panel's bitmap, so this is where its layout learns the panel's shape.
      */
     static long frameSize() {
-        return LOADED ? frameSizeNative() : 0;
+        if (!LOADED) return 0;
+        try {
+            return frameSizeNative();
+        } catch (UnsatisfiedLinkError ignored) {
+            return 0;
+        }
     }
 
     /**
@@ -69,22 +87,36 @@ final class DisplayLink {
 
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
     static synchronized void frameRate(PanelView view, float hz) {
-        if (view == owner) setFrameRate(hz);
+        if (view != owner) return;
+        try {
+            setFrameRate(hz);
+        } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /** Push live ADPF, hardware AChoreographer VSync, and Liquid Glass scaling config into native display bridge. */
     static void configureTuning(boolean adpf, boolean vsync, int glassPermille, boolean adaptiveGlass) {
-        if (LOADED) nativeConfigureTuning(adpf, vsync, glassPermille, adaptiveGlass);
+        if (!LOADED) return;
+        try {
+            nativeConfigureTuning(adpf, vsync, glassPermille, adaptiveGlass);
+        } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /** Forward Android ComponentCallbacks2.onTrimMemory() pressure level to gpu-host. */
     static void reportTrimMemory(int level) {
-        if (LOADED) nativeReportTrimMemory(level);
+        if (!LOADED) return;
+        try {
+            nativeReportTrimMemory(level);
+        } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /** Current Android AThermalManager status (0=NONE, 1=LIGHT, 2=MODERATE, 3=SEVERE+). */
     static int thermalStatus() {
-        return LOADED ? nativeThermalStatus() : 0;
+        if (!LOADED) return 0;
+        try {
+            return nativeThermalStatus();
+        } catch (UnsatisfiedLinkError ignored) {
+            return 0;
+        }
     }
 
     private static native void setSurface(Surface surface);

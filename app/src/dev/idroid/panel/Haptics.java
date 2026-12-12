@@ -39,7 +39,11 @@ class Haptics implements HapticDetector.Sink {
     /** Try the vendor effects when Android cannot compose a tap at the requested strength. */
     static Haptics of(Context c) {
         Haptics h = new Haptics(c);
-        if (h.vibrator.hasVibrator() && !h.primitives) {
+        boolean has = false;
+        try {
+            has = h.vibrator != null && h.vibrator.hasVibrator();
+        } catch (RuntimeException ignored) { }
+        if (has && !h.primitives) {
             Haptics makers = LinearMotorHaptics.create(c);
             if (makers == null) makers = RichTapHaptics.create(c);
             if (makers != null) h = makers;
@@ -50,14 +54,27 @@ class Haptics implements HapticDetector.Sink {
 
     Haptics(Context c) {
         vibrator = (Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE);
-        amplitude = vibrator.hasAmplitudeControl();
-        primitives = Build.VERSION.SDK_INT >= 30 && vibrator.areAllPrimitivesSupported(
-                VibrationEffect.Composition.PRIMITIVE_CLICK, VibrationEffect.Composition.PRIMITIVE_TICK);
-        tapSupport = Build.VERSION.SDK_INT >= 30 && amplitude && !primitives
-                ? vibrator.areEffectsSupported(TAP_EFFECTS) : null;
+        boolean amp = false;
+        boolean prim = false;
+        int[] tap = null;
+        if (vibrator != null) {
+            try {
+                amp = vibrator.hasAmplitudeControl();
+                prim = Build.VERSION.SDK_INT >= 30 && vibrator.areAllPrimitivesSupported(
+                        VibrationEffect.Composition.PRIMITIVE_CLICK, VibrationEffect.Composition.PRIMITIVE_TICK);
+                tap = Build.VERSION.SDK_INT >= 30 && amp && !prim
+                        ? vibrator.areEffectsSupported(TAP_EFFECTS) : null;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "vibrator probe failed", e);
+            }
+        }
+        amplitude = amp;
+        primitives = prim;
+        tapSupport = tap;
     }
 
     private void play(VibrationEffect e) {
+        if (vibrator == null) return;
         try {
             vibrator.vibrate(e, ATTRIBUTES);
         } catch (RuntimeException x) {
@@ -117,7 +134,9 @@ class Haptics implements HapticDetector.Sink {
 
     @Override
     public void sustainEnd() {
-        if (until != 0) vibrator.cancel();
+        if (until != 0 && vibrator != null) {
+            try { vibrator.cancel(); } catch (RuntimeException ignored) { }
+        }
         until = 0;
     }
 }
