@@ -127,7 +127,15 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
+  // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
+  // (sockets, FIFOs, symlinks, device nodes). A special file keeps the mode the host gave it,
+  // as it keeps no owner or flags: the same guard set_owner and set_guest_flags make, and
+  // without it a chmod of one answers EPERM where XNU answers 0.
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   uint16_t v = static_cast<uint16_t>(perms);
+  // The mode the host has is the one that took; recording the guest's own beside it is what
+  // the next stat reads back. A file that keeps no xattr keeps its host mode, as it keeps no
+  // owner, and a chmod that changed the file is not made to fail over that.
   if (host_perms != perms) {
     if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
     else setxattr(host_path, kModeAttr, &v, 2, 0);
