@@ -19,7 +19,7 @@ against the pinned metal2vulkan sources before it is trusted beyond CI.
  1 file changed, 21 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index dac4e5495acae5c1ab57e408284c4cc4910aef2b..bcf81e27d5dbfc5a10a783555e0e32e3ad9c5684 100644
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..9b3418cfc870327020d0c94bb26023e70667cf24 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -272,6 +272,10 @@ pub(crate) struct Core {
@@ -33,7 +33,7 @@ index dac4e5495acae5c1ab57e408284c4cc4910aef2b..bcf81e27d5dbfc5a10a783555e0e32e3
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -981,6 +985,11 @@ impl Device {
+@@ -988,6 +992,11 @@ impl Device {
          imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
              && coherence.is_some()
              && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
@@ -45,7 +45,7 @@ index dac4e5495acae5c1ab57e408284c4cc4910aef2b..bcf81e27d5dbfc5a10a783555e0e32e3
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -1020,6 +1029,8 @@ impl Device {
+@@ -1027,6 +1036,8 @@ impl Device {
              unified_memory,
              fill_skips,
              adreno_two_subpasses: fill_skips,
@@ -54,7 +54,7 @@ index dac4e5495acae5c1ab57e408284c4cc4910aef2b..bcf81e27d5dbfc5a10a783555e0e32e3
              counters,
              ticks,
              calibrated,
-@@ -2088,6 +2099,16 @@ impl Core {
+@@ -2096,6 +2107,16 @@ impl Core {
          self.fill_skips
      }
  

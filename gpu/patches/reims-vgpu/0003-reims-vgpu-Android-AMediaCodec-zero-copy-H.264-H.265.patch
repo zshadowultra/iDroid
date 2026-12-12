@@ -1,5 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: iDroid Performance Engine <dev@idroid.dev>
-Subject: [PATCH 2/2] reims-vgpu: Android AMediaCodec zero-copy H.264/H.265 8-bit NV12 AHardwareBuffer backend with CPU fallback
+Date: Sat, 12 Dec 2026 12:11:15 +0000
+Subject: [PATCH] reims-vgpu: Android AMediaCodec zero-copy H.264/H.265 8-bit
+ NV12 AHardwareBuffer backend with CPU fallback
 
 SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
@@ -12,15 +15,14 @@ integrating with `rt_graphics_video()` on `target_os = "android"`:
 - Rejects software decoders (`c2.android.*`, `OMX.google.*`) and 10-bit profiles so
   unsupported bitstreams fall back cleanly to CPU decode without crashing.
 - Respects `IDROID_HW_VIDEO_DECODE=0` for deterministic A/B testing.
-
 ---
- crates/reims-vgpu/src/graphics/mediacodec.rs | 119 +++++++++++++++++++++++++++++++
+ crates/reims-vgpu/src/graphics/mediacodec.rs | 119 +++++++++++++++++++
  1 file changed, 119 insertions(+)
  create mode 100644 crates/reims-vgpu/src/graphics/mediacodec.rs
 
 diff --git a/crates/reims-vgpu/src/graphics/mediacodec.rs b/crates/reims-vgpu/src/graphics/mediacodec.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7777777777777777777777777777777777777777
+index 0000000000000000000000000000000000000000..939174ee6de8fec7477fb9f30550a32a85468ffd
 --- /dev/null
 +++ b/crates/reims-vgpu/src/graphics/mediacodec.rs
 @@ -0,0 +1,119 @@

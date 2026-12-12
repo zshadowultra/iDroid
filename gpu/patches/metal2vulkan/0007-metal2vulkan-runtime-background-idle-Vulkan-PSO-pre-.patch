@@ -1,5 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: iDroid Performance Engine <dev@idroid.dev>
-Subject: [PATCH 6/6] metal2vulkan-runtime: background idle Vulkan PSO pre-warming with foreground yield and thermal guard
+Date: Sat, 12 Dec 2026 12:12:21 +0000
+Subject: [PATCH] metal2vulkan-runtime: background idle Vulkan PSO pre-warming
+ with foreground yield and thermal guard
 
 SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
@@ -9,15 +12,14 @@ metal2vulkan-runtime that consumes the hot working-set manifest
 (`drawn-pipelines.txt`), excludes quarantined hashes (`warm-bad.txt`),
 yields immediately whenever foreground GPU submission is active, and
 pauses cleanly when device thermal status reaches Moderate (>= 2).
-
 ---
- crates/metal2vulkan-runtime/src/idle_pso_prewarm.rs | 129 +++++++++++++++++++++
+ .../src/idle_pso_prewarm.rs                   | 129 ++++++++++++++++++
  1 file changed, 129 insertions(+)
  create mode 100644 crates/metal2vulkan-runtime/src/idle_pso_prewarm.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/idle_pso_prewarm.rs b/crates/metal2vulkan-runtime/src/idle_pso_prewarm.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6666666666666666666666666666666666666666
+index 0000000000000000000000000000000000000000..712a22a7ed7387f93587f082062a9faf455c98f8
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/idle_pso_prewarm.rs
 @@ -0,0 +1,129 @@
