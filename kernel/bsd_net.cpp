@@ -1056,7 +1056,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         nosigpipe = true;
         break;
       case 0x0001:  // SO_DEBUG
-      case 0x0010:  // SO_DONTROUTE
       case 0x0400:  // SO_TIMESTAMP
       case 0x0800:  // SO_TIMESTAMP_MONOTONIC
       case 0x1003:  // SO_SNDLOWAT
