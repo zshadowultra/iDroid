@@ -156,6 +156,12 @@ class DisplayOut {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
+  // Monotonic nanoseconds for frame-work durations (note_presented -> image_available).
+  static uint64_t steady_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+  }
+
   // The reader's thread: a frame the library presented.
   void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
