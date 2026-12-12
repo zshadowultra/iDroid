@@ -42,6 +42,8 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -91,6 +93,7 @@
 
 #include "device_profile.h"
 #include "display_out.hpp"
+#include "frame_hint.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -373,6 +376,7 @@ void apply_big_core_affinity() {
     (void)setpriority(PRIO_PROCESS, 0, -4);
   }
 }
+bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -430,6 +434,112 @@ bool peer_gone(int fd) {
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
 }
 
+// The big.LITTLE placement of this process's render/display threads: a thread that wakes per
+// frame gets the render priority, and on a heterogeneous CPU the performance cores. The ADPF
+// session those threads report their frames to is FrameHint's (frame_hint.hpp), which keeps the
+// process's one session and times each frame from the compositor's swap to the window's picture.
+struct GpuPerf {
+  bool has_p_cores = false;
+  int p_cpus = 0;
+  cpu_set_t p_mask{};
+  std::mutex lock;  // one look at /proc at a time
+
+  void init() {
+    // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
+    struct Pol { long max_khz; cpu_set_t mask; int count; };
+    Pol pols[16]{};
+    int npol = 0;
+    long min_khz = 0, max_khz = 0;
+    if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
+      while (dirent* e = readdir(d)) {
+        if (strncmp(e->d_name, "policy", 6) != 0 || npol >= 16) continue;
+        char path[256], buf[256];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        long khz = 0;
+        if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+        fclose(f);
+        if (khz <= 0) continue;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        CPU_ZERO(&pols[npol].mask);
+        pols[npol].max_khz = khz;
+        const char* p = buf;
+        while (*p) {
+          while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+          if (!*p) break;
+          char* end = nullptr;
+          long a = strtol(p, &end, 10);
+          if (end == p) break;
+          p = end;
+          long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+          if (*p == '-' && end > p + 1) p = end;
+          for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
+              CPU_SET(static_cast<int>(c), &pols[npol].mask);
+              ++pols[npol].count;
+            }
+          }
+        }
+        if (pols[npol].count > 0) {
+          if (min_khz == 0 || khz < min_khz) min_khz = khz;
+          if (khz > max_khz) max_khz = khz;
+          ++npol;
+        }
+      }
+      closedir(d);
+    }
+    if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
+      CPU_ZERO(&p_mask);
+      for (int i = 0; i < npol; ++i) {
+        if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+          if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
+            CPU_SET(c, &p_mask);
+            ++p_cpus;
+          }
+        }
+      }
+      has_p_cores = (p_cpus >= 4);
+    }
+  }
+
+  void boost_tid(int32_t tid, int nice_val, bool pin_p) {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
+    if (pin_p && has_p_cores) sched_setaffinity(tid, sizeof p_mask, &p_mask);
+  }
+
+  // Each thread of this process whose work is a frame's: its window draw, its submissions and
+  // their completions. Never "reims-vgpu.grap": Linux truncates a thread's comm to 15 bytes, so
+  // the background shader compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix
+  // and is no part of a frame.
+  void apply_placement() {
+    std::lock_guard<std::mutex> hold(lock);
+    if (DIR* d = opendir("/proc/self/task")) {
+      while (dirent* e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        int32_t tid = static_cast<int32_t>(atoi(e->d_name));
+        char path[96], comm[64] = {};
+        snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, comm, sizeof comm - 1);
+        close(fd);
+        if (n <= 0) continue;
+        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
+            strncmp(comm, "m2v-complete", 12) == 0)
+          boost_tid(tid, -8, true);
+      }
+      closedir(d);
+    }
+  }
+};
+
 struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
@@ -469,6 +579,7 @@ struct Client {
   uint64_t key = 0;
   std::string name = "?";  // its process, for the log
   bool draws_poster = false;
+  bool compositor = false;
   int connections = 0;
   int calls = 0;  // in flight
   std::atomic<bool> closed{false};  // its close has begun: no call starts
@@ -584,6 +695,7 @@ class Host {
     }
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    perf_.init();
     service_ = std::thread([this] {
       apply_big_core_affinity();
       g_gpu_adpf.register_current_thread();
@@ -604,6 +716,7 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+    perf_.apply_placement();
     return true;
   }
 
@@ -716,7 +829,8 @@ class Host {
           break;
         case gpulink::kPresent:
           rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
+          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
+                              rq.scalars_in > 2 ? rq.in[2] : 0);
           break;
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
@@ -996,6 +1110,11 @@ class Host {
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
+    {
+      int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+      perf_.boost_tid(tid, -8, true);
+      perf_.apply_placement();
+    }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -1042,25 +1161,27 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      std::lock_guard<std::mutex> hold(lock_);
-      bool completed = false;
-      for (auto& [id, c] : clients_) {
-        bool client_woke = false;
-        for (Queue& q : c->queues) {
-          volatile uint8_t* complete = region_ + q.create.complete_offset;
-          uint64_t producer = load64(complete + kProducer);
-          if (g_verbose) note_posted(*c, q);
-          if (producer == q.last_producer) continue;
-          completed |= note_completed(*c, q, complete, producer);
-          q.last_producer = producer;
-          if (producer != load64(complete + kConsumer)) {
-            c->wakes++;
-            client_woke = true;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        bool completed = false;
+        for (auto& [id, c] : clients_) {
+          bool client_woke = false;
+          for (Queue& q : c->queues) {
+            volatile uint8_t* complete = region_ + q.create.complete_offset;
+            uint64_t producer = load64(complete + kProducer);
+            if (g_verbose) note_posted(*c, q);
+            if (producer == q.last_producer) continue;
+            completed |= note_completed(*c, q, complete, producer);
+            q.last_producer = producer;
+            if (producer != load64(complete + kConsumer)) {
+              c->wakes++;
+              client_woke = true;
+            }
           }
+          if (client_woke) c->wakes_changed.notify_all();
         }
-        if (client_woke) c->wakes_changed.notify_all();
+        if (completed) queues_changed_.notify_all();
       }
-      if (completed) queues_changed_.notify_all();
     }
   }
 
@@ -1291,6 +1412,8 @@ class Host {
     c.name = std::to_string(cred.pid) + " " + name;
     // Linux comm keeps only the first 15 bytes of MercuryPosterExtension.
     c.draws_poster = !strcmp(name, "MercuryPosterEx");
+    // backboardd can import the poster before its first present or while the panel is blank.
+    c.compositor = !strcmp(name, "backboardd");
   }
 
   Client* new_client(int peer) {
@@ -1706,6 +1829,8 @@ class Host {
             c.queues.erase(it);
             queues_changed_.notify_all();
           }
+        } else {
+          perf_.apply_placement();
         }
         out[0] = status;
         if (flagged) out[1] = granted;
@@ -2587,17 +2712,13 @@ class Host {
       if (it != surfaces_.end()) it->second.poster = true;
       return;
     }
-    if (d.usage != kShaderRead || d.pixel_format != kBgra8) return;
+    if (!c.compositor || d.usage != kShaderRead || d.pixel_format != kBgra8) return;
 
     // Core Animation draws the poster opaque and then source-over. Nonzero RGB
-    // at zero alpha gets added twice. Only the holder of the display surface
-    // should sample it as opaque; leave the producer and shared pixels alone.
-    std::lock_guard<std::mutex> presents(present_lock_);
+    // at zero alpha gets added twice. Make only the compositor's view opaque.
     std::lock_guard<std::mutex> hold(surface_lock_);
     auto it = surfaces_.find(texture.iosurface_id);
     if (it == surfaces_.end() || !it->second.poster) return;
-    auto screen = surfaces_.find(shown_surface_);
-    if (screen == surfaces_.end() || !screen->second.holds.count(c.id)) return;
     d.swizzle = kRgbOne;
     memcpy(message.data(), &texture, sizeof texture);
     VERBOSE("opaque poster view of surface %u", texture.iosurface_id);
@@ -3048,7 +3169,11 @@ class Host {
   //
   // The library reports a window draw against the control-ring sequence number of the
   // source it read. A late notice belongs to that present even if the surface ID is reused.
-  int32_t present(uint32_t surface, uint64_t* copied) {
+  //
+  // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
+  // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
+  // took from there to the window's picture to the frame hint (frame_hint.hpp).
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -3062,7 +3187,9 @@ class Host {
     auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
     const auto p_cpu_end = std::chrono::steady_clock::now();
-    if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; }))
+    const bool drawn =
+        copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; });
+    if (drawn)
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
@@ -3074,8 +3201,14 @@ class Host {
     const int64_t target_ns = display_out_->vsync_period_ns() > 0 ? display_out_->vsync_period_ns() : 16666666ll;
     g_gpu_adpf.register_current_thread();
     g_gpu_adpf.report_frame(cpu_ns, gpu_ns, target_ns);
-    if (cpu_ns + gpu_ns > target_ns * 2) {
+    if (cpu_ns + gpu_ns > target_ns * 2)
       g_gpu_adpf.notify_spike(cpu_ns > target_ns, gpu_ns > target_ns);
+    hold.unlock();
+    if (drawn && since_ns && period_ns && g_frame_hint) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
     }
     return kIOReturnSuccess;
   }
@@ -3250,6 +3383,7 @@ class Host {
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
+  FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
@@ -3264,6 +3398,7 @@ class Host {
 
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
+  GpuPerf perf_;
 };
 
 }  // namespace
@@ -3391,13 +3526,15 @@ int main(int argc, char** argv) {
       shaders_dir = argv[++arg];
     } else if (!strcmp(argv[arg], "--cache-dir") && arg + 1 < argc) {
       cache_dir = argv[++arg];
+    } else if (!strcmp(argv[arg], "--no-frame-hint")) {
+      g_frame_hint = false;
     } else {
       break;
     }
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--affinity auto] [--probe-bench] [--profile auto|off] [--afbc 0|1] [--shaders-dir DIR] [--cache-dir DIR] [--no-batch] [--driver DIR] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--affinity auto] [--probe-bench] [--profile auto|off] [--afbc 0|1] [--shaders-dir DIR] [--cache-dir DIR] [--no-batch] [--no-frame-hint] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3411,10 +3548,12 @@ int main(int argc, char** argv) {
             "  --trace-draws    --trace plus per-draw pipeline/scissor/texture detail\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
-            "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\
-            "                   device's own, by libidroid_vulkan.so beside this program\
-            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\
-            "                   command that runs the display link's relay as the app's user\
+            "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
+            "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
+            "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
+            "                   device's own, by libidroid_vulkan.so beside this program\n"
+            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
+            "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }
   if (shaders_dir && shaders_dir[0]) setenv("IDROID_SHADERS_DIR", shaders_dir, 1);

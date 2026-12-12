@@ -494,7 +494,7 @@ int32_t open(uint32_t type) {
     g_opens++;
     return 0;
   }
-  if ((type & 0xffff) == kIOGPUDeviceClient) return 0;
+  if ((type & 0xffff) == kIOGPUDeviceClient || (type & 0xffff) == 5) return 0;
   return kIOReturnUnsupported;
 }
 
@@ -768,10 +768,9 @@ void event_signal(uint64_t name, uint64_t value) {
   }
 }
 
-bool present_surface(uint32_t surface, bool* copied) {
-  drain_async_ring();
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface}, &out) == 0;
+  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }

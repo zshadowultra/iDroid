@@ -350,7 +350,14 @@ func dataCmd(args []string) error {
 	lowRam := fl.Bool("low-ram", false, "apply 8 GB Low-RAM daemon pruning profile")
 	minimalServices := fl.Bool("minimal-services", false, "opt-in Tier-0.5 prune (disables AssistiveTouch & Share Sheet)")
 	fl.Parse(args)
-	if *root == "" || *ikernel == "" || fl.NArg() != 0 {
+	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	if b, err := os.ReadFile(filepath.Join(*root, "System/Library/CoreServices/SystemVersion.plist")); err == nil &&
+		bytes.Contains(b, []byte("macOS")) {
+		return prepareMacOSData(*root)
+	}
+	if *ikernel == "" {
 		usage()
 	}
 	return prepareData(*root, *ikernel, *lockscreen, *lowRam, *minimalServices)

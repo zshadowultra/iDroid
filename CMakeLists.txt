@@ -25,12 +25,14 @@ add_executable(ikernel
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
+  kernel/bsd_lock.cpp
   kernel/bsd_fd.cpp
   kernel/bsd_io.cpp
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
   kernel/bsd_net.cpp
+  kernel/bsd_if.cpp
   kernel/bsd_misc.cpp
   kernel/codesign.cpp
   kernel/mach.cpp
@@ -43,6 +45,7 @@ add_executable(ikernel
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp
+  kernel/torch.cpp
   kernel/hostlink.cpp
   kernel/profile.cpp
   kernel/stat_cache.cpp

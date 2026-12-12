@@ -12,23 +12,27 @@
 // carries the packets and their file descriptors between them (tools/display-relay.c).
 //
 // Host to app:
-//   a buffer:       'IDBF', id low, id high, width, height. The next packet is the buffer's handle,
-//                   as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent once a buffer, before
-//                   its first frame.
-//   a frame:        'IDFR', id low, id high, sequence, fence. The buffer `id` holds the panel's
-//                   picture; with fence 1 the packet carries one file descriptor, a sync fence that
-//                   signals once the GPU has finished drawing it.
+//   a buffer:  'IDBF', id low, id high, width, height. The next packet is the buffer's handle,
+//              as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent once a buffer, before
+//              its first frame.
+//   a frame:   'IDFR', id low, id high, sequence, flags. Bit 0 says the packet carries an
+//              acquire fence. Bit 1 says this host accepts release fences and retains frames
+//              until they are released even if the app's layer goes away.
+// App to host:
+//   released:  'IDRL', sequence, flags. Bit 0 says exactly one release fence is attached.
+//              With flags 0 the frame is already safe to reuse. A mismatched packet never
+//              releases the frame.
+//   showing:   'IDSH', 1 or 0, supports release fences (1 or 0). Sent at connection and at
+//              each surface change. The next word is the protocol version. Version 1 apps
+//              mark attached release fences and acknowledge only after release. A host that
+//              requires version 1 uses the copied panel link with older apps.
 //   frame timing:   'IDFT', work_ns low, work_ns high, target_ns, render_tid. Reported after each
 //                   presented frame so the Android app can feed ADPF (APerformanceHintSession).
-// App to host:
-//   released:       'IDRL', sequence. The frame is off the screen (or was never shown): the host may
-//                   draw into its buffer again.
-//   showing:        'IDSH', 1 or 0. Whether the app has a surface to show frames on: sent as the
-//                   link begins and at each change. While it has none the host sends no frame.
 //   hardware vsync: 'IDVS', vsync_ns low, vsync_ns high, period_ns, refresh_hz. Driven directly by
 //                   Android's AChoreographer 64-bit hardware VSync callback.
 //   pressure:       'IDPR', thermal_status (0..6), trim_level, glass_scale_permille, target_hz.
 //                   Driven by AThermalManager & ComponentCallbacks2.onTrimMemory().
+
 //
 // Plain C, so the app's native side, the relay and the host all include it.
 #pragma once
@@ -45,6 +49,14 @@ enum {
   kDisplayVsync = 0x53564449,        // 'IDVS'
   kDisplayPressure = 0x52504449,     // 'IDPR'
 };
+
+enum {
+  kDisplayAcquireFence = 1u << 0,
+  kDisplayReleaseFences = 1u << 1,
+  kDisplayReleaseFence = 1u << 0,
+};
+
+enum { kDisplayVersion = 1 };
 
 struct DisplayPacket {
   uint32_t magic;

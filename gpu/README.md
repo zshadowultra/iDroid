@@ -200,11 +200,19 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
-`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time;
+Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
+(`the display: N frames to the app`), and `adb shell input swipe` drags
+([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
+
+`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time,
+and each second's frames from the compositor's swap to the window's picture (the frame hint);
 `HOST_FLAGS=--trace` a line per command buffer; `kill -USR1` of the host dumps its rings
 and queues to its log. In the line of calls, `asleep for completions` is no load and no
 stall by itself: the process's completion thread sleeps in that call (`4/0x107`) until a
 command buffer completes, so it takes about a second of every second at any frame rate.
+`--no-frame-hint` runs the host with no performance hint session
+(`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
+long: compare the two on a phone whose governor holds its CPUs slow.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
@@ -283,12 +291,12 @@ direct non-coherent imports so escaped GPU-address-only accesses receive submiss
 and completion invalidate without CPU copy-in. All other platforms and drivers keep the
 `HOST_COHERENT`-only requirement and copy fallback.
 
-For Mali drivers without `VK_EXT_robustness2` (Immortalis-G925, driver `v1.r49p1`, Galaxy Tab
-S11 Ultra) or without `nullDescriptor`, `logicOp` or `dualSrcBlend` (Mali-G720), the series takes
-the extension and the three features off the floor too: each is enabled where listed or reported,
-the translator refuses only the pipelines that need `logicOp` or `dualSrcBlend`, and a device
-without null descriptors holds stand-ins in their place (a zeroed 1x1 image, buffer and texel view,
-`stand.rs`). On the Tab S11 Ultra iOS boots and draws on the GPU (up to 90 frames a second).
+`logicOp` and `dualSrcBlend` are optional too (`gpu/patches/metal2vulkan/0034`). A driver
+without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
+the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and
+refuses only a pipeline that asks for another logic operation, or whose fragment function
+declares a second colour output (`[[color(0), index(1)]]`), whether or not a blend reads it.
+Only that pipeline fails, not the device.
 
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility

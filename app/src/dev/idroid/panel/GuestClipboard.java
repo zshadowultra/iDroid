@@ -140,12 +140,12 @@ final class GuestClipboard {
 
     private static int launch(Activity a, String text, byte[] reply) throws IOException, ErrnoException {
         if (text.getBytes(StandardCharsets.UTF_8).length > LIMIT - HEADER) return -1;
-        File root = new File(a.getFilesDir(), "root/private/var");
-        File inbox = new File(root, "mobile/Media/iDroidInbox");
+        File home = Device.PHONE.home(a);
+        File inbox = new InstallJobs(home).inbox;
         FileDescriptor wake = pipe(inbox, ".wake", OsConstants.O_WRONLY);
         try { Os.write(wake, new byte[]{'C'}, 0, 1); }
         finally { Os.close(wake); }
-        File apps = new File(root, "mobile/Containers/Data/Application").getCanonicalFile();
+        File apps = new File(home, "root/private/var/mobile/Containers/Data/Application").getCanonicalFile();
         long end = SystemClock.elapsedRealtime() + 12000;
         while (SystemClock.elapsedRealtime() < end) {
             SystemClock.sleep(240);
