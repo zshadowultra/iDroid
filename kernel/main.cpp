@@ -181,6 +181,10 @@ int main(int argc, char** argv) {
   log_init();
   profile::init(affinity_auto, low_ram, stat_cache_enabled, fast_launch_enabled);
   if (patch_cache) loader::set_patch_cache_dir(patch_cache);
+  // The beat the guest draws at: --refresh's, or hostlink's 60 where nothing asked. Not the
+  // panel's own mode: the app's window asks Android for that, and only the display knows it.
+  logf("ikernel: the guest draws at %d Hz (%s)", hostlink::g_refresh_hz,
+       hostlink::g_refresh_hz == 60 ? "60 unless --refresh asked more" : "asked by --refresh");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   if (display) {
