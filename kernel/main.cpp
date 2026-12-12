@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--fast-launch") && i + 1 < argc) fast_launch_enabled = atoi(argv[++i]) != 0;
     else if (!strcmp(argv[i], "--patch-cache") && i + 1 < argc) patch_cache = argv[++i];
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
@@ -181,6 +182,11 @@ int main(int argc, char** argv) {
   log_init();
   profile::init(affinity_auto, low_ram, stat_cache_enabled, fast_launch_enabled);
   if (patch_cache) loader::set_patch_cache_dir(patch_cache);
+  threads::qos_nice_init();
+  // The beat the guest draws at: --refresh's, or hostlink's 60 where nothing asked. Not the
+  // panel's own mode: the app's window asks Android for that, and only the display knows it.
+  logf("ikernel: the guest draws at %d Hz (%s)", hostlink::g_refresh_hz,
+       hostlink::g_refresh_hz == 60 ? "60 unless --refresh asked more" : "asked by --refresh");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   if (display) {

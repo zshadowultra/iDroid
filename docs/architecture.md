@@ -17,7 +17,7 @@ app and links are structured, and where everything lives in the repository.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
   pointer-authentication keys switched off (requires Linux 5.13+ on CPUs with PAuth; Linux
-  5.10 suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
+  5.4 suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
   processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
@@ -276,6 +276,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, `dyld`, executable, initial stack, commpages |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, `sysctl`, `proc_info`; Mach traps |
 | `kernel/ipc.cpp`, `mig.cpp` | ports, rights, messages, port sets, timers; MIG routines of kernel objects |
+| `kernel/aio.cpp` | Positioned AIO on regular files and block devices. One FIFO worker per process orders reads, writes and fsync. Callers can poll, suspend or request one-shot kqueue notifications. Signal notification returns `ENOTSUP` at submission. Closing or replacing an fd cancels queued work and waits for running I/O. |
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |

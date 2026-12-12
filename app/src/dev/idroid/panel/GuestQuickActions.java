@@ -4,6 +4,7 @@ package dev.idroid.panel;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -24,24 +25,52 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-/** Guest actions shared by a settings entry and any future panel menu. */
+/** Guest actions shared by the settings entry and the optional panel button. */
 final class GuestQuickActions {
     static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
+    private final Ui ui;
+    private final SharedPreferences prefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener changed = (p, key) -> {
+        if (QuickButton.ENABLED.equals(key)) updateButton();
+    };
+    private QuickButton floating;
+    private boolean active;
     private Dialog dialog;
     private boolean restarting;
 
     GuestQuickActions(MainActivity activity) {
         this.activity = activity;
+        ui = new Ui(activity);
+        prefs = activity.getSharedPreferences("panel", Context.MODE_PRIVATE);
     }
 
-    void close() {
+    void setActive(boolean active) {
+        this.active = active;
+        if (active) prefs.registerOnSharedPreferenceChangeListener(changed);
+        else {
+            prefs.unregisterOnSharedPreferenceChangeListener(changed);
+            close();
+        }
+        updateButton();
+    }
+
+    private void updateButton() {
+        boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
+        if (show && floating == null) {
+            floating = new QuickButton(activity, prefs, background(24, 0xbc586273, 0xcc19212d), this::show);
+            floating.attach(activity.findViewById(android.R.id.content));
+        }
+        if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    private void close() {
         if (dialog != null) dialog.dismiss();
         dialog = null;
     }
 
     private int dp(int size) {
-        return Math.round(size * activity.getResources().getDisplayMetrics().density);
+        return ui.dp(size);
     }
 
     private GradientDrawable background(int radius, int top, int bottom) {
@@ -91,7 +120,7 @@ final class GuestQuickActions {
         if (n == null) return activity.getString(R.string.nav_offline);
         String transport = n.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
                 : n.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? activity.getString(R.string.nav_mobile)
-                : n.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? "Ethernet" : activity.getString(R.string.nav_network);
+                : n.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? activity.getString(R.string.nav_ethernet) : activity.getString(R.string.nav_network);
         if (n.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transport += " · VPN";
         return transport + " · " + activity.getString(n.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 ? R.string.nav_online : R.string.nav_limited);
@@ -106,7 +135,7 @@ final class GuestQuickActions {
         box.setPadding(dp(12), dp(12), dp(12), dp(12));
         TextView net = new TextView(activity);
         net.setGravity(Gravity.CENTER);
-        net.setTextColor(0xffffffff);
+        net.setTextColor(ui.textPrimary);
         box.addView(net);
         Runnable refresh = new Runnable() {
             public void run() {
@@ -115,7 +144,11 @@ final class GuestQuickActions {
             }
         };
         refresh.run();
-        dialog.setOnDismissListener(d -> net.removeCallbacks(refresh));
+        dialog.setOnDismissListener(d -> {
+            net.removeCallbacks(refresh);
+            if (d == dialog) dialog = null;
+            updateButton();
+        });
         LinearLayout top = row(box);
         button(top, R.drawable.nav_assist, R.string.nav_enable_assist, () -> guest('E'));
         ImageButton control = button(top, R.drawable.nav_control, R.string.nav_control, () -> guest('C'));
@@ -130,10 +163,11 @@ final class GuestQuickActions {
         bottom.addView(new HoldPower(), cell());
         dialog.setContentView(box);
         Window w = dialog.getWindow();
-        w.setBackgroundDrawable(background(25, 0xcf525967, 0xdd20232b));
-        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(22));
+        w.setBackgroundDrawable(ui.sheet(dp(24)));
+        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
         w.setLayout(dp(206), android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         dialog.show();
+        updateButton();
     }
 
     private void restart() {

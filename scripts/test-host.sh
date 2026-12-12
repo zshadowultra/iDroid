@@ -19,6 +19,8 @@ mkdir -p build/host
 if [ -x "$CXX" ]; then
   # --gc-sections: the test calls into the kernel's own files, and drops what it does not.
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/aiotest.cpp kernel/aio.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/aiotest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/locktest.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp \
     -o build/host/locktest
@@ -61,12 +63,16 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/scalertest.cpp kernel/scaler.cpp kernel/log.cpp -o build/host/scalertest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -ldl -o build/host/framehinttest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/proctest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/iosurfacetest ]; then
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/proctest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/iosurfacetest ] || [ ! -f build/host/scalertest ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -120,11 +126,21 @@ if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -o build/host/framehinttest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/aiotest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti \
+    tests/host/aiotest.cpp kernel/aio.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/aiotest
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/framehinttest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/scalertest build/host/framehinttest
   build/host/machotest
+  chmod 755 build/host/aiotest
+  build/host/aiotest
   build/host/pathtest
   build/host/fdtest
   build/host/iotest
@@ -140,12 +156,15 @@ if [ "$TARGET" = local ]; then
   build/host/memobjtest
   build/host/iokittest
   build/host/exctest
+  build/host/scalertest
   build/host/iosurfacetest
   build/host/framehinttest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/framehinttest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/aiotest build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/scalertest build/host/framehinttest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
+adb shell chmod 755 /data/local/tmp/idroid/aiotest
+adb shell /data/local/tmp/idroid/aiotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/iotest
@@ -162,6 +181,8 @@ adb shell /data/local/tmp/idroid/memobjtest
 adb shell /data/local/tmp/idroid/iokittest
 adb shell /data/local/tmp/idroid/exctest
 adb shell /data/local/tmp/idroid/iosurfacetest
+adb shell /data/local/tmp/idroid/scalertest
 adb shell /data/local/tmp/idroid/framehinttest
+adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/locktest
 adb shell /data/local/tmp/idroid/iosurfacetest

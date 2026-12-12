@@ -11,9 +11,10 @@
     <string name="retry">重新检测</string>
 
     <string name="welcome_title">欢迎使用 iDroid</string>
-    <string name="welcome_body">iDroid 在这个 App 里运行 iPhone 的系统 iOS。\n\n第一次启动前，App 会检查这台设备，然后从 Apple 的服务器下载 iOS 固件（约 %1$s）并做准备。固件是 Apple 的软件，下载即表示你同意按 Apple 的许可协议使用它。\n\n这些只需要做一次，比较花时间。下载期间可以离开 App。</string>
+    <string name="welcome_body">iDroid 在这个 App 里运行 iPhone 的系统 iOS。</string>
+    <string name="welcome_note">固件从 Apple 的服务器下载并做准备，只需一次，期间可以离开 App。固件是 Apple 的软件，下载即表示你同意按 Apple 的许可协议使用它。</string>
     <string name="welcome_start">开始</string>
-    <string name="welcome_choose">选择要运行的设备。其他设备以后可以在设置里添加。</string>
+    <string name="welcome_choose">选择要运行的系统。其他系统以后可以在设置里添加。</string>
     <string name="welcome_download">需下载 %1$s</string>
     <string name="welcome_installed">已安装</string>
 
@@ -54,7 +55,6 @@
     <string name="phantom_off">已解除</string>
     <string name="phantom_adb_confirmed">已用 ADB 解除（按你的确认）</string>
     <string name="phantom_on">开启中：iOS 会被结束</string>
-    <string name="phantom_not_needed">这个 Android 版本没有这项限制。</string>
     <string name="phantom_how_settings">在开发者选项中打开<b>停用子进程限制</b>（Disable child process restrictions），然后回到这里。</string>
     <string name="phantom_how_devoptions">开发者选项还没有打开。进入<b>关于手机</b>，连续点按<b>版本号</b>（有些手机是系统版本号）七次，然后回到这里。</string>
     <string name="phantom_how_adb">这个 Android 版本只能在电脑上用 ADB 解除（需打开 USB 调试）。运行：</string>
@@ -148,12 +148,15 @@
     <string name="settings_device_current">当前运行</string>
     <string name="settings_device_switch">切换到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>
+    <string name="settings_nav_bar">安卓导航栏</string>
+    <string name="settings_nav_bar_on">始终显示在屏幕下方，从底部边缘上滑总是交给 iOS</string>
+    <string name="settings_nav_bar_off">隐藏；从底部边缘滑动可能会让它重新出现</string>
     <string name="settings_pip">画中画</string>
-    <string name="settings_pip_on">开：返回安卓桌面时，在小窗中显示 iPhone</string>
-    <string name="settings_pip_off">关：返回安卓桌面时，将 iPhone 放到后台</string>
+    <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
+    <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
-    <string name="settings_watch_charger_on">开：随手机充电，闲置时进入床头钟模式</string>
-    <string name="settings_watch_charger_off">关：戴在手上，使用电池</string>
+    <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
+    <string name="settings_watch_charger_off">戴在手上，使用电池</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
@@ -185,6 +188,19 @@
     <string name="update_title">iDroid %1$s 已发布（当前 %2$s）</string>
     <string name="update_no_notes">这个版本没有更新说明。</string>
     <string name="update_download">下载</string>
+    <string name="update_downloading">正在下载更新…</string>
+    <string name="update_progress">正在下载更新… %1$d%%</string>
+    <string name="update_verifying">正在校验安装包…</string>
+    <string name="update_ready">请先保存正在进行的工作。安装时会关闭 iDroid，保留已有数据。若更新后未自动打开，请从桌面重新启动。</string>
+    <string name="update_install">安装并重新打开</string>
+    <string name="update_installing">正在准备安装…</string>
+    <string name="update_access">安装此更新需要授权。请在安卓设置中为 iDroid 打开「允许来自此来源的应用」。</string>
+    <string name="update_download_failed">下载更新失败。请检查网络连接和可用空间后重试。</string>
+    <string name="update_invalid">无法确认安装包适用于当前版本，已停止更新。现有应用未改变。</string>
+    <string name="update_install_failed">安装更新失败，请重试或查看发布页面。</string>
+    <string name="update_retry">重试</string>
+    <string name="update_installed">iDroid %1$s 已安装</string>
+    <string name="update_open">点按打开 iDroid。</string>
     <string name="update_later">稍后</string>
     <string name="update_skip">跳过此版本</string>
     <string name="update_page">发布页面</string>
@@ -304,4 +320,7 @@
     <string name="setting_import_calibration">导入 Perfetto 校准配置（.json）</string>
     <string name="setting_calibration_applied">已应用校准配置：%1$s</string>
     <string name="settings_copy_diag">复制硬件与配置摘要</string>
+    <string name="running_channel">系统运行中</string>
+    <string name="running_title">iOS 正在运行</string>
+    <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
 </resources>

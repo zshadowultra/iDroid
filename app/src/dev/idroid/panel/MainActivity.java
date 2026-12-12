@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
     private PanelLink link;
+    private final MicLink mic = new MicLink(this);
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
@@ -44,6 +45,7 @@ public final class MainActivity extends Activity {
     private HomeReady homeReady;
     private ImageButton bootSettingsBtn;
     private boolean iosCurrentlyVisible;
+    private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
@@ -78,6 +80,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        UpdateActivity.opened(this);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             startActivity(new Intent(this, SetupActivity.class));
             finish();
@@ -85,6 +88,20 @@ public final class MainActivity extends Activity {
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
+        // Power Off in iOS: the system is off, and so is this window (the next start boots it).
+        // Restart: it boots again, and the activity is made again for the new system's links.
+        end = restart -> {
+            if (!restart) {
+                runOnUiThread(this::finishAndRemoveTask);
+                return;
+            }
+            android.content.Context app = getApplicationContext();
+            Kernel.boot(app);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) recreate();
+            });
+        };
+        Kernel.onEnd = end;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
@@ -109,7 +126,7 @@ public final class MainActivity extends Activity {
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
         else {
-            setContentView(panel);
+            setContentView(Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel);
             if (hasPip(this)) panel.onLayout(this::updatePip);
         }
         // Fork gear overlay: floating settings button while iOS boots, guarded !watch.
@@ -362,13 +379,25 @@ public final class MainActivity extends Activity {
         if (macControls != null && macControls.handleKeyEvent(e)) return true;
         int usage;
         switch (e.getKeyCode()) {
-            case KeyEvent.KEYCODE_VOLUME_UP: usage = PanelLink.USAGE_VOLUME_UP; break;
-            case KeyEvent.KEYCODE_VOLUME_DOWN: usage = PanelLink.USAGE_VOLUME_DOWN; break;
+            case KeyEvent.KEYCODE_VOLUME_UP:
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+                if (watch) { usage = 0; break; }  // the Digital Crown, below
+                if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
+                    volumeKey(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP, e.getAction() == KeyEvent.ACTION_DOWN);
+                return true;
+            // A headset's or keyboard's media keys: the consumer page's, as an iPhone's accessories send them.
+            case KeyEvent.KEYCODE_HEADSETHOOK:
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: usage = PanelLink.USAGE_PLAY_PAUSE; break;
+            case KeyEvent.KEYCODE_MEDIA_PLAY: usage = PanelLink.USAGE_PLAY; break;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE: usage = PanelLink.USAGE_PAUSE; break;
+            case KeyEvent.KEYCODE_MEDIA_NEXT: usage = PanelLink.USAGE_NEXT; break;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS: usage = PanelLink.USAGE_PREVIOUS; break;
+            case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
             default: return super.dispatchKeyEvent(e);
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
         // go on turning it while held (the crown is pressed, and the side button, on the case).
-        if (watch) {
+        if (watch && usage == 0) {
             if (e.getAction() == KeyEvent.ACTION_DOWN && watchCase != null)
                 watchCase.spin(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP, e.getRepeatCount());
             return true;
@@ -388,6 +417,39 @@ public final class MainActivity extends Activity {
         getWindow().setAttributes(attrs);
     }
 
+    static final String NAV_BAR = "navigation-bar";
+
+    /**
+     * Whether Android's navigation bar stays shown (a phone's setting, off by default): with
+     * every bar hidden, a swipe up from the bottom edge meant for iOS's home indicator can
+     * reveal Android's bar instead (three-button navigation, or gestures on some devices).
+     */
+    private boolean keepsNavigationBar() {
+        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+                && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(NAV_BAR, false);
+    }
+
+    /** The panel in a container padded by the navigation bar while it is kept shown. */
+    @android.annotation.TargetApi(30)
+    private View aboveNavigationBar(PanelView panel) {
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(0xff000000);
+        root.addView(panel);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets nav = keepsNavigationBar()
+                    ? insets.getInsets(WindowInsets.Type.navigationBars()) : android.graphics.Insets.NONE;
+            v.setPadding(nav.left, 0, nav.right, nav.bottom);
+            return insets;
+        });
+        return root;
+    }
+
+    /** The system bars that immersive mode hides. */
+    @android.annotation.TargetApi(30)
+    private int hiddenBars() {
+        return keepsNavigationBar() ? WindowInsets.Type.statusBars() : WindowInsets.Type.systemBars();
+    }
+
     /** Re-hides system bars if they stay visible unexpectedly, without fighting transient peeks or IME. */
     @android.annotation.TargetApi(30)
     private void installImmersiveInsetsListener() {
@@ -395,7 +457,7 @@ public final class MainActivity extends Activity {
         decor.setOnApplyWindowInsetsListener((v, insets) -> {
             if (hasWindowFocus() && !isInMultiWindowMode()
                     && (insets.isVisible(WindowInsets.Type.statusBars())
-                        || insets.isVisible(WindowInsets.Type.navigationBars()))
+                        || (!keepsNavigationBar() && insets.isVisible(WindowInsets.Type.navigationBars())))
                     && !insets.isVisible(WindowInsets.Type.ime())) {
                 v.removeCallbacks(reapplyImmersive);
                 v.postDelayed(reapplyImmersive, IMMERSIVE_REHIDE_DELAY_MS);
@@ -413,7 +475,7 @@ public final class MainActivity extends Activity {
         if (insets == null) return true;
         if (insets.isVisible(WindowInsets.Type.ime())) return false;
         return insets.isVisible(WindowInsets.Type.statusBars())
-                || insets.isVisible(WindowInsets.Type.navigationBars());
+                || (!keepsNavigationBar() && insets.isVisible(WindowInsets.Type.navigationBars()));
     }
 
     /** Sticky immersive fullscreen: edge swipes reveal transient bars instead of exiting immediately. */
@@ -430,8 +492,17 @@ public final class MainActivity extends Activity {
         WindowInsetsController c = getWindow().getInsetsController();
         if (c == null) return;
         c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-        c.hide(WindowInsets.Type.systemBars());
+        int hide = hiddenBars();
+        c.hide(hide);
+        if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
+        if (hide != shownBarsApplied) {  // the setting changed: the panel's padding follows it
+            shownBarsApplied = hide;
+            View decor = getWindow().peekDecorView();
+            if (decor != null) decor.requestApplyInsets();
+        }
     }
+
+    private int shownBarsApplied;
 
     @SuppressWarnings("deprecation")
     private void applyImmersiveLegacy() {
@@ -503,14 +574,18 @@ public final class MainActivity extends Activity {
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
+        // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
+        mic.focus(!small && resumed && hasWindowFocus());
         if (panel == null) return;
+        if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
             if (camera != null) { camera.close(); camera = null; }
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
+            if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
                 openCameraLink();
                 applyImmersiveMode();
@@ -523,6 +598,8 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
+        mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         DeviceProfile.Config cfg = DeviceProfile.load(this);
@@ -539,14 +616,47 @@ public final class MainActivity extends Activity {
         resumed = false;
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        mic.focus(false);
         pendingQuickActions = false;
-        if (quickActions != null) quickActions.close();
+        if (quickActions != null) quickActions.setActive(false);
         super.onPause();
+    }
+
+    // The volume keys are the iPhone's. Both held together are its screenshot: the side button
+    // with volume up (this device's power key is Android's, which no app is given). As the
+    // second goes down, iOS has volume down let go (with volume up and the side button it would
+    // be the emergency slider) and the side button pressed; as either comes up, the side button
+    // and volume up are let go, and nothing more is sent until both are up.
+    private boolean volUpHeld, volDownHeld, chord, iosVolUp, iosVolDown;
+
+    private void volumeKey(boolean up, boolean down) {
+        if (up) volUpHeld = down; else volDownHeld = down;
+        if (chord) {
+            if (!down && iosVolUp) {
+                link.key(PanelLink.USAGE_POWER, false);
+                link.key(PanelLink.USAGE_VOLUME_UP, false);
+                iosVolUp = false;
+            }
+            if (!volUpHeld && !volDownHeld) chord = false;
+            return;
+        }
+        if (down && volUpHeld && volDownHeld) {
+            chord = true;
+            if (iosVolDown) link.key(PanelLink.USAGE_VOLUME_DOWN, false);
+            iosVolDown = false;
+            if (!iosVolUp) link.key(PanelLink.USAGE_VOLUME_UP, true);
+            iosVolUp = true;
+            link.key(PanelLink.USAGE_POWER, true);
+            return;
+        }
+        link.key(up ? PanelLink.USAGE_VOLUME_UP : PanelLink.USAGE_VOLUME_DOWN, down);
+        if (up) iosVolUp = down; else iosVolDown = down;
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             WindowBrightness.apply(this);
@@ -589,6 +699,8 @@ public final class MainActivity extends Activity {
             }
             else if (Kernel.started())
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
+            if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
+            else BackgroundService.stop();
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
@@ -643,6 +755,7 @@ public final class MainActivity extends Activity {
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (!Kernel.ended()) continue;
+                Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 String why = Kernel.why(app);
                 Kernel.report(boot, () -> panel.showFailure(  // unless a later boot took over
                         Device.current(app).words(app.getString(R.string.status_failed)).toString(),
@@ -730,8 +843,15 @@ public final class MainActivity extends Activity {
         if (homeReady != null) homeReady.stop();
         if (panel != null) {
             link = new PanelLink(panel, this);
+            volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
             panel.setLink(link);
         }
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (Kernel.onEnd == end) Kernel.onEnd = null;
+        super.onDestroy();
     }
 }

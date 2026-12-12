@@ -13,7 +13,8 @@
     <string name="retry">Check again</string>
 
     <string name="welcome_title">Welcome to iDroid</string>
-    <string name="welcome_body">iDroid runs iOS, the operating system for iPhone, inside this app.\n\nBefore the first start the app checks this device, then downloads the iOS firmware from Apple\'s servers (about %1$s) and prepares it. The firmware is Apple\'s software: by downloading it you agree to use it under Apple\'s license.\n\nThis takes a while once. You can leave the app during the download.</string>
+    <string name="welcome_body">iDroid runs iOS, the operating system for iPhone, inside this app.</string>
+    <string name="welcome_note">The firmware is downloaded from Apple\'s servers and prepared once; you can leave the app meanwhile. It is Apple\'s software: by downloading it you agree to use it under Apple\'s license.</string>
     <string name="welcome_start">Start</string>
     <string name="welcome_choose">Choose what to run. The others can be added later, in Settings.</string>
     <string name="welcome_download">%1$s to download</string>
@@ -56,7 +57,6 @@
     <string name="phantom_off">Lifted</string>
     <string name="phantom_adb_confirmed">Lifted with ADB (as you said)</string>
     <string name="phantom_on">On: iOS would be stopped</string>
-    <string name="phantom_not_needed">This Android version has no such limit.</string>
     <string name="phantom_how_settings">Turn on <b>Disable child process restrictions</b> in Developer options, then come back.</string>
     <string name="phantom_how_devoptions">Developer options are hidden. Open <b>About phone</b> and tap <b>Build number</b> (on some phones: the OS version) seven times, then come back.</string>
     <string name="phantom_how_adb">On this Android version the limit can only be lifted from a computer, with ADB (USB debugging on). Run:</string>
@@ -150,15 +150,18 @@
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
+    <string name="settings_nav_bar">Android navigation bar</string>
+    <string name="settings_nav_bar_on">Kept shown below the screen, so a swipe up from the bottom edge always reaches iOS</string>
+    <string name="settings_nav_bar_off">Hidden; a swipe from the bottom edge can bring it back</string>
     <string name="settings_pip">Picture-in-picture</string>
-    <string name="settings_pip_on">On: show the iPhone in a small window when you go Home on Android</string>
-    <string name="settings_pip_off">Off: send the iPhone to the background when you go Home on Android</string>
+    <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
+    <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
     <string name="settings_watch_charger">Watch on its charger</string>
-    <string name="settings_watch_charger_on">On: it charges with this phone, and shows Nightstand mode when left alone</string>
-    <string name="settings_watch_charger_off">Off: on the wrist, running on its battery</string>
+    <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
+    <string name="settings_watch_charger_off">On the wrist, running on its battery</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
-    <string name="settings_turnip_detail">%1$s · applies on next boot</string>
+    <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>
     <string name="settings_turnip_ubwc_hint">UBWC On + Flag Hint</string>
     <string name="settings_turnip_ubwc">UBWC On</string>
@@ -188,6 +191,19 @@
     <string name="update_title">iDroid %1$s is available (this is %2$s)</string>
     <string name="update_no_notes">This release has no notes.</string>
     <string name="update_download">Download</string>
+    <string name="update_downloading">Downloading update…</string>
+    <string name="update_progress">Downloading update… %1$d%%</string>
+    <string name="update_verifying">Checking the download…</string>
+    <string name="update_ready">Save your work before installing. The update will close iDroid and keep your data. If it doesn’t reopen automatically, open it from the launcher.</string>
+    <string name="update_install">Install and reopen</string>
+    <string name="update_installing">Preparing the update…</string>
+    <string name="update_access">Android needs your permission to install this update. Allow installs from iDroid in Android settings.</string>
+    <string name="update_download_failed">Couldn’t download the update. Check your connection and available space, then try again.</string>
+    <string name="update_invalid">This download couldn’t be verified as an update for this build. Your installed app hasn’t changed.</string>
+    <string name="update_install_failed">Couldn’t install the update. You can try again or open the release page.</string>
+    <string name="update_retry">Try again</string>
+    <string name="update_installed">iDroid %1$s installed</string>
+    <string name="update_open">Tap to open iDroid.</string>
     <string name="update_later">Later</string>
     <string name="update_skip">Skip this version</string>
     <string name="update_page">Release page</string>
@@ -307,4 +323,7 @@
     <string name="setting_import_calibration">Import Perfetto Calibration (.json)</string>
     <string name="setting_calibration_applied">Applied calibration: %1$s</string>
     <string name="settings_copy_diag">Copy Hardware &amp; Profile Summary</string>
+    <string name="running_channel">System running</string>
+    <string name="running_title">iOS is running</string>
+    <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
 </resources>

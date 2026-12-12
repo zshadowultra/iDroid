@@ -20,6 +20,8 @@ struct Plane {
   uint64_t width, height, offset, bytes_per_row, size;
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
+  bool has_base = false;
+  uint64_t base = 0;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
@@ -30,6 +32,9 @@ struct Props {
   uint8_t element_width, element_height;
   Plane planes[4];
 };
+
+// Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.
+bool layout(Props& p);
 
 // Creates the shared table (first process, before any fork).
 void init();
@@ -61,5 +66,9 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
+// Before this process writes the pixels of surface `id` without a lock of the client's (the
+// scaler's copy into it): the GPU reads them at its next use, and the seed changes as at a
+// writer's unlock.
+void cpu_writes(uint32_t id);
 
 }  // namespace idroid::iosurface

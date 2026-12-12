@@ -619,12 +619,15 @@ type Options struct {
 // installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
-	// The phone's build is GOOS=android, which "linux" does not match: NoPauth looks for
-	// both. Ldar is left as it was, so that this changes nothing on a phone with PAuth.
-	linux := runtime.GOOS == "linux" || runtime.GOOS == "android"
+	return hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+}
+
+func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
+	linux := goos == "linux" || goos == "android"
+	arm64 := goarch == "arm64"
 	return Options{
-		Ldar:    runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && !hostHWCap(hwcapLRCPC),
-		NoPauth: linux && runtime.GOARCH == "arm64" && !hostHWCap(hwcapPACA),
+		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
+		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
 	}
 }
 
@@ -822,7 +825,7 @@ func refreshWatchCachePatches(root string) error {
 	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
 }
 
-const macCachePatchVersion = "mac-1\n" // mac-1: libsystem_malloc xzone KERN_NO_SPACE fallback
+const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {
@@ -847,6 +850,9 @@ func refreshMacCachePatches(root string) error {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
+		return err
+	}
+	if err := repairMacOSData(root); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {

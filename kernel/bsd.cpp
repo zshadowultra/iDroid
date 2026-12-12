@@ -28,6 +28,7 @@
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "bsd_io.h"
+#include "aio.h"
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
@@ -194,7 +195,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
-  int lflags = d::open_flags_to_linux(dflags);
+  int lflags = d::open_flags_to_linux(dflags, host_path);
   if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
       d::is_macos_sealed_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
@@ -231,6 +232,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
@@ -1175,11 +1177,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_pread: case B_pread_nocancel: {
-      ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      return host(r);
+      return host(aio::pread_guest(static_cast<int>(a[0]), a[1], a[2], a[3]));
     }
+    case B_aio_read: return aio::submit(a[0], 1);
+    case B_aio_write: return aio::submit(a[0], 2);
+    case B_aio_fsync:
+      if (a[0] != 0x80) return Sys::fail(d::EINVAL_);  // Darwin O_SYNC
+      return aio::submit(a[1], 3);
+    case B_aio_error: return aio::error(a[0]);
+    case B_aio_return: return aio::result(a[0]);
+    case B_aio_cancel: return aio::cancel(static_cast<int>(a[0]), a[1]);
+    case B_aio_suspend: case B_aio_suspend_nocancel:
+      return aio::suspend(a[0], static_cast<int>(a[1]), a[2]);
     case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
     case B_pwritev: case B_pwritev_nocancel:
       return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
@@ -1224,6 +1233,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd) return Sys::fail(d::EBADF_);
+      aio::Closing closing(fd);
       if (fd >= 0) {
         kevent::fd_closed(fd);
         net_fd_closed(fd);
@@ -1265,7 +1275,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd) return Sys::fail(d::EBADF_);
-      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      aio::Closing closing(from != to && to >= 0 && fcntl(from, F_GETFD) >= 0 ? to : -1);
+      if (closing.fd >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
         lo = net_lo_closing(to);
@@ -1279,7 +1290,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
-      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      aio::Closing closing(to >= 0 && fcntl(from, F_GETFD) >= 0 ? to : -1);
+      if (closing.fd >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
         lo = net_lo_closing(to);
@@ -1682,37 +1694,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_sigsuspend: case B_sigsuspend_nocancel: {
-      // No guest signals are delivered yet: the thread waits for good (dispatch_main).
-      static uint32_t never = 0;
-      while (true) syscall(SYS_futex, &never, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+      int err = guest_sigsuspend(c.th, static_cast<uint32_t>(a[0]));
+      return err ? Sys::fail(err) : Sys::ok();
     }
     case B_sigaction: {
-      // Guest handler delivery is not implemented yet, but propagate SIG_DFL/SIG_IGN on
-      // signals whose disposition directly controls Linux kernel behavior (pipes and tty job control).
-      int dsig = static_cast<int>(a[0]);
-      int lsig = proc::darwin_signal_to_linux(dsig);
-      bool sync_host = (lsig == SIGPIPE || lsig == SIGTTOU || lsig == SIGTTIN || lsig == SIGTSTP);
-      if (a[2]) {
-        memset(gp<uint8_t>(a[2]), 0, 16);
-        if (sync_host) {
-          struct sigaction old_sa{};
-          if (sigaction(lsig, nullptr, &old_sa) == 0 && old_sa.sa_handler == SIG_IGN) {
-            uint64_t ign = 1;
-            memcpy(gp<uint8_t>(a[2]), &ign, 8);
-          }
-        }
-      }
-      if (sync_host && a[1]) {
-        uint64_t h = 0;
-        memcpy(&h, gp<uint8_t>(a[1]), 8);
-        if (h == 0 || h == 1) signal(lsig, h == 1 ? SIG_IGN : SIG_DFL);
-      }
-      return Sys::ok();
+      int err = guest_sigaction(static_cast<int>(a[0]), a[1], a[2]);
+      return err ? Sys::fail(err) : Sys::ok();
     }
-    case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
+    case B_sigprocmask: case B___pthread_sigmask: {
+      int err = guest_sigprocmask(c.th, static_cast<int>(a[0]), a[1], a[2]);
+      return err ? Sys::fail(err) : Sys::ok();
+    }
+    case B_sigaltstack: {
+      int err = guest_sigaltstack(c.th, a[0], a[1]);
+      return err ? Sys::fail(err) : Sys::ok();
+    }
     case B___sigwait:
-      // Guest signal delivery is not there yet; record nothing, succeed.
-      if ((n == B_sigprocmask || n == B___pthread_sigmask) && a[2]) memset(gp<uint8_t>(a[2]), 0, 4);
       return Sys::ok();
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:
@@ -1853,6 +1850,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       threads::g_reg.thread_start = a[0];
       threads::g_reg.wqthread = a[1];
       threads::g_reg.pthread_size = a[2];
+      threads::g_reg.dispatch_queue_offset = a[5];
       if (a[3] && a[4] >= 56) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);

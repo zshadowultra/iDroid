@@ -14,10 +14,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1012,17 +1014,28 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return Sys::ok();
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
+  const int darwin_level = level, darwin_opt = opt;
   bool nosigpipe = false;
   bool nread = false;
   bool is_timeval = false;
-  if (level == 0xffff) {
+  bool linger_ticks = false;  // SO_LINGER: Darwin counts the linger time in ticks (1/100 s)
+  int queue_ioctl = 0;        // SO_NREAD / SO_NWRITE: answered from FIONREAD / SIOCOUTQ
+  // Darwin options with no Linux counterpart that only tune or label the connection
+  // (traffic class, interface binding, connection timeouts, ECN, Fast Open): set succeeds,
+  // get reads 0. Failing them makes some clients give up on the socket.
+  bool advisory = false;
+  bool known = true;  // cleared by the cases below that name no option this file knows
+  if (out_if) {
+  } else if (level == 0xffff) {
     level = SOL_SOCKET;
     switch (opt) {
       case 4: opt = SO_REUSEADDR; break;
       case 8: opt = SO_KEEPALIVE; break;
+      case 0x10: opt = SO_DONTROUTE; break;
       case 0x20: opt = SO_BROADCAST; break;
       case 0x80:
       case 0x1080: opt = SO_LINGER; break;
+      case 0x100: opt = SO_OOBINLINE; break;
       case 0x200: opt = SO_REUSEPORT; break;
       case 0x1001: opt = SO_SNDBUF; break;
       case 0x1002: opt = SO_RCVBUF; break;
@@ -1043,7 +1056,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         nosigpipe = true;
         break;
       case 0x0001:  // SO_DEBUG
-      case 0x0010:  // SO_DONTROUTE
       case 0x0400:  // SO_TIMESTAMP
       case 0x0800:  // SO_TIMESTAMP_MONOTONIC
       case 0x1003:  // SO_SNDLOWAT
@@ -1169,6 +1181,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     ILOG(kMissing, "%s fd %d level %#x opt %#x", get ? "getsockopt" : "setsockopt", fd, raw_level, raw_opt);
     return Sys::fail(d::ENOPROTOOPT_);
   }
+  if (advisory) {
+    if (get) {
+      if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<socklen_t>(a[4]);
+      uint32_t n = std::min<uint32_t>(*len, 4096u);
+      if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+      if (n) memset(gp<void>(a[3]), 0, n);
+      *len = std::min<socklen_t>(*len, sizeof(int));
+    }
+    return Sys::ok();
+  }
+  if (queue_ioctl) {
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int) || !vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EINVAL_);
+    int value = 0;
+    if (ioctl(fd, queue_ioctl, &value) != 0) return Sys::fail(d::err(errno));
+    *gp<int>(a[3]) = value;
+    *len = sizeof(int);
+    return Sys::ok();
+  }
+  if (linger_ticks && !get && a[4] >= sizeof(linger) && vm::range_in_guest(a[3], sizeof(linger))) {
+    linger l;
+    memcpy(&l, gp<void>(a[3]), sizeof l);
+    if (l.l_linger > 0) l.l_linger = (l.l_linger + 99) / 100;
+    return host(setsockopt(fd, level, opt, &l, sizeof l));
+  }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
   static_assert(sizeof(DarwinTimeval) == 16);
@@ -1242,11 +1281,32 @@ bool probe_host_ipv4(uint32_t* addr_be) {
     else
       *addr_be = 0;
   }
+  int e = errno;
   close(fd);
+  errno = e;
   return ok;
 }
 
 bool ipv4_route() { return probe_host_ipv4(nullptr); }
+// Whether Network.framework's paths are satisfied. A route lookup that fails once (Android
+// moving the default network between Wi-Fi and mobile data, a netd rule update) would mark
+// every path unsatisfied, and Safari shows "not connected to the Internet" for a page it
+// was loading. A route seen in the last 15 seconds still counts; past that the network is
+// down.
+bool network_up() {
+  static std::atomic<int64_t> last_up{INT64_MIN / 2};
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t now = ts.tv_sec;
+  if (ipv4_route()) {
+    last_up.store(now, std::memory_order_relaxed);
+    return true;
+  }
+  int e = errno;
+  bool recent = now - last_up.load(std::memory_order_relaxed) < 15;
+  ILOG(kMissing, "necp: no IPv4 route (%s)%s", strerror(e), recent ? ", seen recently: still up" : "");
+  return recent;
+}
 
 Sys necp_action(const uint64_t* a) {
   if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
@@ -1283,7 +1343,7 @@ Sys necp_action(const uint64_t* a) {
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
+      bool up = network_up();
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
@@ -1760,6 +1820,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
+      return true;
+    }
+    case B_recvmsg_x: case B_sendmsg_x: {
+      // Batches of datagrams (Network.framework's UDP: QUIC, DNS). struct msghdr_x is
+      // Darwin's msghdr and then size_t msg_datalen: one message at a time through
+      // socket_message, the ones after the first without waiting, as XNU does.
+      constexpr uint64_t kSize = 56;
+      bool receive = n == B_recvmsg_x;
+      uint64_t count = std::min<uint64_t>(a[2], 256);
+      if (!count || !vm::range_in_guest(a[1], count * kSize)) {
+        *out = Sys::fail(count ? d::EFAULT_ : d::EINVAL_);
+        return true;
+      }
+      int flags = message_flags(a[3]);
+      uint64_t done = 0;
+      for (; done < count; ++done) {
+        uint64_t m = a[1] + done * kSize;
+        Sys r = socket_message(fd, m, done ? flags | MSG_DONTWAIT : flags, receive);
+        if (r.err) {
+          if (!done) *out = r;
+          break;
+        }
+        *gp<uint64_t>(m + 48) = r.v0;
+      }
+      if (done) *out = Sys::ok(done);
       return true;
     }
     case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
