@@ -96,6 +96,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // THREAD_EXTENDED_INFO and THREAD_SCHED_TIMESHARE_INFO into `out` (room for `*count`
 // words); `*count` becomes the words written. KERN_* results.
 int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
+void thread_basic_info_port(uint32_t port, int32_t* out);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 
