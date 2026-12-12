@@ -63,6 +63,8 @@ if [ -x "$CXX" ]; then
     tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -ldl -o build/host/framehinttest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
@@ -120,6 +122,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -o build/host/framehinttest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
@@ -163,5 +169,6 @@ adb shell /data/local/tmp/idroid/iokittest
 adb shell /data/local/tmp/idroid/exctest
 adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/framehinttest
+adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/locktest
 adb shell /data/local/tmp/idroid/iosurfacetest
