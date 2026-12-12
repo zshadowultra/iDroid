@@ -364,10 +364,12 @@ namespace {
 // as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
 // the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
 // A pid not in the table reads as no process: length 0.
-// The guest's interfaces, as `getifaddrs()` asks for them: NET_RT_IFLIST's records (RTM_IFINFO with
-// the link address, then RTM_NEWADDR per address). The guest's sockets are the host's, so one
-// interface stands for the host's network, and its address is a LAN one the guest can reach; without
-// this list mDNSResponder reads "no interfaces" and answers every name NXDOMAIN (#210).
+// The guest's interfaces, as `getifaddrs()` asks for them: one NET_RT_IFLIST record, an RTM_IFINFO
+// with the link address of en0, and no RTM_NEWADDR - the address records stop launchd (#610), so
+// getifaddrs here answers the AF_LINK side alone and the guest's IPv4 addresses come with #210's
+// resolver work. The guest's sockets are the host's, so one interface stands for the host's
+// network; without the record mDNSResponder reads "no interfaces" and answers every name NXDOMAIN
+// (#210).
 Sys if_list(uint64_t oldp, uint64_t oldlenp) {
   // The sizes the Darwin structures have on 64-bit (if_msghdr 112 with its if_data, sockaddr_dl
   // 20) and the record numbers.
