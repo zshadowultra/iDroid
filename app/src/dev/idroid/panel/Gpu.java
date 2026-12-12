@@ -186,7 +186,7 @@ final class Gpu {
                         Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                                 + (small ? ", for the apps alone" : "") + ")");
                         remember(c, home, turnip);
-                        List<String> o = options(c, cfg);
+                        List<String> o = options(c, home, cfg);
                         if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                         return o;
                     }
@@ -446,7 +446,7 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, DeviceProfile.Config cfg) {
+    private static List<String> options(Context c, File home, DeviceProfile.Config cfg) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
         // cameracaptured is off the GPU only with no ISP provider: with one, its Metal

@@ -276,13 +276,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onConnection(link, false);
     }
 
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        int hz = requestedHz;
-        if (hz > 0) onRefreshRate(hz);
-    }
-
     void setUiListener(UiListener listener) {
         this.uiListener = listener;
         notifyUiVisibility();
@@ -565,7 +558,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             DisplayLink.alpha(this, failed ? 0 : alpha);
             refreshControls();
         }
-        DisplayLink.alpha(alpha);
         notifyUiVisibility();
     }
 

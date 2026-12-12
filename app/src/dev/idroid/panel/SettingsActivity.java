@@ -54,6 +54,7 @@ public final class SettingsActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
+    private static final int TEXT_PRIMARY = 0xFFF5F5F7, TEXT_SECONDARY = 0xFF9EA6A0;
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
 
@@ -736,7 +737,7 @@ public final class SettingsActivity extends Activity {
         flClrLp.topMargin = dp(8);
         fastCard.addView(flClearBtn, flClrLp);
         updateFastLaunchViews(flMetrics);
-        content.addView(fastCard);
+        body.addView(fastCard);
 
         // 3. Graphics, Liquid Glass & Shader Replacement
         LinearLayout gpuCard = card(getString(R.string.settings_gpu_header));
