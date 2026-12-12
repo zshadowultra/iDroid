@@ -27,7 +27,7 @@ import android.widget.Toast;
 
 /** Guest actions shared by the settings entry and the optional panel button. */
 final class GuestQuickActions {
-    static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
+    static final String ACTION = "dev.adroid.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
     private final Ui ui;
     private final SharedPreferences prefs;
