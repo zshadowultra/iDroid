@@ -55,15 +55,6 @@ void init_panel_power() {
 }
 
 namespace {
-std::atomic<bool>* g_panel_on;
-}
-
-void init_panel_power() {
-  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
-  g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
-}
-
-namespace {
 
 // Whether this process has met `key` before: for a diagnostic that says the same thing each
 // time it is asked. (No lock: a fork may come at any moment. With no room left: no.)
