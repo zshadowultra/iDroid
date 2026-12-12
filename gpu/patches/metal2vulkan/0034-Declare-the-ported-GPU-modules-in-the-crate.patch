@@ -12,13 +12,15 @@ content into the patch-series layout. The overlap with upstream's series
 was checked against the series patch texts only (no work sources in this
 sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ crates/metal2vulkan-runtime/src/lib.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000 100644
+index cc2e03c2d1bd84b81f4189fa952cc326f228bd33..c0b19475d039806a7e18729e7a55c13c5b80d8b1 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
-@@ -27,7 +27,11 @@ mod d3d11;
- mod depth_stencil;
+@@ -28,6 +28,10 @@ mod depth_stencil;
  mod device;
  mod dgc;
  mod driver_guard;

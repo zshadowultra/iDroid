@@ -30,14 +30,14 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  7 files changed, 128 insertions(+), 20 deletions(-)
 
 diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
-index 3ce0f37c60ca401a25f5a4060026ee851fe674f2..68b9a9a214dddbff9690ac5a3587b58914801d18 100644
+index 1dccd331a0af8185091729ee859f8879d190be0a..68b9a9a214dddbff9690ac5a3587b58914801d18 100644
 --- a/crates/metal2vulkan-validation/runtime-sources.sha256
 +++ b/crates/metal2vulkan-validation/runtime-sources.sha256
 @@ -1 +1 @@
 -6f69079a4a049d70a50fdea3b4de53e77a1e30a4389861c54af7ae18f46316dc
 +694f13a872e3f1c341759724eeed83d8290ebcf175226d15eae9ce6ad252bbaf
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 5269245cf2d8f44cc3795fb87933964fd00ce529..700be4b46ac845b831db80439e59918e6d8e2bef 100644
+index d39f5f8c008b5b2cc339fe76f530d18764c5fb7b..8631f548b7ea959e0d6e64d4f492eb4b71a266ef 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -49,7 +49,7 @@ index 5269245cf2d8f44cc3795fb87933964fd00ce529..700be4b46ac845b831db80439e59918e
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 625;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 626;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
@@ -59,7 +59,7 @@ index 5269245cf2d8f44cc3795fb87933964fd00ce529..700be4b46ac845b831db80439e59918e
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
-index e37456c7f49e0433ad46ecb2e226365716e09340..bf5b64f9b83f713688e6e7b3b790fa0dabfdca6a 100644
+index ed5689358ebf73b4d466f993cf4363b14bcbf759..b5df6cb595b5457e84af2bed0aaf70c3514c0dd3 100644
 --- a/crates/metal2vulkan/src/metal/format/mod.rs
 +++ b/crates/metal2vulkan/src/metal/format/mod.rs
 @@ -194,6 +194,14 @@ pub enum FormatEmulation {
@@ -166,7 +166,7 @@ index e37456c7f49e0433ad46ecb2e226365716e09340..bf5b64f9b83f713688e6e7b3b790fa0d
          formats_named_not_held!() => return None,
          // Nothing reads one (`copies_only`).
          formats_held_for_copies!() => return None,
-@@ -2957,11 +2982,15 @@ fn held_storage_choice(
+@@ -2960,11 +2985,15 @@ fn held_storage_choice(
      // into: Metal drops a write-only slot's writes to a 4:2:0 or 4:2:2 format
      // ([`writes_dropped`]); the 4:4:4 formats' writes, which Metal stores into both planes, and a
      // slot that reads and writes any of them, are not modelled.

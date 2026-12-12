@@ -1,5 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: iDroid Performance Engine <dev@idroid.dev>
-Subject: [PATCH 3/5] metal2vulkan-runtime: reflection-typed immutable dummy null-descriptor pool
+Date: Sat, 12 Dec 2026 10:12:23 +0000
+Subject: [PATCH] metal2vulkan-runtime: reflection-typed immutable dummy
+ null-descriptor pool
 
 SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
@@ -11,9 +14,8 @@ combinations ({1D, 2D, 2DArray, 3D, Cube, CubeArray} x {Float/UNORM,
 SINT, UINT}) plus a 64 KiB read-only zeroed buffer, mirroring
 larpcity/larp PR #819. Safely unblocks Mali-G925, Mali-G615, and
 Mali-G610 lacking VK_EXT_robustness2::nullDescriptor.
-
 ---
- crates/metal2vulkan-runtime/src/typed_null_pool.rs | 124 +++++++++++++++++++++
+ .../src/typed_null_pool.rs                    | 124 ++++++++++++++++++
  1 file changed, 124 insertions(+)
  create mode 100644 crates/metal2vulkan-runtime/src/typed_null_pool.rs
 

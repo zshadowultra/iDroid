@@ -12,6 +12,10 @@ content into the patch-series layout. The overlap with upstream's series
 was checked against the series patch texts only (no work sources in this
 sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ .../src/shader_replace.rs                     | 147 ++++++++++++++++++
+ 1 file changed, 147 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/shader_replace.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/shader_replace.rs b/crates/metal2vulkan-runtime/src/shader_replace.rs
 new file mode 100644

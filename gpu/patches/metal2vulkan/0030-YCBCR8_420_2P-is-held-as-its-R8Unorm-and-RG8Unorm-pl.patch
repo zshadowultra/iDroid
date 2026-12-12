@@ -30,7 +30,7 @@ index 68b9a9a214dddbff9690ac5a3587b58914801d18..0f38fda92de7c5e1786aac283336474d
 -694f13a872e3f1c341759724eeed83d8290ebcf175226d15eae9ce6ad252bbaf
 +ba91ccd524ba5d8266535a2aa101022eaaa89281409301227b6ae8b869f3db2f
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 700be4b46ac845b831db80439e59918e6d8e2bef..069eb0cfd69f6c8ad01d58c6b4bf7003dc6e6b37 100644
+index 8631f548b7ea959e0d6e64d4f492eb4b71a266ef..07e925ee529b7a55ed7fcd973645fa1778723253 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -42,7 +42,7 @@ index 700be4b46ac845b831db80439e59918e6d8e2bef..069eb0cfd69f6c8ad01d58c6b4bf7003
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 625;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 626;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
@@ -52,7 +52,7 @@ index 700be4b46ac845b831db80439e59918e6d8e2bef..069eb0cfd69f6c8ad01d58c6b4bf7003
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
-index 134bf8b2ac9dc5b474f9fe5f5592740b6f73bdd8..fa18a556314b442634e055e9083b69ed1deaa4c9 100644
+index 0947e1c07a7e81bab5086f741e08b317dee1c9f2..e9368916fdc2c915d33a17809ed8bbdc1f589522 100644
 --- a/crates/metal2vulkan/src/lower/texture/planes.rs
 +++ b/crates/metal2vulkan/src/lower/texture/planes.rs
 @@ -1,5 +1,5 @@
@@ -62,7 +62,7 @@ index 134bf8b2ac9dc5b474f9fe5f5592740b6f73bdd8..fa18a556314b442634e055e9083b69ed
  //! a texture, its texels read from its two planes as Metal reads them. And `RGB10A8_2P_XR10`, whose
  //! own image is its color plane and whose second plane (`metal::format::second_plane`, an
  //! `R8Unorm` image read with its byte in every lane) its alpha: at the same sites a texel's alpha
-@@ -1595,8 +1595,9 @@ mod tests {
+@@ -1617,8 +1617,9 @@ mod tests {
  
      /// The two-plane formats whose handles carry shape bits: those held as their planes and those
      /// the next to be held, by raw value.
@@ -73,7 +73,7 @@ index 134bf8b2ac9dc5b474f9fe5f5592740b6f73bdd8..fa18a556314b442634e055e9083b69ed
          (PixelFormat::RGB84202P, 1 << 19 | 1 << 22),
          (
              PixelFormat::RGB84442P,
-@@ -1620,6 +1621,7 @@ mod tests {
+@@ -1642,6 +1643,7 @@ mod tests {
              handle_kind(&f).1 | HANDLE_FULL_RANGE | 5
          };
          assert_eq!(vector(PixelFormat::YCBCR104202P), 0x3001_0005);

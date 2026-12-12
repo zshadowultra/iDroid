@@ -1,5 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: iDroid Performance Engine <dev@idroid.dev>
-Subject: [PATCH 4/5] metal2vulkan-runtime: Three-Pool AFBC TBDR allocation, Qualcomm FlexRender guard, and adaptive Liquid Glass scaling
+Date: Sat, 12 Dec 2026 10:12:23 +0000
+Subject: [PATCH] metal2vulkan-runtime: Three-Pool AFBC TBDR allocation,
+ Qualcomm FlexRender guard, and adaptive Liquid Glass scaling
 
 SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
@@ -13,10 +16,9 @@ Implements the Three-Pool TBDR image allocation policy:
 - Pool C (true compute storage targets): isolated non-AFBC pool.
 Gates LOAD_OP_DONT_CARE strictly behind `!is_qualcomm_proprietary` so
 stock Adreno retains zero-clear FlexRender speckle protection.
-
 ---
- crates/metal2vulkan-runtime/src/tbdr_pools.rs | 112 ++++++++++++++++++++++++++
- 1 file changed, 112 insertions(+)
+ crates/metal2vulkan-runtime/src/tbdr_pools.rs | 114 ++++++++++++++++++
+ 1 file changed, 114 insertions(+)
  create mode 100644 crates/metal2vulkan-runtime/src/tbdr_pools.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/tbdr_pools.rs b/crates/metal2vulkan-runtime/src/tbdr_pools.rs

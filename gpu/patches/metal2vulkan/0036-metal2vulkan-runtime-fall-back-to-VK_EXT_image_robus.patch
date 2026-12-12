@@ -1,5 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: iDroid Performance Engine <dev@idroid.dev>
-Subject: [PATCH 2/5] metal2vulkan-runtime: fall back to VK_EXT_image_robustness when robustImageAccess2 is false
+Date: Sat, 12 Dec 2026 10:12:23 +0000
+Subject: [PATCH] metal2vulkan-runtime: fall back to VK_EXT_image_robustness
+ when robustImageAccess2 is false
 
 SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
@@ -9,10 +12,9 @@ advertises VK_EXT_robustness2 with robustImageAccess2=VK_FALSE while
 exposing VK_EXT_image_robustness (robustImageAccess=VK_TRUE). Querying
 robustImageAccess as fallback avoids emitting software bounds-checking
 polyfills that trigger a null-pointer SIGSEGV inside Mali's shader compiler.
-
 ---
- crates/metal2vulkan-runtime/src/robust_image_fallback.rs | 52 ++++++++++++++++++++++
- 1 file changed, 52 insertions(+)
+ .../src/robust_image_fallback.rs              | 54 +++++++++++++++++++
+ 1 file changed, 54 insertions(+)
  create mode 100644 crates/metal2vulkan-runtime/src/robust_image_fallback.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/robust_image_fallback.rs b/crates/metal2vulkan-runtime/src/robust_image_fallback.rs

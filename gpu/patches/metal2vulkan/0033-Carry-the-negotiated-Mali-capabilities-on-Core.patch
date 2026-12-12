@@ -14,15 +14,15 @@ content into the patch-series layout. The overlap with upstream's series
 was checked against the series patch texts only (no work sources in this
 sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ crates/metal2vulkan-runtime/src/device.rs | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000 100644
+index dac4e5495acae5c1ab57e408284c4cc4910aef2b..bcf81e27d5dbfc5a10a783555e0e32e3ad9c5684 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -269,9 +269,13 @@ pub(crate) struct Core {
-     /// Whether the driver's `vkCmdFillBuffer` writes nothing for some ranges
-     /// ([`Core::fill_skips`]).
-     fill_skips: bool,
+@@ -272,6 +272,10 @@ pub(crate) struct Core {
      /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
      /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
      pub(crate) adreno_two_subpasses: bool,
@@ -33,7 +33,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -981,6 +981,11 @@ impl Device {
+@@ -981,6 +985,11 @@ impl Device {
          imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
              && coherence.is_some()
              && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
@@ -45,8 +45,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -1003,7 +1008,9 @@ impl Device {
-             device_local,
+@@ -1020,6 +1029,8 @@ impl Device {
              unified_memory,
              fill_skips,
              adreno_two_subpasses: fill_skips,
@@ -55,11 +54,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
              counters,
              ticks,
              calibrated,
-@@ -2044,7 +2051,17 @@ impl Core {
-     pub(crate) fn fill_skips(&self) -> bool {
+@@ -2088,6 +2099,16 @@ impl Core {
          self.fill_skips
      }
-+
+ 
 +    /// Negotiated optional Vulkan capabilities for mobile TBDR drivers (Arm Mali-G610 Valhall).
 +    pub(crate) fn optional_caps(&self) -> crate::mali_compat::OptionalCaps {
 +        self.optional_caps
@@ -69,7 +67,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +    pub(crate) fn attachment_read_mode(&self) -> crate::mali_compat::AttachmentReadMode {
 +        self.attachment_read_mode
 +    }
- 
++
      /// A block of `class` for `len` bytes ([`Pool::take`]).
      ///
      /// Err: what [`Pool::take`] returns; [`Limit::BlockLen`](crate::Limit::BlockLen) past the

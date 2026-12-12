@@ -1011,7 +1011,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..88e862d7c883b81875d712f5ef45162b
      // `nullDescriptor`, and each sampler is the device's.
      unsafe { device.update_descriptor_sets(&writes, &[]) };
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 960f43237aa562f3be45a6e57be98710b65f6eaf..1e78f9372346e1a89afe8a5fe5e8ec930fca2df0 100644
+index ed3763756774586977dcf59707417eee75776c2f..dac4e5495acae5c1ab57e408284c4cc4910aef2b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -724,10 +724,12 @@ impl Device {
@@ -1028,7 +1028,7 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..1e78f9372346e1a89afe8a5fe5e8ec93
          if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
              features = features.push_next(&mut maximal_reconvergence);
          }
-@@ -1833,7 +1835,11 @@ unsafe fn objects(
+@@ -1845,7 +1847,11 @@ unsafe fn objects(
      // SAFETY: the device is live.
      let made = unsafe { Done::new(device) }.and_then(|mut done| {
          // SAFETY: the device is live, with the floor's features.
@@ -1888,7 +1888,7 @@ index b4afd9d3fdad82abccdfdfd92dff45ebd03fc8a5..4a64a52976f719a83cd89596606dc452
        }
      },
 diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
-index 3ce0f37c60ca401a25f5a4060026ee851fe674f2..1dccd331a0af8185091729ee859f8879d190be0a 100644
+index 6e2357824bd091613709ca5f0ea19196391a720d..1dccd331a0af8185091729ee859f8879d190be0a 100644
 --- a/crates/metal2vulkan-validation/runtime-sources.sha256
 +++ b/crates/metal2vulkan-validation/runtime-sources.sha256
 @@ -1 +1 @@
@@ -1920,7 +1920,7 @@ index 0864216c90ffb7a58d72e19839d86f0443a36268..f1e72695bc4912388f305a0ef775a1ae
          Imageblock, FunctionTableDirectory, TileMemory, FunctionTableSnapshot,
      }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 5269245cf2d8f44cc3795fb87933964fd00ce529..d39f5f8c008b5b2cc339fe76f530d18764c5fb7b 100644
+index 4c8a4284c43f0666c1702e7e1ab4f91290c1104e..d39f5f8c008b5b2cc339fe76f530d18764c5fb7b 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -1932,7 +1932,7 @@ index 5269245cf2d8f44cc3795fb87933964fd00ce529..d39f5f8c008b5b2cc339fe76f530d187
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2426;
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2428;
  /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
  /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
  /// bumps it says what changed; this comment keeps no history.

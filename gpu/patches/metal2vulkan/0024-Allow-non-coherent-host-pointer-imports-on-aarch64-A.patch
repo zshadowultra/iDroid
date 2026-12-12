@@ -1070,7 +1070,7 @@ index 2d50ea55b1311ece1333fd9ede7c3210826088b5..3921917a2956d3bcbf128536e7e2bc24
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 0aafd357736cd34855eaae638bd9ffc03252315c..5fff49f08ed2c31572d25e6cdbb7b58ef9aeb7c6 100644
+index df43035c013f220fcd65efcef81ed03b147cf8d3..4290de54eae6cc3b51e56a0449299e6eaea4f1a3 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2660,6 +2660,14 @@ impl Device {

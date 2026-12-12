@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: zahadowultra <88608810+zshadowultra@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:30:00 +0530
-Subject: [PATCH] Persist the SPIR-V translation and pipeline caches across runs
+Subject: [PATCH] Persist the SPIR-V translation and pipeline caches across
+ runs
 
 A decoupled content-addressed SPIR-V translation cache and
 crash-safe incremental VkPipelineCache persistence, so compiled
@@ -12,6 +13,10 @@ content into the patch-series layout. The overlap with upstream's series
 was checked against the series patch texts only (no work sources in this
 sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ .../src/pipeline_cache_persist.rs             | 168 ++++++++++++++++++
+ 1 file changed, 168 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs b/crates/metal2vulkan-runtime/src/pipeline_cache_persist.rs
 new file mode 100644

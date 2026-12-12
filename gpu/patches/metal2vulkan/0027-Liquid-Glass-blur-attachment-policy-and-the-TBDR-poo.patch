@@ -14,6 +14,10 @@ content into the patch-series layout. The overlap with upstream's series
 was checked against the series patch texts only (no work sources in this
 sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ .../metal2vulkan-runtime/src/liquid_glass.rs  | 135 ++++++++++++++++++
+ 1 file changed, 135 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/liquid_glass.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/liquid_glass.rs b/crates/metal2vulkan-runtime/src/liquid_glass.rs
 new file mode 100644
