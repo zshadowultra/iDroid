@@ -3,6 +3,7 @@
     package="dev.idroid.panel">
     <!-- No versionCode, versionName, or uses-sdk here: configured in app/build.gradle.kts and scripts/build-apk.sh. -->
 
+
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
