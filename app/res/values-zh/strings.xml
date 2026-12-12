@@ -305,4 +305,7 @@
     <string name="setting_import_calibration">导入 Perfetto 校准配置（.json）</string>
     <string name="setting_calibration_applied">已应用校准配置：%1$s</string>
     <string name="settings_copy_diag">复制硬件与配置摘要</string>
+    <string name="running_channel">系统运行中</string>
+    <string name="running_title">iOS 正在运行</string>
+    <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
 </resources>

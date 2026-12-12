@@ -308,4 +308,7 @@
     <string name="setting_import_calibration">Import Perfetto Calibration (.json)</string>
     <string name="setting_calibration_applied">Applied calibration: %1$s</string>
     <string name="settings_copy_diag">Copy Hardware &amp; Profile Summary</string>
+    <string name="running_channel">System running</string>
+    <string name="running_title">iOS is running</string>
+    <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
 </resources>
