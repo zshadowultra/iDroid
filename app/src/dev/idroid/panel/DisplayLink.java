@@ -2,7 +2,9 @@
 
 package dev.idroid.panel;
 
+import android.os.Build;
 import android.view.Surface;
+import android.view.SurfaceControl;
 
 /**
  * The panel's pictures with no copy (app/jni/display.c, kernel/display_link.h): the buffers the
@@ -32,7 +34,10 @@ final class DisplayLink {
         if (!LOADED || (surface == null && owner != view)) return;
         owner = surface == null ? null : view;
         try {
-            setSurface(surface);
+            // The canvas buffer can still be cropped to the cover screen after unfolding.
+            // Parent the GPU layer to the view alongside the canvas, not inside that crop.
+            SurfaceControl parent = surface != null && Build.VERSION.SDK_INT >= 34 ? view.getSurfaceControl() : null;
+            setSurface(surface, parent != null && parent.isValid() ? parent : null);
         } catch (UnsatisfiedLinkError ignored) { }
     }
 
@@ -119,7 +124,7 @@ final class DisplayLink {
         }
     }
 
-    private static native void setSurface(Surface surface);
+    private static native void setSurface(Surface surface, SurfaceControl parent);
 
     private static native void setFrameRate(float hz);
 
