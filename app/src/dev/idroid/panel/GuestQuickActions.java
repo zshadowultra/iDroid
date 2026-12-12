@@ -26,7 +26,7 @@ import android.widget.Toast;
 
 /** Guest actions shared by a settings entry and any future panel menu. */
 final class GuestQuickActions {
-    static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
+    static final String ACTION = "dev.adroid.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
     private Dialog dialog;
     private boolean restarting;

@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.idroid.panel"
+    namespace = "dev.adroid"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "dev.idroid.panel"
+        applicationId = "dev.adroid"
         minSdk = 26
         targetSdk = 33
         versionCode = 1
