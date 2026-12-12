@@ -18,6 +18,7 @@
 #include "gpu.h"
 #include "log.h"
 #include "path.h"
+#include "profile.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -32,11 +33,11 @@ struct CacheMapping { uint64_t addr, size, file_off; uint32_t max_prot, init_pro
 
 // Pre-parsed shared cache layout captured during the first full map_shared_cache() and
 // inherited across fork(). Read-only/RX subcache segments + the read-only dynamic region
-// stay mapped across exec_image(); only the writable segments (3 .dylddata files on iOS
-// 27) are remapped fresh per process.
+// + resident standalone /usr/lib/dyld RO/RX + trampoline stay mapped across exec_image();
+// only the writable segments are remapped fresh per process.
 constexpr int kMaxWrFiles = 64;
 constexpr int kMaxWrMaps = 256;
-constexpr int kMaxRoRanges = 256;
+constexpr int kMaxRoRanges = 288;
 
 struct WrMap {
   uint64_t addr, size, file_off;
@@ -53,6 +54,108 @@ vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
 bool g_cache_overflow = false;
+
+// Resident standalone /usr/lib/dyld tracking (kept mapped across fork/exec).
+struct DyldWrSeg {
+  uint64_t vmaddr, vmsize, fileoff, filesize;
+  uint32_t initprot;
+};
+
+struct ResidentDyld {
+  bool ready = false;
+  char guest_path[128] = {};
+  char host_path[path::kMax] = {};
+  Image image{};
+  uint64_t total_lo = 0;
+  uint64_t total_hi = 0;
+  DyldWrSeg wr_segs[16] = {};
+  int nwr_segs = 0;
+};
+
+ResidentDyld g_resident_dyld;
+
+// Persistent Mach-O patch-offset sidecar cache ("IDTP0001").
+char g_patch_cache_dir[path::kMax] = {};
+
+constexpr char kSidecarMagic[8] = {'I', 'D', 'T', 'P', '0', '0', '0', '1'};
+constexpr uint32_t kSidecarVersion = 1;
+constexpr uint32_t kMaxSidecarEntries = 65536;
+
+struct PatchSidecarHeader {
+  char magic[8];
+  uint32_t version;
+  uint32_t count;
+  uint64_t dev;
+  uint64_t ino;
+  uint64_t file_size;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  uint64_t file_off;
+  uint64_t region_len;
+  uint64_t checksum;
+};
+
+uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t seed = 0xcbf29ce484222325ull) {
+  uint64_t h = seed;
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    h ^= p[i];
+    h *= 0x100000001b3ull;
+  }
+  return h;
+}
+
+uint64_t sidecar_checksum(const PatchSidecarHeader& hdr, const uint32_t* offsets) {
+  PatchSidecarHeader copy = hdr;
+  copy.checksum = 0;
+  uint64_t h = fnv1a_bytes(&copy, sizeof copy);
+  if (hdr.count > 0 && offsets) {
+    h = fnv1a_bytes(offsets, static_cast<size_t>(hdr.count) * sizeof(uint32_t), h);
+  }
+  return h;
+}
+
+bool sidecar_path_for(const struct stat& st, uint64_t file_off, uint64_t region_len,
+                      char* out, size_t cap) {
+  if (!g_patch_cache_dir[0]) return false;
+  uint64_t key_words[4] = {
+      static_cast<uint64_t>(st.st_ino),
+      static_cast<uint64_t>(st.st_size),
+      file_off,
+      region_len,
+  };
+  uint64_t h = fnv1a_bytes(key_words, sizeof key_words);
+  int n = snprintf(out, cap, "%s/%016llx.tpc", g_patch_cache_dir,
+                   static_cast<unsigned long long>(h));
+  return n > 0 && static_cast<size_t>(n) < cap;
+}
+
+void merge_ro_ranges_and_register() {
+  if (g_cache_overflow || g_nro_ranges <= 0) return;
+  std::sort(g_ro_ranges, g_ro_ranges + g_nro_ranges,
+            [](const vm::Range& a, const vm::Range& b) { return a.lo < b.lo; });
+  int merged = 0;
+  for (int i = 0; i < g_nro_ranges; ++i) {
+    if (merged > 0 && g_ro_ranges[i].lo <= g_ro_ranges[merged - 1].hi) {
+      if (g_ro_ranges[i].hi > g_ro_ranges[merged - 1].hi)
+        g_ro_ranges[merged - 1].hi = g_ro_ranges[i].hi;
+    } else {
+      g_ro_ranges[merged++] = g_ro_ranges[i];
+    }
+  }
+  g_nro_ranges = merged;
+  bool overlap = false;
+  for (int m = 0; m < g_nwr_maps && !overlap; ++m) {
+    uint64_t mlo = g_wr_maps[m].addr, mhi = mlo + vm::round_up(g_wr_maps[m].size);
+    for (int r = 0; r < g_nro_ranges; ++r) {
+      if (mlo < g_ro_ranges[r].hi && g_ro_ranges[r].lo < mhi) { overlap = true; break; }
+    }
+  }
+  if (!overlap) {
+    vm::set_ro_cache_ranges(g_ro_ranges, g_nro_ranges);
+    g_cache_ready = true;
+  }
+}
 
 template <typename T>
 T rd(const uint8_t* p) {
@@ -201,7 +304,9 @@ void restore_metal_compositor() {
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
 constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
+constexpr uint32_t kMrsTpidrroEl0 = 0xD53BD060u;     // mrs xN, tpidrro_el0
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
+constexpr uint32_t kMovFromX18 = 0xAA1203E0u;        // mov xN, x18
 constexpr uint32_t kMovFromXzr = 0xAA1F03E0u;        // mov xN, xzr
 
 bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
@@ -244,11 +349,6 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) {
 }
 
 // Builds a userspace fast-svc trampoline page at `tramp` (size `tramp_len`) for `sites`.
-// Layout:
-//   +0x00..+0x17: shared 6-insn dispatcher (saves x15, loads pc_table[i] into fast_uc.pc, br host)
-//   +0x18..+0x1F: .quad &idroid_fast_svc_entry
-//   +0x20..      : N * 16-byte per-site thunks (mrs x17,tpidr_el0; str x16,[x17,#72]; movz x16,#i; b +0)
-//   +pc_table_off: N * 8-byte return PCs (sites[i] + 4)
 bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<uint64_t>& sites) {
   if (sites.empty() || sites.size() > 65535) return false;
   uint64_t pc_table_off = 0x20 + sites.size() * 16;
@@ -317,9 +417,6 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   }
 }
 
-// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
-// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
-// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
 void patch_shared_cache_fast_svc() {
   const uint64_t base = g_cache.base;
   if (!base) return;
@@ -402,6 +499,105 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
+bool try_apply_patch_sidecar(const struct stat& st, uint64_t file_off, uint64_t addr,
+                             uint64_t len, const char* sidecar_path) {
+  int sfd = open(sidecar_path, O_RDONLY | O_CLOEXEC);
+  if (sfd < 0) return false;
+
+  PatchSidecarHeader hdr{};
+  ssize_t hn = pread(sfd, &hdr, sizeof hdr, 0);
+  if (hn != static_cast<ssize_t>(sizeof hdr) ||
+      memcmp(hdr.magic, kSidecarMagic, sizeof kSidecarMagic) != 0 ||
+      hdr.version != kSidecarVersion ||
+      hdr.count > kMaxSidecarEntries ||
+      hdr.dev != static_cast<uint64_t>(st.st_dev) ||
+      hdr.ino != static_cast<uint64_t>(st.st_ino) ||
+      hdr.file_size != static_cast<uint64_t>(st.st_size) ||
+      hdr.mtime_sec != static_cast<int64_t>(st.st_mtim.tv_sec) ||
+      (hdr.mtime_nsec != 0 && hdr.mtime_nsec != static_cast<int64_t>(st.st_mtim.tv_nsec)) ||
+      hdr.file_off != file_off ||
+      hdr.region_len != len) {
+    close(sfd);
+    unlink(sidecar_path);  // auto-evict stale/mismatched/corrupt record
+    return false;
+  }
+
+  std::vector<uint32_t> offsets(hdr.count);
+  if (hdr.count > 0) {
+    size_t want = static_cast<size_t>(hdr.count) * sizeof(uint32_t);
+    if (pread(sfd, offsets.data(), want, sizeof hdr) != static_cast<ssize_t>(want)) {
+      close(sfd);
+      unlink(sidecar_path);
+      return false;
+    }
+  }
+  close(sfd);
+
+  if (sidecar_checksum(hdr, offsets.data()) != hdr.checksum) {
+    unlink(sidecar_path);
+    return false;
+  }
+
+  // Validate every offset and patch ONLY the recorded words (never fault untouched pages!).
+  for (uint32_t off : offsets) {
+    if ((off & 3u) != 0 || static_cast<uint64_t>(off) + 4 > len) {
+      unlink(sidecar_path);
+      return false;
+    }
+    auto* p = reinterpret_cast<uint32_t*>(addr + off);
+    uint32_t insn = *p;
+    if ((insn & kMrsTpidrMask) == kMrsTpidrroEl0) {
+      *p = kMovFromX18 | (insn & 31u);
+    } else if ((insn & kMrsTpidrMask) == kMrsTpidrEl0) {
+      *p = kMovFromXzr | (insn & 31u);
+    } else {
+      // Sidecar offset does not hold a tpidr read — corrupt or stale; evict and fall back.
+      unlink(sidecar_path);
+      return false;
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + 1));
+  }
+
+  ILOG(kLoad, "patch-sidecar hit: %u offsets at %#llx (zero linear scan)", hdr.count,
+       (unsigned long long)addr);
+  return true;
+}
+
+void write_patch_sidecar_atomic(const struct stat& st, uint64_t file_off, uint64_t len,
+                                const std::vector<uint32_t>& offsets, const char* sidecar_path) {
+  if (!sidecar_path || !sidecar_path[0] || offsets.size() > kMaxSidecarEntries) return;
+  mkdir(g_patch_cache_dir, 0755);
+
+  PatchSidecarHeader hdr{};
+  memcpy(hdr.magic, kSidecarMagic, sizeof kSidecarMagic);
+  hdr.version = kSidecarVersion;
+  hdr.count = static_cast<uint32_t>(offsets.size());
+  hdr.dev = static_cast<uint64_t>(st.st_dev);
+  hdr.ino = static_cast<uint64_t>(st.st_ino);
+  hdr.file_size = static_cast<uint64_t>(st.st_size);
+  hdr.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+  hdr.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+  hdr.file_off = file_off;
+  hdr.region_len = len;
+  hdr.checksum = sidecar_checksum(hdr, offsets.data());
+
+  char tmp_path[path::kMax + 32];
+  snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%d", sidecar_path, static_cast<int>(getpid()));
+  int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+
+  bool ok = write(fd, &hdr, sizeof hdr) == static_cast<ssize_t>(sizeof hdr);
+  if (ok && !offsets.empty()) {
+    size_t bytes = offsets.size() * sizeof(uint32_t);
+    ok = write(fd, offsets.data(), bytes) == static_cast<ssize_t>(bytes);
+  }
+  if (ok) ok = (fsync(fd) == 0);
+  close(fd);
+  if (!ok || rename(tmp_path, sidecar_path) != 0) {
+    unlink(tmp_path);
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -409,6 +605,15 @@ struct KnownFile { uint64_t dev, ino; char path[256]; };
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
+
+void set_patch_cache_dir(const char* host_dir) {
+  if (!host_dir || !host_dir[0]) {
+    g_patch_cache_dir[0] = '\0';
+    return;
+  }
+  snprintf(g_patch_cache_dir, sizeof g_patch_cache_dir, "%s", host_dir);
+  mkdir(g_patch_cache_dir, 0755);
+}
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {
@@ -433,6 +638,7 @@ void map_shared_cache(const char* guest_dir) {
   g_nro_ranges = 0;
   g_cache_ready = false;
   g_cache_overflow = false;
+  g_resident_dyld = ResidentDyld{};
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
   char host[path::kMax];
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
@@ -461,31 +667,7 @@ void map_shared_cache(const char* guest_dir) {
       g_cache_overflow = true;
     }
   }
-  if (!g_cache_overflow && g_nro_ranges > 0) {
-    std::sort(g_ro_ranges, g_ro_ranges + g_nro_ranges,
-              [](const vm::Range& a, const vm::Range& b) { return a.lo < b.lo; });
-    int merged = 0;
-    for (int i = 0; i < g_nro_ranges; ++i) {
-      if (merged > 0 && g_ro_ranges[i].lo <= g_ro_ranges[merged - 1].hi) {
-        if (g_ro_ranges[i].hi > g_ro_ranges[merged - 1].hi)
-          g_ro_ranges[merged - 1].hi = g_ro_ranges[i].hi;
-      } else {
-        g_ro_ranges[merged++] = g_ro_ranges[i];
-      }
-    }
-    g_nro_ranges = merged;
-    bool overlap = false;
-    for (int m = 0; m < g_nwr_maps && !overlap; ++m) {
-      uint64_t mlo = g_wr_maps[m].addr, mhi = mlo + vm::round_up(g_wr_maps[m].size);
-      for (int r = 0; r < g_nro_ranges; ++r) {
-        if (mlo < g_ro_ranges[r].hi && g_ro_ranges[r].lo < mhi) { overlap = true; break; }
-      }
-    }
-    if (!overlap) {
-      vm::set_ro_cache_ranges(g_ro_ranges, g_nro_ranges);
-      g_cache_ready = true;
-    }
-  }
+  merge_ro_ranges_and_register();
   ILOG(kLoad, "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,
@@ -512,10 +694,11 @@ void reset_and_map_shared_cache(const char* guest_dir) {
       }
       close(fd);
     }
-    ILOG(kLoad, "shared cache reused (%d ro ranges kept, %d wr maps from %d files)",
-         g_nro_ranges, g_nwr_maps, g_nwr_files);
+    ILOG(kLoad, "shared cache reused (%d ro ranges kept, %d wr maps from %d files, resident_dyld=%d)",
+         g_nro_ranges, g_nwr_maps, g_nwr_files, g_resident_dyld.ready ? 1 : 0);
     return;
   }
+  g_resident_dyld.ready = false;
   vm::reset();
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
@@ -527,8 +710,8 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0;
   for (uint64_t i = 0; i < n; ++i) {
-    if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = 0xAA1203E0u | (w[i] & 31);
+    if ((w[i] & kMrsTpidrMask) == kMrsTpidrroEl0) {
+      w[i] = kMovFromX18 | (w[i] & 31);
       ++hits;
     } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
       w[i] = kMovFromXzr | (w[i] & 31);
@@ -541,7 +724,84 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+void rewrite_tpidrro_cached(const struct stat& st, uint64_t file_off, uint64_t addr, uint64_t len) {
+  if (!g_patch_cache_dir[0] || !profile::fast_launch_enabled() || len < 4) {
+    rewrite_tpidrro(addr, len);
+    return;
+  }
+
+  char sidecar_path[path::kMax + 64];
+  if (!sidecar_path_for(st, file_off, len, sidecar_path, sizeof sidecar_path)) {
+    rewrite_tpidrro(addr, len);
+    return;
+  }
+
+  if (try_apply_patch_sidecar(st, file_off, addr, len, sidecar_path)) {
+    return;
+  }
+
+  // Miss or evicted sidecar: perform single linear scan, collect offsets, and persist atomically.
+  std::vector<uint32_t> offsets;
+  auto* w = reinterpret_cast<uint32_t*>(addr);
+  uint64_t n = len / 4;
+  for (uint64_t i = 0; i < n; ++i) {
+    if ((w[i] & kMrsTpidrMask) == kMrsTpidrroEl0) {
+      w[i] = kMovFromX18 | (w[i] & 31);
+      if (i * 4 <= 0xFFFFFFFFull) offsets.push_back(static_cast<uint32_t>(i * 4));
+    } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
+      w[i] = kMovFromXzr | (w[i] & 31);
+      if (i * 4 <= 0xFFFFFFFFull) offsets.push_back(static_cast<uint32_t>(i * 4));
+    }
+  }
+  if (!offsets.empty()) {
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    ILOG(kLoad, "rewrote %zu tpidr reads at %#llx (cached to sidecar)", offsets.size(),
+         (unsigned long long)addr);
+  }
+  write_patch_sidecar_atomic(st, file_off, len, offsets, sidecar_path);
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+  // Fast path: reuse resident pre-patched /usr/lib/dyld RO/RX + fast-SVC trampoline across exec!
+  if (filetype == 7 && profile::fast_launch_enabled() && g_resident_dyld.ready &&
+      !vm::ro_cache_dirty() && strcmp(guest_path, g_resident_dyld.guest_path) == 0) {
+    int fd = open(g_resident_dyld.host_path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      const long host_page = sysconf(_SC_PAGESIZE);
+      bool ok = true;
+      for (int i = 0; i < g_resident_dyld.nwr_segs; ++i) {
+        const DyldWrSeg& seg = g_resident_dyld.wr_segs[i];
+        uint64_t mapped = 0;
+        if (seg.filesize) {
+          mapped = (seg.filesize + host_page - 1) & ~(host_page - 1);
+          int prot = to_host_prot(seg.initprot) | (seg.initprot ? PROT_READ : 0);
+          void* r = mmap(reinterpret_cast<void*>(seg.vmaddr), mapped, prot | PROT_WRITE,
+                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(seg.fileoff));
+          if (r == MAP_FAILED) { ok = false; break; }
+          if (mapped > seg.filesize) {
+            memset(reinterpret_cast<void*>(seg.vmaddr + seg.filesize), 0, mapped - seg.filesize);
+          }
+          mprotect(r, mapped, prot);
+        }
+        if (seg.vmsize > mapped) {
+          void* r = mmap(reinterpret_cast<void*>(seg.vmaddr + mapped), seg.vmsize - mapped,
+                         to_host_prot(seg.initprot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+          if (r == MAP_FAILED) { ok = false; break; }
+        }
+        vm::mark(seg.vmaddr, seg.vmsize, true);
+      }
+      close(fd);
+      if (ok) {
+        register_file(g_resident_dyld.image.dev, g_resident_dyld.image.ino, guest_path);
+        *out = g_resident_dyld.image;
+        ILOG(kLoad, "reused resident dyld @%#llx (%d wr segs remapped)",
+             (unsigned long long)out->mh, g_resident_dyld.nwr_segs);
+        return 0;
+      }
+    }
+    g_resident_dyld.ready = false;
+  }
+
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
@@ -559,8 +819,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
-  // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
-  uint64_t slide = 0, dyld_tramp = 0;
+  // dyld is linked at 0: slide it to a high free range (0x160000000) well clear of even
+  // massive 1+ GiB app executables at 0x100000000 and safely below the 8 MiB stack at 0x16F800000.
+  uint64_t slide = 0, dyld_tramp = 0, dyld_tramp_mapped = 0;
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
@@ -571,10 +832,18 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       off += rd<uint32_t>(cmds + off + 4);
     }
     uint64_t aligned_total = vm::round_up(total);
-    slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
+    slide = vm::allocate(aligned_total + vm::kPage, 0x160000000ull);
+    if (!slide) slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
   }
+
+  vm::Range dyld_ro[16];
+  int ndyld_ro = 0;
+  DyldWrSeg dyld_wr[16];
+  int ndyld_wr = 0;
+  bool can_keep_dyld = (filetype == 7 && profile::fast_launch_enabled() && g_cache_ready && !g_cache_overflow);
+
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
@@ -586,6 +855,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       memcpy(name, c + 8, 16);
       uint64_t vmaddr = rd<uint64_t>(c + 24) + slide, vmsize = rd<uint64_t>(c + 32);
       uint64_t fileoff = rd<uint64_t>(c + 40), filesize = rd<uint64_t>(c + 48);
+      uint32_t maxprot = rd<uint32_t>(c + 56);
       uint32_t initprot = rd<uint32_t>(c + 60);
       if (vmsize && vmaddr >= vm::kGuestLo) {
         if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
@@ -598,7 +868,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            rewrite_tpidrro_cached(st, fileoff, vmaddr, filesize);
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
@@ -620,6 +890,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                                         reinterpret_cast<char*>(vmaddr + filesize));
                 ILOG(kLoad, "fast-svc: patched %zu svc sites in dyld @%#llx", sites.size(),
                      (unsigned long long)dyld_tramp);
+                dyld_tramp_mapped = dyld_tramp;
                 dyld_tramp = 0;  // consumed
               }
             }
@@ -633,6 +904,25 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
+
+        if (can_keep_dyld) {
+          const bool writable = ((maxprot & 2) != 0) || ((initprot & 2) != 0);
+          if ((vmaddr & (vm::kPage - 1)) || (vmsize & (vm::kPage - 1))) {
+            can_keep_dyld = false;
+          } else if (writable) {
+            if (ndyld_wr < 16) {
+              dyld_wr[ndyld_wr++] = {vmaddr, vmsize, fileoff, filesize, initprot};
+            } else {
+              can_keep_dyld = false;
+            }
+          } else {
+            if (ndyld_ro < 16) {
+              dyld_ro[ndyld_ro++] = {vmaddr, vmaddr + vm::round_up(vmsize)};
+            } else {
+              can_keep_dyld = false;
+            }
+          }
+        }
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
@@ -647,6 +937,29 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   register_file(dev, st.st_ino, guest_path);
   out->dev = dev;
   out->ino = st.st_ino;
+
+  // Register standalone /usr/lib/dyld RO/RX segments + trampoline in g_ro_ranges so forked
+  // children inherit pre-patched dyld across exec_image() without re-scanning it.
+  if (can_keep_dyld && !g_resident_dyld.ready && ndyld_ro > 0) {
+    int extra = ndyld_ro + (dyld_tramp_mapped ? 1 : 0);
+    if (g_nro_ranges + extra <= kMaxRoRanges) {
+      for (int r = 0; r < ndyld_ro; ++r) g_ro_ranges[g_nro_ranges++] = dyld_ro[r];
+      if (dyld_tramp_mapped) {
+        g_ro_ranges[g_nro_ranges++] = {dyld_tramp_mapped, dyld_tramp_mapped + vm::kPage};
+      }
+      merge_ro_ranges_and_register();
+      if (g_cache_ready) {
+        g_resident_dyld.ready = true;
+        snprintf(g_resident_dyld.guest_path, sizeof g_resident_dyld.guest_path, "%s", guest_path);
+        snprintf(g_resident_dyld.host_path, sizeof g_resident_dyld.host_path, "%s", host);
+        g_resident_dyld.image = *out;
+        g_resident_dyld.nwr_segs = ndyld_wr;
+        for (int w = 0; w < ndyld_wr; ++w) g_resident_dyld.wr_segs[w] = dyld_wr[w];
+        ILOG(kLoad, "resident dyld registered (%d ro segs, %d wr segs, tramp=%#llx)",
+             ndyld_ro, ndyld_wr, (unsigned long long)dyld_tramp_mapped);
+      }
+    }
+  }
   return 0;
 }
 

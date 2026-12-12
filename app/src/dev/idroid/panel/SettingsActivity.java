@@ -22,9 +22,13 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import android.net.Uri;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -44,11 +48,36 @@ public final class SettingsActivity extends Activity {
     private static final int AMBER = 0xFFFFB340;
     private static final int RED = 0xFFFF453A;
 
+    private static final int REQ_IMPORT_DRIVER = 301;
+    private static final int REQ_IMPORT_SHADER_PACK = 302;
+    private static final int REQ_IMPORT_CALIBRATION = 303;
+
     private DeviceProfile.HardwareInfo hw;
     private DeviceProfile.Config cfg;
     private LinearLayout content;
     private TextView logView;
     private String activeLogFile = "gpu-host.log";
+    private TextView flPatchValue;
+    private TextView flBakedValue;
+    private TextView flPsoValue;
+    private TextView flStatusValue;
+    private Button flBakeBtn;
+    private Button flClearBtn;
+    private boolean manualBakePendingToast;
+
+    private final ShaderBaker.Listener bakerListener = metrics -> runOnUiThread(() -> {
+        updateFastLaunchViews(metrics);
+        if (manualBakePendingToast && !metrics.running) {
+            manualBakePendingToast = false;
+            if (metrics.state == ShaderBaker.State.PAUSED_THERMAL) {
+                Toast.makeText(this, R.string.setting_bake_paused_thermal, Toast.LENGTH_SHORT).show();
+            } else if (metrics.state == ShaderBaker.State.READY) {
+                Toast.makeText(this,
+                        getString(R.string.setting_bake_done, metrics.patchCacheEntries, metrics.bakedShaderCount),
+                        Toast.LENGTH_SHORT).show();
+            }
+        }
+    });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,6 +86,8 @@ public final class SettingsActivity extends Activity {
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
 
+        DriverManager.checkAndRollbackIfCrashed(this);
+        ShaderPackManager.ensureCorePackInstalled(this);
         hw = DeviceProfile.probeHardware(this);
         cfg = DeviceProfile.load(this);
 
@@ -134,7 +165,14 @@ public final class SettingsActivity extends Activity {
         root.addView(footer);
 
         setContentView(root);
+        ShaderBaker.addListener(bakerListener);
         rebuildContent();
+    }
+
+    @Override
+    protected void onDestroy() {
+        ShaderBaker.removeListener(bakerListener);
+        super.onDestroy();
     }
 
     private TextView buildThermalChip() {
@@ -205,6 +243,78 @@ public final class SettingsActivity extends Activity {
         presetSection.addView(hScroll);
         content.addView(presetSection);
 
+        // 2.5 Fast-Launch & Caching (Mach-O Patch Sidecar + Offline Metal Shader Baker + Idle PSO Pre-Warm)
+        ShaderBaker.Metrics flMetrics = ShaderBaker.snapshot(this);
+        LinearLayout fastCard = card(getString(R.string.settings_fast_launch_header));
+        flPatchValue = addInfoRowValue(fastCard, "Mach-O Patch Cache", "");
+        flBakedValue = addInfoRowValue(fastCard, "Baked Shaders", "");
+        flPsoValue = addInfoRowValue(fastCard, "Pre-Warmed PSOs", "");
+        flStatusValue = addInfoRowValue(fastCard, "Baker State", "");
+
+        addSwitchRow(fastCard, getString(R.string.setting_fast_launch),
+                getString(R.string.setting_fast_launch_desc), cfg.fastLaunchEnabled, checked -> {
+                    cfg.fastLaunchEnabled = checked;
+                    DeviceProfile.save(this, cfg);
+                    rebuildContent();
+                });
+
+        addSwitchRow(fastCard, getString(R.string.setting_patch_cache),
+                getString(R.string.setting_patch_cache_desc), cfg.patchOffsetCache, checked -> {
+                    cfg.patchOffsetCache = checked;
+                    DeviceProfile.save(this, cfg);
+                    rebuildContent();
+                });
+
+        addSwitchRow(fastCard, getString(R.string.setting_auto_bake),
+                getString(R.string.setting_auto_bake_desc), cfg.autoBakeShaders, checked -> {
+                    cfg.autoBakeShaders = checked;
+                    DeviceProfile.save(this, cfg);
+                    rebuildContent();
+                });
+
+        addSwitchRow(fastCard, getString(R.string.setting_idle_pso_prewarm),
+                getString(R.string.setting_idle_pso_prewarm_desc), cfg.idlePsoPrewarm, checked -> {
+                    cfg.idlePsoPrewarm = checked;
+                    DeviceProfile.save(this, cfg);
+                    rebuildContent();
+                });
+
+        flBakeBtn = pillButton(getString(R.string.setting_bake_now), true, v -> {
+            if (ShaderBaker.isRunning()) {
+                manualBakePendingToast = false;
+                ShaderBaker.cancel();
+                Toast.makeText(this, R.string.setting_bake_cancelled, Toast.LENGTH_SHORT).show();
+            } else {
+                manualBakePendingToast = true;
+                if (ShaderBaker.startManualBake(this)) {
+                    Toast.makeText(this, R.string.setting_bake_started, Toast.LENGTH_SHORT).show();
+                }
+            }
+            updateFastLaunchViews(ShaderBaker.snapshot(this));
+        });
+        flBakeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams bakeLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        bakeLp.topMargin = dp(8);
+        fastCard.addView(flBakeBtn, bakeLp);
+
+        flClearBtn = pillButton(
+                getString(R.string.setting_clear_launch_caches, Setup.bytes(flMetrics.patchCacheBytes)),
+                false, v -> {
+                    manualBakePendingToast = false;
+                    long freed = ShaderBaker.clearAll(this);
+                    Toast.makeText(this,
+                            getString(R.string.setting_launch_caches_cleared, Setup.bytes(freed)),
+                            Toast.LENGTH_SHORT).show();
+                    updateFastLaunchViews(ShaderBaker.snapshot(this));
+                });
+        LinearLayout.LayoutParams flClrLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        flClrLp.topMargin = dp(8);
+        fastCard.addView(flClearBtn, flClrLp);
+        updateFastLaunchViews(flMetrics);
+        content.addView(fastCard);
+
         // 3. Graphics, Liquid Glass & Shader Replacement
         LinearLayout gpuCard = card(getString(R.string.settings_gpu_header));
         addSegmentedRow(gpuCard, getString(R.string.setting_gpu_mode),
@@ -251,6 +361,120 @@ public final class SettingsActivity extends Activity {
                     cfg.turnipLoader = checked;
                     markCustom();
                 });
+
+        // Custom Vulkan Driver Manager (Turnip / experimental PanVK via SAF + canary rollback)
+        TextView drvTitle = new TextView(this);
+        drvTitle.setText(R.string.setting_custom_driver_header);
+        drvTitle.setTextColor(TEXT_PRIMARY);
+        drvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        drvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        drvTitle.setPadding(0, dp(10), 0, dp(6));
+        gpuCard.addView(drvTitle);
+
+        DriverManager.RollbackEvent rb = DriverManager.lastRollbackEvent(this);
+        if (rb.rolledBack) {
+            TextView rbBanner = new TextView(this);
+            rbBanner.setText(getString(R.string.setting_driver_rollback_banner, rb.driverName));
+            rbBanner.setTextColor(AMBER);
+            rbBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            rbBanner.setPadding(dp(10), dp(8), dp(10), dp(8));
+            GradientDrawable rbBg = new GradientDrawable();
+            rbBg.setColor(0xFF241C10);
+            rbBg.setCornerRadius(dp(10));
+            rbBg.setStroke(dp(1), AMBER);
+            rbBanner.setBackground(rbBg);
+            LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rbLp.bottomMargin = dp(8);
+            gpuCard.addView(rbBanner, rbLp);
+        }
+
+        List<DriverManager.DriverRecord> drivers = DriverManager.listDrivers(this);
+        HorizontalScrollView drvScroll = new HorizontalScrollView(this);
+        drvScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout drvRow = new LinearLayout(this);
+        drvRow.setOrientation(LinearLayout.HORIZONTAL);
+        boolean stockSelected = DriverManager.STOCK_ID.equals(cfg.activeDriverId)
+                || DriverManager.findDriver(this, cfg.activeDriverId) == null;
+        Button stockChip = pillButton(getString(R.string.setting_custom_driver_stock), stockSelected, v -> {
+            cfg.activeDriverId = DriverManager.STOCK_ID;
+            DriverManager.clearRollbackNotice(this);
+            DeviceProfile.save(this, cfg);
+            rebuildContent();
+        });
+        LinearLayout.LayoutParams dChipLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(42));
+        dChipLp.rightMargin = dp(6);
+        drvRow.addView(stockChip, dChipLp);
+
+        for (final DriverManager.DriverRecord drv : drivers) {
+            boolean sel = drv.id.equals(cfg.activeDriverId);
+            String label = drv.displayLabel();
+            if (DriverManager.STATUS_VERIFIED.equals(drv.status)) label += " ✓";
+            else if (DriverManager.STATUS_ROLLED_BACK.equals(drv.status)) label += " !";
+            Button chip = pillButton(label, sel, v -> {
+                cfg.activeDriverId = drv.id;
+                DriverManager.clearRollbackNotice(this);
+                DeviceProfile.save(this, cfg);
+                rebuildContent();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(42));
+            lp.rightMargin = dp(6);
+            drvRow.addView(chip, lp);
+        }
+        drvScroll.addView(drvRow);
+        gpuCard.addView(drvScroll);
+
+        Button importDriverBtn = pillButton(getString(R.string.setting_import_driver), false, v ->
+                launchDocumentPicker(REQ_IMPORT_DRIVER, new String[] {"application/zip", "application/octet-stream", "*/*"}));
+        LinearLayout.LayoutParams impDrvLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        impDrvLp.topMargin = dp(8);
+        gpuCard.addView(importDriverBtn, impDrvLp);
+
+        if (!stockSelected) {
+            final String activeId = cfg.activeDriverId;
+            Button removeDriverBtn = pillButton(getString(R.string.setting_remove_driver), false, v -> {
+                if (DriverManager.deleteDriver(this, activeId)) {
+                    cfg.activeDriverId = DriverManager.STOCK_ID;
+                    Toast.makeText(this, R.string.setting_driver_removed, Toast.LENGTH_SHORT).show();
+                    rebuildContent();
+                }
+            });
+            LinearLayout.LayoutParams rmDrvLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+            rmDrvLp.topMargin = dp(8);
+            gpuCard.addView(removeDriverBtn, rmDrvLp);
+        }
+
+        // Bundled Core SPIR-V Shader Pack + SAF Pack Importer
+        ShaderPackManager.PackSummary pack = ShaderPackManager.summary(this);
+        TextView packInfo = new TextView(this);
+        packInfo.setText(getString(R.string.setting_shader_pack_summary,
+                pack.packVersion, pack.totalActiveCount, pack.importedCount));
+        packInfo.setTextColor(TEXT_SECONDARY);
+        packInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        packInfo.setPadding(0, dp(10), 0, dp(4));
+        gpuCard.addView(packInfo);
+
+        Button importPackBtn = pillButton(getString(R.string.setting_import_shader_pack), false, v ->
+                launchDocumentPicker(REQ_IMPORT_SHADER_PACK, new String[] {"application/zip", "application/octet-stream", "*/*"}));
+        LinearLayout.LayoutParams impPackLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        impPackLp.topMargin = dp(4);
+        gpuCard.addView(importPackBtn, impPackLp);
+
+        Button resetPackBtn = pillButton(getString(R.string.setting_reset_shader_pack), false, v -> {
+            int restored = ShaderPackManager.resetToBundledCore(this);
+            Toast.makeText(this, getString(R.string.setting_shader_pack_reset, restored),
+                    Toast.LENGTH_SHORT).show();
+            rebuildContent();
+        });
+        LinearLayout.LayoutParams rstPackLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        rstPackLp.topMargin = dp(8);
+        gpuCard.addView(resetPackBtn, rstPackLp);
 
         Button clearCacheBtn = pillButton(
                 getString(R.string.setting_clear_cache, Setup.bytes(DeviceProfile.cacheSizeBytes(this))),
@@ -308,6 +532,12 @@ public final class SettingsActivity extends Activity {
                     markCustom();
                 });
 
+        addSwitchRow(dispCard, getString(R.string.setting_hw_video),
+                getString(R.string.setting_hw_video_desc), cfg.hwVideoDecode, checked -> {
+                    cfg.hwVideoDecode = checked;
+                    markCustom();
+                });
+
         addSwitchRow(dispCard, getString(R.string.setting_native_aaudio),
                 getString(R.string.setting_native_aaudio_desc), cfg.nativeAaudio, checked -> {
                     cfg.nativeAaudio = checked;
@@ -359,11 +589,11 @@ public final class SettingsActivity extends Activity {
                 });
         content.addView(sysCard);
 
-        // 6. Diagnostics & Switchable Logs
+        // 6. Diagnostics, Calibration & Switchable Logs
         LinearLayout diagCard = card(getString(R.string.settings_diag_header));
         addSegmentedRow(diagCard, getString(R.string.setting_log_viewer, activeLogFile),
-                new String[] {"gpu-host", "gpu-probe", "ikernel", "profile.json"},
-                new String[] {"gpu-host.log", "gpu-probe.log", "ikernel.log", "device-profile.json"},
+                new String[] {"gpu-host", "gpu-probe", "ikernel", "profile.json", "calibration"},
+                new String[] {"gpu-host.log", "gpu-probe.log", "ikernel.log", "device-profile.json", "calibration-override.json"},
                 activeLogFile, val -> {
                     activeLogFile = val;
                     if (logView != null) logView.setText(readLogTail(activeLogFile));
@@ -385,6 +615,13 @@ public final class SettingsActivity extends Activity {
         logLp.topMargin = dp(6);
         diagCard.addView(logView, logLp);
 
+        Button importCalBtn = pillButton(getString(R.string.setting_import_calibration), false, v ->
+                launchDocumentPicker(REQ_IMPORT_CALIBRATION, new String[] {"application/json", "text/plain", "*/*"}));
+        LinearLayout.LayoutParams calLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        calLp.topMargin = dp(10);
+        diagCard.addView(importCalBtn, calLp);
+
         Button copyDiag = pillButton(getString(R.string.settings_copy_diag), false, v -> {
             String report = DeviceProfile.diagnosticReport(this);
             ClipboardManager cm = getSystemService(ClipboardManager.class);
@@ -398,6 +635,86 @@ public final class SettingsActivity extends Activity {
         copyLp.topMargin = dp(10);
         diagCard.addView(copyDiag, copyLp);
         content.addView(diagCard);
+    }
+
+    private void launchDocumentPicker(int requestCode, String[] mimeTypes) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        if (mimeTypes != null && mimeTypes.length > 0) {
+            i.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
+        }
+        startActivityForResult(i, requestCode);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        if (requestCode == REQ_IMPORT_DRIVER) {
+            new Thread(() -> {
+                try {
+                    DriverManager.DriverRecord rec = DriverManager.importDriverZip(this, uri);
+                    cfg.activeDriverId = rec.id;
+                    DriverManager.clearRollbackNotice(this);
+                    DeviceProfile.save(this, cfg);
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, getString(R.string.setting_driver_imported, rec.displayLabel()),
+                                Toast.LENGTH_LONG).show();
+                        rebuildContent();
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(this, "Driver import failed: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                }
+            }, "import-driver").start();
+        } else if (requestCode == REQ_IMPORT_SHADER_PACK) {
+            new Thread(() -> {
+                try {
+                    ShaderPackManager.ImportResult res = ShaderPackManager.importShaderPack(this, uri);
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, res.detail, Toast.LENGTH_LONG).show();
+                        rebuildContent();
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(this, "Shader import failed: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                }
+            }, "import-shaders").start();
+        } else if (requestCode == REQ_IMPORT_CALIBRATION) {
+            new Thread(() -> {
+                try {
+                    String json = readUriText(uri);
+                    String applied = DeviceProfile.applyCalibrationJson(this, json);
+                    cfg = DeviceProfile.load(this);
+                    runOnUiThread(() -> {
+                        applyLiveNativeTuning();
+                        Toast.makeText(this, getString(R.string.setting_calibration_applied, applied),
+                                Toast.LENGTH_LONG).show();
+                        rebuildContent();
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(this, "Calibration import failed: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                }
+            }, "import-calibration").start();
+        }
+    }
+
+    private String readUriText(Uri uri) throws Exception {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new java.io.IOException("Unable to open file");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            for (int n; (n = in.read(buf)) > 0; ) {
+                total += n;
+                if (total > 256 * 1024) throw new java.io.IOException("Calibration file too large");
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private void markCustom() {
@@ -473,6 +790,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void addInfoRow(LinearLayout parent, String label, String value) {
+        addInfoRowValue(parent, label, value);
+    }
+
+    private TextView addInfoRowValue(LinearLayout parent, String label, String value) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(3), 0, dp(3));
@@ -480,7 +801,7 @@ public final class SettingsActivity extends Activity {
         k.setText(label);
         k.setTextColor(TEXT_SECONDARY);
         k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        row.addView(k, new LinearLayout.LayoutParams(dp(120), LinearLayout.LayoutParams.WRAP_CONTENT));
+        row.addView(k, new LinearLayout.LayoutParams(dp(130), LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView v = new TextView(this);
         v.setText(value);
@@ -489,6 +810,30 @@ public final class SettingsActivity extends Activity {
         v.setTypeface(Typeface.DEFAULT_BOLD);
         row.addView(v, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         parent.addView(row);
+        return v;
+    }
+
+    private void updateFastLaunchViews(ShaderBaker.Metrics m) {
+        if (flPatchValue == null || m == null) return;
+        flPatchValue.setText(m.patchCacheEntries + " sidecars · " + Setup.bytes(m.patchCacheBytes));
+        flBakedValue.setText(m.bakedShaderCount + " .metallib archives");
+        flPsoValue.setText(m.warmedPsoCount + " pipelines");
+        flStatusValue.setText(m.statusLabel());
+        if (m.state == ShaderBaker.State.PAUSED_THERMAL) {
+            flStatusValue.setTextColor(AMBER);
+        } else if (m.state == ShaderBaker.State.READY) {
+            flStatusValue.setTextColor(EMERALD);
+        } else {
+            flStatusValue.setTextColor(TEXT_PRIMARY);
+        }
+        if (flBakeBtn != null) {
+            flBakeBtn.setText(m.running
+                    ? getString(R.string.setting_bake_cancel, m.statusLabel())
+                    : getString(R.string.setting_bake_now));
+        }
+        if (flClearBtn != null) {
+            flClearBtn.setText(getString(R.string.setting_clear_launch_caches, Setup.bytes(m.patchCacheBytes)));
+        }
     }
 
     private interface StringConsumer {
@@ -593,11 +938,15 @@ public final class SettingsActivity extends Activity {
     private String readLogTail(String fileName) {
         if ("device-profile.json".equals(fileName)) {
             String summary = DeviceProfile.readDeviceProfileSummary(this);
-            return summary.isEmpty() ? getString(R.string.settings_log_empty, "gpu/cache/device-profile.json") : summary;
+            return summary.isEmpty() ? getString(R.string.setting_log_empty, "gpu/cache/device-profile.json") : summary;
+        }
+        if ("calibration-override.json".equals(fileName)) {
+            String cal = DeviceProfile.readCalibrationSummary(this);
+            return cal.isEmpty() ? getString(R.string.setting_log_empty, "gpu/cache/calibration-override.json") : cal;
         }
         File f = new File(Kernel.home(this), fileName);
         if (!f.exists() || f.length() == 0) {
-            return getString(R.string.settings_log_empty, fileName);
+            return getString(R.string.setting_log_empty, fileName);
         }
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             long len = raf.length();

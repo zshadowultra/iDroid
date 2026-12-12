@@ -42,6 +42,12 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
+# Core surgical SPIR-V shader pack (built by scripts/build-shaders.py)
+if [ -d app/assets/gpu/shaders ]; then
+  mkdir -p "$O/assets/gpu"
+  cp -R app/assets/gpu/shaders "$O/assets/gpu/"
+  (cd "$O" && zip -q -r base.apk assets/gpu/shaders)
+fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).
 if command -v go >/dev/null; then

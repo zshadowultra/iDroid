@@ -483,6 +483,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
+    stat_cache::reset_after_fork();
+    profile::reset_launch_burst_after_fork();
     trap::reset_sync_after_fork();
   }
   // File actions.
@@ -582,6 +584,7 @@ trap::Sys fork() {
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   stat_cache::reset_after_fork();
+  profile::reset_launch_burst_after_fork();
   trap::reset_sync_after_fork();
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
@@ -611,6 +614,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   stat_cache::reset_after_fork();
+  profile::reset_launch_burst_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
   exec_image(path_copy, argv, envp);

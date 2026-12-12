@@ -24,11 +24,14 @@ final class HomeReady {
         new File(dir(c), NAME).delete();
     }
 
+    private final Context app;
     private final File dir;
     private final PanelView panel;
     private FileObserver observer;
+    private boolean idleTriggered;
 
     HomeReady(Context c, PanelView panel) {
+        this.app = c.getApplicationContext();
         this.dir = dir(c);
         this.panel = panel;
     }
@@ -54,6 +57,13 @@ final class HomeReady {
     }
 
     private void check() {
-        panel.onReady(new File(dir, NAME).exists());
+        boolean ready = new File(dir, NAME).exists();
+        panel.onReady(ready);
+        if (ready && !idleTriggered) {
+            idleTriggered = true;
+            ShaderBaker.scheduleIdleWarm(app);
+        } else if (!ready) {
+            idleTriggered = false;
+        }
     }
 }

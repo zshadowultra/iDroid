@@ -13,6 +13,7 @@
 #include "log.h"
 #include "path.h"
 #include "proc.h"
+#include "stat_cache.h"
 #include "trap.h"
 
 namespace idroid::trap {
@@ -25,6 +26,7 @@ uint32_t le32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 struct Sig {
   uint32_t hash;
+  uint64_t bundle_gen;
   char path[256];
   char ident[256];
   char team[64];
@@ -68,13 +70,14 @@ bool load(const char* guest_path, Sig* s) {
   if (le32(h) == 0xFEEDFACF) {
     uint32_t ncmds = le32(h + 16), sz = le32(h + 20);
     uint8_t* cmds = static_cast<uint8_t*>(malloc(sz));
-    if (pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
+    if (cmds && pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
       for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sz; ++i) {
         uint32_t cmd = le32(cmds + off), csz = le32(cmds + off + 4);
         if (cmd == 0x1d) {  // LC_CODE_SIGNATURE
           uint32_t dataoff = le32(cmds + off + 8), datasize = le32(cmds + off + 12);
           uint8_t* blob = static_cast<uint8_t*>(malloc(datasize));
-          if (pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) == static_cast<ssize_t>(datasize) &&
+          if (blob &&
+              pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) == static_cast<ssize_t>(datasize) &&
               be32(blob) == 0xfade0cc0) {
             uint32_t count = be32(blob + 8);
             for (uint32_t k = 0; k < count; ++k) {
@@ -93,12 +96,16 @@ bool load(const char* guest_path, Sig* s) {
                 ok = true;
               } else if (magic == 0xfade7171) {
                 s->ents = static_cast<uint8_t*>(malloc(blen));
-                memcpy(s->ents, b, blen);
-                s->ents_len = blen;
+                if (s->ents) {
+                  memcpy(s->ents, b, blen);
+                  s->ents_len = blen;
+                }
               } else if (magic == 0xfade7172) {
                 s->der = static_cast<uint8_t*>(malloc(blen));
-                memcpy(s->der, b, blen);
-                s->der_len = blen;
+                if (s->der) {
+                  memcpy(s->der, b, blen);
+                  s->der_len = blen;
+                }
               }
             }
           }
@@ -110,13 +117,28 @@ bool load(const char* guest_path, Sig* s) {
     free(cmds);
   }
   close(fd);
+  if (ok && s->ents_len <= sizeof(stat_cache::SharedCodeSig::ents) &&
+      s->der_len <= sizeof(stat_cache::SharedCodeSig::der)) {
+    static stat_cache::SharedCodeSig tmp{};
+    memset(&tmp, 0, sizeof tmp);
+    memcpy(tmp.ident, s->ident, sizeof tmp.ident);
+    memcpy(tmp.team, s->team, sizeof tmp.team);
+    tmp.ents_len = s->ents_len;
+    tmp.der_len = s->der_len;
+    if (s->ents && s->ents_len) memcpy(tmp.ents, s->ents, s->ents_len);
+    if (s->der && s->der_len) memcpy(tmp.der, s->der, s->der_len);
+    stat_cache::store_codesig(guest_path, hp, tmp);
+  }
   return ok;
 }
 
 const Sig* sig_of(const char* guest_path) {
   const uint32_t h = path_hash(guest_path);
+  const uint64_t bgen = stat_cache::current_bundle_gen();
   for (int i = 0; i < g_count; ++i)
-    if (g_cache[i].hash == h && strcmp(g_cache[i].path, guest_path) == 0) return &g_cache[i];
+    if (g_cache[i].hash == h && g_cache[i].bundle_gen == bgen &&
+        strcmp(g_cache[i].path, guest_path) == 0)
+      return &g_cache[i];
   const int idx = g_next++ % kCache;
   if (g_count < kCache) ++g_count;
   Sig& s = g_cache[idx];
@@ -124,7 +146,31 @@ const Sig* sig_of(const char* guest_path) {
   free(s.der);
   s = {};
   s.hash = h;
+  s.bundle_gen = bgen;
   snprintf(s.path, sizeof s.path, "%s", guest_path);
+
+  // Fast cross-process shm hit: avoid opening & parsing multi-MB Mach-O signature blobs.
+  static stat_cache::SharedCodeSig shared{};
+  if (stat_cache::lookup_codesig(guest_path, &shared)) {
+    memcpy(s.ident, shared.ident, sizeof s.ident);
+    memcpy(s.team, shared.team, sizeof s.team);
+    if (shared.ents_len > 0 && shared.ents_len <= sizeof(shared.ents)) {
+      s.ents = static_cast<uint8_t*>(malloc(shared.ents_len));
+      if (s.ents) {
+        memcpy(s.ents, shared.ents, shared.ents_len);
+        s.ents_len = shared.ents_len;
+      }
+    }
+    if (shared.der_len > 0 && shared.der_len <= sizeof(shared.der)) {
+      s.der = static_cast<uint8_t*>(malloc(shared.der_len));
+      if (s.der) {
+        memcpy(s.der, shared.der, shared.der_len);
+        s.der_len = shared.der_len;
+      }
+    }
+    return &s;
+  }
+
   load(guest_path, &s);
   return &s;
 }

@@ -115,6 +115,11 @@ struct DeviceProfile {
 
   VulkanCapsProbe vulkan;
   CpuTopology cpu;
+  std::string custom_driver_mode = "stock";
+  std::string custom_driver_name = "System Stock Vulkan";
+  bool hw_video_enabled = true;
+  bool hw_video_h264 = false;
+  bool hw_video_hevc = false;
   std::string reason;
 
   // Pure, total resolver: maps any probed hardware inputs to a valid, invariant-preserving profile.

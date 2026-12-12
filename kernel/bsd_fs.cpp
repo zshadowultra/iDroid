@@ -30,6 +30,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "stat_cache.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -512,6 +513,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
+      stat_cache::invalidate_bundle_cache_if_needed(hp);
       *out = Sys::ok();
       return true;
     }
@@ -532,6 +534,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (lstat(hp2, &st) == 0) { *out = Sys::fail(d::EEXIST_); return true; }
       // Only root keeps the source's owners; anyone else owns the copy.
       e = clone_tree(hp, hp2, (fl & 2) || proc::cred().euid != 0);
+      if (!e) stat_cache::invalidate_bundle_cache_if_needed(hp2);
       ILOG(kLoad, "clonefile %s -> %s flags %#x: %d", hp, hp2, fl, e);
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
@@ -540,6 +543,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
+      if (!out->err) stat_cache::invalidate_bundle_cache_if_needed(hp);
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
@@ -547,6 +551,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmd ? rmdir(hp) : unlink(hp));
+      if (!out->err) stat_cache::invalidate_bundle_cache_if_needed(hp);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -562,6 +567,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       unsigned lf = (fl & 0x2u ? 2u : 0u) | (fl & 0x4u ? 1u : 0u);
       if (fl & ~kDarwinRenameSupported) ILOG(kMissing, "renameatx_np unknown flags %#x", fl);
       *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
+      if (!out->err) {
+        stat_cache::invalidate_bundle_cache_if_needed(hp);
+        stat_cache::invalidate_bundle_cache_if_needed(hp2);
+      }
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -569,6 +578,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
       *out = host(symlink(gstr(target), hp));
+      if (!out->err) stat_cache::invalidate_bundle_cache_if_needed(hp);
       return true;
     }
     case B_link: case B_linkat: {
@@ -576,6 +586,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       *out = host(link(hp, hp2));
+      if (!out->err) stat_cache::invalidate_bundle_cache_if_needed(hp2);
       return true;
     }
     case B_chmod_extended: {
@@ -650,6 +661,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_truncate:
       if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
       *out = host(truncate(hp, static_cast<off_t>(a[1])));
+      if (!out->err) stat_cache::invalidate_bundle_cache_if_needed(hp);
       return true;
     case B_ftruncate:
       if (is_log_file(static_cast<int>(a[0]))) {

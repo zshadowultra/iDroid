@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include "log.h"
 
@@ -20,12 +21,24 @@ namespace {
 bool g_affinity_auto = true;
 bool g_low_ram = false;
 bool g_stat_cache = true;
+bool g_fast_launch = true;
 CpuTopology g_topo{};
 std::atomic<uint64_t> g_prewarm_bytes{0};
+
+// Fork-safe launch-burst state for newly launched user apps (4-second boost on perf cores).
+constexpr int64_t kLaunchBurstNs = 4ll * 1000ll * 1000ll * 1000ll;
+std::atomic<bool> g_launch_burst_active{false};
+int64_t g_launch_burst_deadline_ns = 0;
 
 constexpr int kMaxTrackedCpus = 64;
 constexpr uint64_t kPrewarmCapLowRam = 128ull << 20;   // 128 MiB cap on <= 10 GiB phones
 constexpr uint64_t kPrewarmCapStdRam = 256ull << 20;   // 256 MiB cap on 12-16+ GiB phones
+
+int64_t monotonic_ns() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000ll + static_cast<int64_t>(ts.tv_nsec);
+}
 
 long read_sysfs_long(const char* path) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -93,6 +106,13 @@ const char* base_name(const char* path) {
   return slash ? slash + 1 : path;
 }
 
+bool ends_with(const char* s, const char* suffix) {
+  if (!s || !suffix) return false;
+  size_t sl = strlen(s);
+  size_t sufl = strlen(suffix);
+  return sl >= sufl && memcmp(s + sl - sufl, suffix, sufl) == 0;
+}
+
 bool set_mask(uint64_t mask) {
   if (mask == 0) mask = g_topo.all_mask ? g_topo.all_mask : 1ull;
   cpu_set_t set;
@@ -108,24 +128,33 @@ bool set_mask(uint64_t mask) {
   return sched_setaffinity(0, sizeof set, &set) == 0;
 }
 
-bool path_matches_icon_or_wallpaper(const char* p) {
+bool path_matches_prewarm_asset(const char* p) {
   if (!p) return false;
-  return strstr(p, "com.apple.IconsCache") != nullptr ||
-         strstr(p, "MappedImageCache") != nullptr ||
-         strstr(p, "LockBackground") != nullptr ||
-         strstr(p, "HomeBackground") != nullptr ||
-         strstr(p, "Assets.car") != nullptr;
+  if (strstr(p, "com.apple.IconsCache") != nullptr ||
+      strstr(p, "MappedImageCache") != nullptr ||
+      strstr(p, "LockBackground") != nullptr ||
+      strstr(p, "HomeBackground") != nullptr ||
+      strstr(p, "Assets.car") != nullptr) {
+    return true;
+  }
+  if (g_fast_launch) {
+    if (strstr(p, "SplashBoard") != nullptr || ends_with(p, ".metallib")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
 
-void init(bool affinity_auto, bool low_ram, bool stat_cache_enabled) {
+void init(bool affinity_auto, bool low_ram, bool stat_cache_enabled, bool fast_launch_enabled) {
   g_affinity_auto = affinity_auto;
   g_low_ram = low_ram;
   g_stat_cache = stat_cache_enabled;
+  g_fast_launch = fast_launch_enabled;
   detect_topology();
-  logf("ikernel: profile init affinity=%s low_ram=%d stat_cache=%d cpus=%d hetero=%d perf=%#llx eff=%#llx",
-       g_affinity_auto ? "auto" : "off", g_low_ram ? 1 : 0, g_stat_cache ? 1 : 0,
+  logf("ikernel: profile init affinity=%s low_ram=%d stat_cache=%d fast_launch=%d cpus=%d hetero=%d perf=%#llx eff=%#llx",
+       g_affinity_auto ? "auto" : "off", g_low_ram ? 1 : 0, g_stat_cache ? 1 : 0, g_fast_launch ? 1 : 0,
        g_topo.total_cpus, g_topo.heterogeneous ? 1 : 0,
        static_cast<unsigned long long>(g_topo.perf_mask),
        static_cast<unsigned long long>(g_topo.eff_mask));
@@ -134,6 +163,7 @@ void init(bool affinity_auto, bool low_ram, bool stat_cache_enabled) {
 bool affinity_auto_enabled() { return g_affinity_auto; }
 bool low_ram_enabled() { return g_low_ram; }
 bool stat_cache_enabled() { return g_stat_cache; }
+bool fast_launch_enabled() { return g_fast_launch; }
 const CpuTopology& topology() { return g_topo; }
 
 bool is_foreground_ui_process(const char* guest_path) {
@@ -154,14 +184,18 @@ bool is_foreground_ui_process(const char* guest_path) {
   return false;
 }
 
+bool is_user_app_process(const char* guest_path) {
+  if (!guest_path) return false;
+  return strstr(guest_path, "/var/containers/Bundle/Application/") != nullptr ||
+         strncmp(guest_path, "/Applications/", 14) == 0;
+}
+
 bool is_background_daemon_process(const char* guest_path) {
   if (!guest_path) return false;
   if (is_foreground_ui_process(guest_path)) return false;
   // User-launched apps in /var/containers/Bundle/Application/ or /Applications/ stay unrestricted
-  // (or performance-eligible); background system daemons in /usr/libexec, /System/Library/CoreServices,
-  // /System/Library/PrivateFrameworks, /usr/sbin are steered to efficiency cores.
-  if (strstr(guest_path, "/var/containers/Bundle/Application/") != nullptr ||
-      strncmp(guest_path, "/Applications/", 14) == 0) {
+  // (or performance-boosted during launch burst); background system daemons are steered to efficiency cores.
+  if (is_user_app_process(guest_path)) {
     return false;
   }
   return strncmp(guest_path, "/usr/libexec/", 13) == 0 ||
@@ -170,6 +204,7 @@ bool is_background_daemon_process(const char* guest_path) {
 }
 
 void apply_for_path(const char* guest_path) {
+  g_launch_burst_active.store(false, std::memory_order_relaxed);
   if (!g_affinity_auto || !guest_path) return;
   if (g_topo.total_cpus <= 0) detect_topology();
 
@@ -194,11 +229,41 @@ void apply_for_path(const char* guest_path) {
     return;
   }
 
+  // Newly launched user apps get a temporary 4-second launch-burst boost on performance
+  // cores when Fast-Launch is enabled on heterogeneous big.LITTLE SoCs (respecting All-Big guard).
+  if (g_fast_launch && is_user_app_process(guest_path)) {
+    if (g_topo.heterogeneous && !g_topo.is_all_big_soc) {
+      set_mask(g_topo.perf_mask);
+    }
+    setpriority(PRIO_PROCESS, 0, -4);
+    g_launch_burst_deadline_ns = monotonic_ns() + kLaunchBurstNs;
+    g_launch_burst_active.store(true, std::memory_order_release);
+    return;
+  }
+
   // Interactive apps get full core access so big cores can handle bursts and small cores absorb threads.
   if (g_topo.heterogeneous) {
     set_mask(g_topo.all_mask);
   }
   setpriority(PRIO_PROCESS, 0, 0);
+}
+
+void maybe_settle_launch_burst() {
+  if (!g_launch_burst_active.load(std::memory_order_relaxed)) return;
+  if (monotonic_ns() < g_launch_burst_deadline_ns) return;
+  bool expected = true;
+  if (!g_launch_burst_active.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+    return;
+  }
+  if (g_affinity_auto && g_topo.heterogeneous && !g_topo.is_all_big_soc) {
+    set_mask(g_topo.all_mask);
+  }
+  setpriority(PRIO_PROCESS, 0, 0);
+}
+
+void reset_launch_burst_after_fork() {
+  g_launch_burst_active.store(false, std::memory_order_relaxed);
+  g_launch_burst_deadline_ns = 0;
 }
 
 static bool reserve_prewarm_budget(uint64_t bytes) {
@@ -213,8 +278,13 @@ static bool reserve_prewarm_budget(uint64_t bytes) {
   return false;
 }
 
+bool reserve_fadvise_budget(uint64_t bytes) {
+  if (!g_fast_launch) return false;
+  return reserve_prewarm_budget(bytes);
+}
+
 void prewarm_if_icon_cache(int fd, const char* host_path) {
-  if (fd < 0 || !g_stat_cache || !path_matches_icon_or_wallpaper(host_path)) return;
+  if (fd < 0 || !g_stat_cache || !path_matches_prewarm_asset(host_path)) return;
   struct stat st{};
   if (fstat(fd, &st) != 0 || st.st_size <= 0) return;
   if (reserve_prewarm_budget(static_cast<uint64_t>(st.st_size))) {
@@ -230,7 +300,7 @@ void prewarm_mmap_if_icon_cache(int fd, void* addr, uint64_t len) {
   ssize_t n = readlink(proc_path, target, sizeof target - 1);
   if (n <= 0) return;
   target[n] = '\0';
-  if (path_matches_icon_or_wallpaper(target) && reserve_prewarm_budget(len)) {
+  if (path_matches_prewarm_asset(target) && reserve_prewarm_budget(len)) {
     madvise(addr, static_cast<size_t>(len), MADV_WILLNEED);
   }
 }

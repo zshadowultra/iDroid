@@ -136,17 +136,24 @@ final class DeviceProfile {
         String attachmentMode = ATTACH_AUTO; // auto | copy | feedback | subpass
         boolean shaderReplace = true;
         boolean turnipLoader = false;
+        String activeDriverId = DriverManager.STOCK_ID; // "stock" or imported DriverRecord.id
         int surfaceRamMib = 512;            // 256 | 512 | 1024
         int refreshCapHz = 60;              // 0 (auto) | 60 | 90 | 120
         boolean adpfEnabled = true;
         boolean vsyncEnabled = true;
         boolean afbcEnabled = true;
+        boolean hwVideoDecode = true;       // Zero-copy AMediaCodec H.264/H.265 8-bit NV12
+        int waitSpinUsOverride = -1;        // -1 = auto tier default, 0..200 = calibrated override
         String thermalPolicy = THERMAL_BALANCED; // balanced | aggressive | off
         boolean lowRamMode = true;
         boolean minimalServices = false;    // Tier-0.5 opt-in pruning (AssistiveTouch + Share Sheet)
         boolean nativeAaudio = true;        // Low-latency native AAudio SHM audio offload
         boolean affinityAuto = true;
         boolean statCacheEnabled = true;
+        boolean fastLaunchEnabled = true;   // Resident dyld, fadvise prewarm, shared shm metadata & launch burst
+        boolean patchOffsetCache = true;    // Persistent on-disk Mach-O tpidrro/tpidr offset sidecar cache
+        boolean autoBakeShaders = true;     // Auto-bake .metallib shaders on IPA install & background idle
+        boolean idlePsoPrewarm = true;      // Background idle Vulkan PSO pre-warming in gpu-host
         boolean bootSettingsIcon = true;
         boolean pinnedCornerPill = false;
 
@@ -159,17 +166,24 @@ final class DeviceProfile {
             c.attachmentMode = attachmentMode;
             c.shaderReplace = shaderReplace;
             c.turnipLoader = turnipLoader;
+            c.activeDriverId = activeDriverId;
             c.surfaceRamMib = surfaceRamMib;
             c.refreshCapHz = refreshCapHz;
             c.adpfEnabled = adpfEnabled;
             c.vsyncEnabled = vsyncEnabled;
             c.afbcEnabled = afbcEnabled;
+            c.hwVideoDecode = hwVideoDecode;
+            c.waitSpinUsOverride = waitSpinUsOverride;
             c.thermalPolicy = thermalPolicy;
             c.lowRamMode = lowRamMode;
             c.minimalServices = minimalServices;
             c.nativeAaudio = nativeAaudio;
             c.affinityAuto = affinityAuto;
             c.statCacheEnabled = statCacheEnabled;
+            c.fastLaunchEnabled = fastLaunchEnabled;
+            c.patchOffsetCache = patchOffsetCache;
+            c.autoBakeShaders = autoBakeShaders;
+            c.idlePsoPrewarm = idlePsoPrewarm;
             c.bootSettingsIcon = bootSettingsIcon;
             c.pinnedCornerPill = pinnedCornerPill;
             return c;
@@ -250,13 +264,18 @@ final class DeviceProfile {
         cfg.afbcEnabled = true;
         cfg.affinityAuto = true;
         cfg.statCacheEnabled = true;
+        cfg.fastLaunchEnabled = true;
+        cfg.patchOffsetCache = true;
+        cfg.autoBakeShaders = true;
+        cfg.idlePsoPrewarm = true;
         cfg.bootSettingsIcon = true;
         cfg.pinnedCornerPill = false;
         cfg.thermalPolicy = THERMAL_BALANCED;
         cfg.turnipLoader = hw.isAdreno740;
+        cfg.activeDriverId = DriverManager.STOCK_ID;
+        cfg.hwVideoDecode = true;
+        cfg.waitSpinUsOverride = -1;
         cfg.lowRamMode = hw.ramTier == RamTier.TIGHT_8GB;
-        cfg.minimalServices = false;
-        cfg.nativeAaudio = true;
         cfg.minimalServices = false;
         cfg.nativeAaudio = true;
 
@@ -368,6 +387,10 @@ final class DeviceProfile {
                 cfg.lowRamMode = true;
                 cfg.affinityAuto = true;
                 cfg.statCacheEnabled = true;
+                cfg.fastLaunchEnabled = true;
+                cfg.patchOffsetCache = true;
+                cfg.autoBakeShaders = false;
+                cfg.idlePsoPrewarm = false;
                 break;
             case CUSTOM:
             default:
@@ -387,7 +410,14 @@ final class DeviceProfile {
         Config cfg = def.copy();
         cfg.preset = preset;
         if (preset == Preset.AUTO) {
-            // Auto always derives hardware-tuned performance knobs dynamically, while preserving UI preferences.
+            // Auto always derives hardware-tuned performance knobs dynamically, while preserving UI/driver/cache preferences.
+            cfg.activeDriverId = sp.getString("active_driver_id", DriverManager.STOCK_ID);
+            cfg.hwVideoDecode = sp.getBoolean("hw_video_decode", true);
+            cfg.waitSpinUsOverride = sp.getInt("wait_spin_us_override", -1);
+            cfg.fastLaunchEnabled = sp.getBoolean("fast_launch_enabled", true);
+            cfg.patchOffsetCache = sp.getBoolean("patch_offset_cache", true);
+            cfg.autoBakeShaders = sp.getBoolean("auto_bake_shaders", true);
+            cfg.idlePsoPrewarm = sp.getBoolean("idle_pso_prewarm", true);
             cfg.bootSettingsIcon = sp.getBoolean("boot_settings_icon", true);
             cfg.pinnedCornerPill = sp.getBoolean("pinned_corner_pill", false);
             return cfg;
@@ -398,17 +428,24 @@ final class DeviceProfile {
         cfg.attachmentMode = sp.getString("attachment_mode", def.attachmentMode);
         cfg.shaderReplace = sp.getBoolean("shader_replace", def.shaderReplace);
         cfg.turnipLoader = sp.getBoolean("turnip_loader", def.turnipLoader);
+        cfg.activeDriverId = sp.getString("active_driver_id", def.activeDriverId);
         cfg.surfaceRamMib = sp.getInt("surface_ram_mib", def.surfaceRamMib);
         cfg.refreshCapHz = sp.getInt("refresh_cap_hz", def.refreshCapHz);
         cfg.adpfEnabled = sp.getBoolean("adpf_enabled", def.adpfEnabled);
         cfg.vsyncEnabled = sp.getBoolean("vsync_enabled", def.vsyncEnabled);
         cfg.afbcEnabled = sp.getBoolean("afbc_enabled", def.afbcEnabled);
+        cfg.hwVideoDecode = sp.getBoolean("hw_video_decode", def.hwVideoDecode);
+        cfg.waitSpinUsOverride = sp.getInt("wait_spin_us_override", def.waitSpinUsOverride);
         cfg.thermalPolicy = sp.getString("thermal_policy", def.thermalPolicy);
         cfg.lowRamMode = sp.getBoolean("low_ram_mode", def.lowRamMode);
         cfg.minimalServices = sp.getBoolean("minimal_services", def.minimalServices);
         cfg.nativeAaudio = sp.getBoolean("native_aaudio", def.nativeAaudio);
         cfg.affinityAuto = sp.getBoolean("affinity_auto", def.affinityAuto);
         cfg.statCacheEnabled = sp.getBoolean("stat_cache_enabled", def.statCacheEnabled);
+        cfg.fastLaunchEnabled = sp.getBoolean("fast_launch_enabled", def.fastLaunchEnabled);
+        cfg.patchOffsetCache = sp.getBoolean("patch_offset_cache", def.patchOffsetCache);
+        cfg.autoBakeShaders = sp.getBoolean("auto_bake_shaders", def.autoBakeShaders);
+        cfg.idlePsoPrewarm = sp.getBoolean("idle_pso_prewarm", def.idlePsoPrewarm);
         cfg.bootSettingsIcon = sp.getBoolean("boot_settings_icon", true);
         cfg.pinnedCornerPill = sp.getBoolean("pinned_corner_pill", false);
         return cfg;
@@ -424,17 +461,24 @@ final class DeviceProfile {
                 .putString("attachment_mode", cfg.attachmentMode)
                 .putBoolean("shader_replace", cfg.shaderReplace)
                 .putBoolean("turnip_loader", cfg.turnipLoader)
+                .putString("active_driver_id", cfg.activeDriverId != null ? cfg.activeDriverId : DriverManager.STOCK_ID)
                 .putInt("surface_ram_mib", cfg.surfaceRamMib)
                 .putInt("refresh_cap_hz", cfg.refreshCapHz)
                 .putBoolean("adpf_enabled", cfg.adpfEnabled)
                 .putBoolean("vsync_enabled", cfg.vsyncEnabled)
                 .putBoolean("afbc_enabled", cfg.afbcEnabled)
+                .putBoolean("hw_video_decode", cfg.hwVideoDecode)
+                .putInt("wait_spin_us_override", cfg.waitSpinUsOverride)
                 .putString("thermal_policy", cfg.thermalPolicy)
                 .putBoolean("low_ram_mode", cfg.lowRamMode)
                 .putBoolean("minimal_services", cfg.minimalServices)
                 .putBoolean("native_aaudio", cfg.nativeAaudio)
                 .putBoolean("affinity_auto", cfg.affinityAuto)
                 .putBoolean("stat_cache_enabled", cfg.statCacheEnabled)
+                .putBoolean("fast_launch_enabled", cfg.fastLaunchEnabled)
+                .putBoolean("patch_offset_cache", cfg.patchOffsetCache)
+                .putBoolean("auto_bake_shaders", cfg.autoBakeShaders)
+                .putBoolean("idle_pso_prewarm", cfg.idlePsoPrewarm)
                 .putBoolean("boot_settings_icon", cfg.bootSettingsIcon)
                 .putBoolean("pinned_corner_pill", cfg.pinnedCornerPill)
                 .apply();
@@ -454,6 +498,10 @@ final class DeviceProfile {
         return new File(Kernel.home(c), "gpu/cache");
     }
 
+    static File patchCacheDir(Context c) {
+        return new File(Kernel.home(c), "cache/macho-patches.v1");
+    }
+
     static File shadersOverrideDir(Context c) {
         return new File(Kernel.home(c), "gpu/shaders");
     }
@@ -462,10 +510,46 @@ final class DeviceProfile {
         return dirSize(gpuCacheDir(c));
     }
 
+    static long patchCacheSizeBytes(Context c) {
+        return dirSize(patchCacheDir(c));
+    }
+
+    static int patchCacheCount(Context c) {
+        File dir = patchCacheDir(c);
+        if (!dir.isDirectory()) return 0;
+        File[] files = dir.listFiles();
+        if (files == null) return 0;
+        int n = 0;
+        for (File f : files) {
+            if (f.isFile() && f.getName().endsWith(".tpc")) n++;
+        }
+        return n;
+    }
+
     static long clearShaderCache(Context c) {
         File cache = gpuCacheDir(c);
         long freed = dirSize(cache);
         deleteChildren(cache);
+        return freed;
+    }
+
+    static long clearLaunchCaches(Context c) {
+        long freed = 0;
+        File patchDir = patchCacheDir(c);
+        freed += dirSize(patchDir);
+        deleteChildren(patchDir);
+
+        File bakedIndex = new File(gpuCacheDir(c), "baked-index.json");
+        if (bakedIndex.exists()) {
+            freed += bakedIndex.length();
+            bakedIndex.delete();
+        }
+        File prewarmStatus = new File(gpuCacheDir(c), "prewarm-status.json");
+        if (prewarmStatus.exists()) {
+            freed += prewarmStatus.length();
+            prewarmStatus.delete();
+        }
+        freed += GuestFiles.clearBootStamps(c);
         return freed;
     }
 
@@ -479,6 +563,79 @@ final class DeviceProfile {
 
     static File deviceProfileJsonFile(Context c) {
         return new File(gpuCacheDir(c), "device-profile.json");
+    }
+
+    static File calibrationFile(Context c) {
+        return new File(gpuCacheDir(c), "calibration-override.json");
+    }
+
+    static String applyCalibrationJson(Context c, String rawJson) throws Exception {
+        org.json.JSONObject obj = new org.json.JSONObject(rawJson);
+        Config cfg = load(c);
+        boolean changed = false;
+        if (obj.has("glass_scale")) {
+            cfg.glassScale = clampGlassScale((float) obj.optDouble("glass_scale", cfg.glassScale));
+            changed = true;
+        }
+        if (obj.has("refresh_cap_hz")) {
+            int hz = obj.optInt("refresh_cap_hz", cfg.refreshCapHz);
+            if (hz == 0 || hz == 60 || hz == 90 || hz == 120) {
+                cfg.refreshCapHz = hz;
+                changed = true;
+            }
+        }
+        if (obj.has("thermal_policy")) {
+            String pol = obj.optString("thermal_policy", cfg.thermalPolicy);
+            if (THERMAL_BALANCED.equals(pol) || THERMAL_AGGRESSIVE.equals(pol) || THERMAL_OFF.equals(pol)) {
+                cfg.thermalPolicy = pol;
+                changed = true;
+            }
+        }
+        if (obj.has("wait_spin_us")) {
+            int spin = obj.optInt("wait_spin_us", -1);
+            if (spin >= 0 && spin <= 200) {
+                cfg.waitSpinUsOverride = spin;
+                changed = true;
+            }
+        }
+        if (obj.has("hw_video_decode")) {
+            cfg.hwVideoDecode = obj.optBoolean("hw_video_decode", cfg.hwVideoDecode);
+            changed = true;
+        }
+        if (!changed) {
+            throw new IllegalArgumentException("Calibration JSON contains no recognized tuning keys");
+        }
+        cfg.preset = Preset.CUSTOM;
+        save(c, cfg);
+        File target = calibrationFile(c);
+        File parent = target.getParentFile();
+        if (parent != null) parent.mkdirs();
+        File tmp = new File(target.getPath() + ".tmp");
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+            fos.write(obj.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            fos.getFD().sync();
+        }
+        tmp.renameTo(target);
+        return String.format(Locale.US, "Glass %.3fx · %s · Spin %s · Thermal %s",
+                cfg.glassScale,
+                cfg.refreshCapHz == 0 ? "Auto Hz" : (cfg.refreshCapHz + " Hz"),
+                cfg.waitSpinUsOverride >= 0 ? (cfg.waitSpinUsOverride + "us") : "Auto",
+                cfg.thermalPolicy);
+    }
+
+    static String readCalibrationSummary(Context c) {
+        File f = calibrationFile(c);
+        if (!f.exists() || f.length() == 0) return "";
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                sb.append(line).append('\n');
+                if (sb.length() > 2048) break;
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+        return sb.toString().trim();
     }
 
     static int warmBadCount(Context c) {
@@ -545,12 +702,19 @@ final class DeviceProfile {
                 .append(" | VSync: ").append(cfg.vsyncEnabled)
                 .append(" | ADPF: ").append(cfg.adpfEnabled)
                 .append(" | AFBC: ").append(cfg.afbcEnabled)
+                .append(" | HwVideo: ").append(cfg.hwVideoDecode)
+                .append(" | Driver: ").append(cfg.activeDriverId)
                 .append(" | NativeAAudio: ").append(cfg.nativeAaudio)
                 .append(" | Thermal: ").append(cfg.thermalPolicy).append("\n");
         sb.append("Kernel: Low-RAM=").append(cfg.lowRamMode)
                 .append(" | MinimalServices=").append(cfg.minimalServices)
                 .append(" | Affinity=").append(cfg.affinityAuto ? "auto" : "off")
                 .append(" | StatCache=").append(cfg.statCacheEnabled)
+                .append(" | FastLaunch=").append(cfg.fastLaunchEnabled)
+                .append(" | PatchCache=").append(patchCacheCount(c)).append(" (")
+                .append(Setup.bytes(patchCacheSizeBytes(c))).append(")")
+                .append(" | AutoBake=").append(cfg.autoBakeShaders)
+                .append(" | IdlePrewarm=").append(cfg.idlePsoPrewarm)
                 .append(" | ShaderCache=").append(Setup.bytes(cacheSizeBytes(c)))
                 .append(" | DrawnPipelines=").append(drawnPipelinesCount(c))
                 .append(" | Quarantined=").append(warmBadCount(c)).append("\n");

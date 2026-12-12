@@ -706,13 +706,19 @@ bool DeviceProfile::write_json(const char* path) const {
     if (static_cast<unsigned char>(c) >= 0x20) escaped_name.push_back(c);
   }
 
+  std::string escaped_driver;
+  for (char c : custom_driver_name) {
+    if (c == '"' || c == '\\') escaped_driver.push_back('\\');
+    if (static_cast<unsigned char>(c) >= 0x20) escaped_driver.push_back(c);
+  }
+
   const bool is_mali = vulkan.vendor_id == kVendorArm || contains_ci(vulkan.device_name, "mali") ||
                        contains_ci(vulkan.device_name, "immortalis");
-  char json[2048];
+  char json[2560];
   const int n = snprintf(
       json, sizeof json,
       "{\n"
-      "  \"schema\": 2,\n"
+      "  \"schema\": 3,\n"
       "  \"gpu_tier\": %u,\n"
       "  \"ram_tier\": \"%s\",\n"
       "  \"storage_tier\": \"%s\",\n"
@@ -734,8 +740,13 @@ bool DeviceProfile::write_json(const char* path) const {
       "  \"wait_spin_us\": %u,\n"
       "  \"surface_ram_mib\": %u,\n"
       "  \"upload_ring_mib\": %u,\n"
+      "  \"custom_driver_mode\": \"%s\",\n"
+      "  \"custom_driver_name\": \"%s\",\n"
+      "  \"hw_video_enabled\": %s,\n"
+      "  \"hw_video_h264\": %s,\n"
+      "  \"hw_video_hevc\": %s,\n"
       "  \"p4_panvk_eligible\": %s,\n"
-      "  \"p4_mediacodec_ready\": true\n"
+      "  \"p4_mediacodec_ready\": %s\n"
       "}\n",
       static_cast<unsigned>(gpu_tier),
       ram_tier == RamTier::kLowRam ? "LOW_RAM" : "STANDARD_RAM",
@@ -758,7 +769,13 @@ bool DeviceProfile::write_json(const char* path) const {
       wait_spin_us,
       recommended_surface_ram_mib,
       recommended_upload_ring_mib,
-      is_mali ? "true" : "false");
+      custom_driver_mode.c_str(),
+      escaped_driver.c_str(),
+      hw_video_enabled ? "true" : "false",
+      hw_video_h264 ? "true" : "false",
+      hw_video_hevc ? "true" : "false",
+      is_mali ? "true" : "false",
+      (hw_video_h264 || hw_video_hevc) ? "true" : "false");
   bool ok = false;
   if (n > 0 && static_cast<size_t>(n) < sizeof(json)) {
     const ssize_t written = write(fd, json, static_cast<size_t>(n));

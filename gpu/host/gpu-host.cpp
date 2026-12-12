@@ -68,6 +68,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -86,6 +87,8 @@
 
 #include "device_profile.h"
 #include "display_out.hpp"
+#include "video_mediacodec.h"
+#include "vulkan_driver_loader.h"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -206,10 +209,32 @@ bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's 
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_affinity_auto = false;  // --affinity auto: pin gpu-host ring/service threads to big cores
 bool g_probe_bench = false;    // --probe-bench: emit startup init & device latency telemetry
+bool g_prewarm_pso = true;     // --prewarm-pso 0|1: background idle PSO/shader cache pre-warming
 uint32_t g_wait_spin_us = 0;   // Bounded hybrid spin-before-futex (50us Tier3 / 25us Tier2 / 0us Tier1)
 std::atomic<bool> g_stopping{false};
 std::atomic<int> g_listener_fd{-1};
 std::atomic<uint32_t> g_live_glass_permille{1000};
+std::atomic<uint32_t> g_live_thermal_status{0};
+std::atomic<uint32_t> g_fg_active_calls{0};
+std::atomic<int64_t> g_last_fg_ns{0};
+std::atomic<uint64_t> g_prewarmed_psos{0};
+
+inline int64_t monotonic_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+struct FgActivityGuard {
+  FgActivityGuard() {
+    g_fg_active_calls.fetch_add(1, std::memory_order_acq_rel);
+    g_last_fg_ns.store(monotonic_now_ns(), std::memory_order_release);
+  }
+  ~FgActivityGuard() {
+    g_last_fg_ns.store(monotonic_now_ns(), std::memory_order_release);
+    g_fg_active_calls.fetch_sub(1, std::memory_order_acq_rel);
+  }
+};
 
 // TGID-2 Native ADPF Session owned strictly by gpu-host (same-process TIDs only).
 // Uses Android API 35 AWorkDuration (CPU+GPU split) when available, falling back to API 33
@@ -367,6 +392,99 @@ void apply_big_core_affinity() {
   if (sched_setaffinity(0, sizeof set, &set) == 0) {
     (void)setpriority(PRIO_PROCESS, 0, -4);
   }
+}
+
+// Pins low-priority background workers (idle PSO pre-warming) to efficiency cores when
+// a heterogeneous big.LITTLE cluster exists and lowers scheduling priority to nice +10.
+void apply_efficiency_core_affinity() {
+  (void)setpriority(PRIO_PROCESS, 0, 10);
+  long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+  if (ncpus <= 1 || ncpus > CPU_SETSIZE) return;
+  std::vector<long> cap(static_cast<size_t>(ncpus), 0);
+  long max_cap = 0, min_cap = -1;
+  for (long i = 0; i < ncpus; ++i) {
+    char p[128];
+    long v = 0;
+    snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpu_capacity", i);
+    if (FILE* f = fopen(p, "r")) {
+      if (fscanf(f, "%ld", &v) != 1) v = 0;
+      fclose(f);
+    }
+    if (v <= 0) {
+      snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
+      if (FILE* f = fopen(p, "r")) {
+        if (fscanf(f, "%ld", &v) != 1) v = 0;
+        fclose(f);
+      }
+    }
+    cap[static_cast<size_t>(i)] = v;
+    if (v > max_cap) max_cap = v;
+    if (v > 0 && (min_cap < 0 || v < min_cap)) min_cap = v;
+  }
+  if (max_cap <= 0 || min_cap == max_cap) return;
+  if (min_cap > 0 && min_cap * 100 >= max_cap * 80) return;  // All-Big SoC guard
+  const long threshold = min_cap + (max_cap - min_cap) / 2;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (long i = 0; i < ncpus; ++i) {
+    if (cap[static_cast<size_t>(i)] < threshold) CPU_SET(static_cast<int>(i), &set);
+  }
+  if (CPU_COUNT(&set) == 0) return;  // invariant guard: never set empty affinity mask
+  (void)sched_setaffinity(0, sizeof set, &set);
+}
+
+void write_prewarm_status_json(const std::string& cache_dir, uint64_t warmed, uint64_t skipped_bad,
+                               bool paused_thermal, bool done) {
+  const std::string final_path = cache_dir + "/prewarm-status.json";
+  const std::string tmp_path = final_path + ".tmp";
+  int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  char buf[256];
+  int n = snprintf(buf, sizeof buf,
+                   "{\"warmed\":%llu,\"skipped_bad\":%llu,\"paused_thermal\":%s,\"done\":%s}\n",
+                   static_cast<unsigned long long>(warmed),
+                   static_cast<unsigned long long>(skipped_bad),
+                   paused_thermal ? "true" : "false",
+                   done ? "true" : "false");
+  if (n > 0) {
+    (void)!write(fd, buf, static_cast<size_t>(n));
+    (void)fsync(fd);
+  }
+  close(fd);
+  (void)rename(tmp_path.c_str(), final_path.c_str());
+}
+
+void trim_line(std::string& s) {
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
+    s.pop_back();
+  size_t start = 0;
+  while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) ++start;
+  if (start > 0) s.erase(0, start);
+}
+
+void collect_blob_files(const std::string& dir_path, std::vector<std::string>& out, int depth) {
+  if (depth > 2 || out.size() >= 512) return;
+  DIR* d = opendir(dir_path.c_str());
+  if (!d) return;
+  while (dirent* e = readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    std::string full = dir_path + "/" + e->d_name;
+    struct stat st {};
+    if (stat(full.c_str(), &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (strncmp(e->d_name, "blobs-", 6) == 0 || strcmp(e->d_name, "spirv") == 0) {
+        collect_blob_files(full, out, depth + 1);
+      }
+    } else if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (16ll << 20)) {
+      const char* dot = strrchr(e->d_name, '.');
+      if (dot && (strcmp(dot, ".pso") == 0 || strcmp(dot, ".spv") == 0 ||
+                  strcmp(dot, ".bin") == 0 || strcmp(dot, ".blob") == 0)) {
+        out.push_back(std::move(full));
+        if (out.size() >= 512) break;
+      }
+    }
+  }
+  closedir(d);
 }
 
 void say(const char* fmt, ...) {
@@ -705,10 +823,12 @@ class Host {
         case gpulink::kEventSignal:
           rp.result = display_signal(rq.in[0], rq.in[1]);
           break;
-        case gpulink::kPresent:
+        case gpulink::kPresent: {
+          FgActivityGuard fg_guard;
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
           break;
+        }
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
             rp.result = kIOReturnUnsupported;
@@ -726,17 +846,19 @@ class Host {
           break;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
-        case gpulink::kMethod:
+        case gpulink::kMethod: {
           if (!client) {
             rp.result = kIOReturnNotOpen;
             break;
           }
+          FgActivityGuard fg_guard;
           rp.scalars_out = rq.scalars_out;
           rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
           break;
+        }
         default:
           rp.result = kIOReturnUnsupported;
       }
@@ -2899,6 +3021,134 @@ class Host {
   std::atomic<bool> shutdown_started_{false};
 };
 
+// Background idle PSO & shader-cache pre-warm worker.
+// Runs at nice +10 on efficiency cores after a 3-second post-listen settle window,
+// skipping quarantined hashes from warm-bad.txt, yielding immediately to foreground GPU work,
+// and pausing cleanly when Android thermal status reaches Moderate (>= 2).
+void run_idle_pso_prewarm(std::string cache_dir) {
+  apply_efficiency_core_affinity();
+  for (int i = 0; i < 30; ++i) {
+    if (g_stopping.load(std::memory_order_acquire)) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  if (g_live_thermal_status.load(std::memory_order_acquire) >= 2) {
+    write_prewarm_status_json(cache_dir, 0, 0, true, false);
+    say("idle-pso-prewarm: paused_thermal=1 before start");
+    return;
+  }
+
+  std::unordered_set<std::string> bad_hashes;
+  if (FILE* f = fopen((cache_dir + "/warm-bad.txt").c_str(), "r")) {
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+      std::string s(line);
+      trim_line(s);
+      if (!s.empty()) bad_hashes.insert(std::move(s));
+    }
+    fclose(f);
+  }
+
+  std::vector<std::string> hot_hashes;
+  std::unordered_set<std::string> seen_hashes;
+  if (FILE* f = fopen((cache_dir + "/drawn-pipelines.txt").c_str(), "r")) {
+    char line[256];
+    while (fgets(line, sizeof line, f) && hot_hashes.size() < 512) {
+      std::string s(line);
+      trim_line(s);
+      if (s.empty()) continue;
+      if (seen_hashes.insert(s).second) hot_hashes.push_back(std::move(s));
+    }
+    fclose(f);
+  }
+
+  using PrewarmHashFn = int (*)(const char*);
+  auto prewarm_hash_fn =
+      reinterpret_cast<PrewarmHashFn>(dlsym(RTLD_DEFAULT, "rvg_prewarm_pipeline_hash"));
+
+  std::vector<std::string> blob_files;
+  collect_blob_files(cache_dir, blob_files, 0);
+
+  uint64_t warmed = 0;
+  uint64_t skipped_bad = 0;
+  bool paused_thermal = false;
+
+  auto wait_for_idle_slot = [&]() -> bool {
+    for (;;) {
+      if (g_stopping.load(std::memory_order_acquire)) return false;
+      if (g_live_thermal_status.load(std::memory_order_acquire) >= 2) {
+        paused_thermal = true;
+        return false;
+      }
+      const bool fg_busy = g_fg_active_calls.load(std::memory_order_acquire) > 0;
+      const int64_t since_fg = monotonic_now_ns() - g_last_fg_ns.load(std::memory_order_acquire);
+      if (!fg_busy && since_fg >= 500000000ll) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  };
+
+  for (const std::string& h : hot_hashes) {
+    if (bad_hashes.count(h)) {
+      ++skipped_bad;
+      continue;
+    }
+    if (!wait_for_idle_slot()) break;
+    if (prewarm_hash_fn) {
+      if (prewarm_hash_fn(h.c_str()) == 0) {
+        ++warmed;
+        g_prewarmed_psos.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else {
+      // Driver does not export direct pipeline pre-compile hook: warm matching cache blob page-cache.
+      bool found_blob = false;
+      for (const std::string& bf : blob_files) {
+        if (bf.find(h) != std::string::npos) {
+          int fd = open(bf.c_str(), O_RDONLY | O_CLOEXEC);
+          if (fd >= 0) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+            close(fd);
+            found_blob = true;
+            break;
+          }
+        }
+      }
+      if (found_blob) {
+        ++warmed;
+        g_prewarmed_psos.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  // Also stage remaining SPIR-V/PSO cache blobs into Linux page cache (up to 64 MiB cap)
+  // so the first draw call in newly launched apps hits warm RAM instead of flash I/O.
+  uint64_t fadvise_bytes = 0;
+  constexpr uint64_t kMaxPrewarmBytes = 64ull << 20;
+  for (const std::string& bf : blob_files) {
+    if (fadvise_bytes >= kMaxPrewarmBytes) break;
+    if (!wait_for_idle_slot()) break;
+    int fd = open(bf.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    struct stat st {};
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+      const uint64_t len = static_cast<uint64_t>(st.st_size);
+      if (fadvise_bytes + len <= kMaxPrewarmBytes) {
+        (void)posix_fadvise(fd, 0, static_cast<off_t>(len), POSIX_FADV_WILLNEED);
+        fadvise_bytes += len;
+        if (!prewarm_hash_fn && hot_hashes.empty()) {
+          ++warmed;
+          g_prewarmed_psos.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+    close(fd);
+  }
+
+  const bool done = !paused_thermal && !g_stopping.load(std::memory_order_acquire);
+  write_prewarm_status_json(cache_dir, warmed, skipped_bad, paused_thermal, done);
+  say("idle-pso-prewarm: warmed=%llu skipped_bad=%llu blobs_staged_kib=%llu paused_thermal=%d",
+      static_cast<unsigned long long>(warmed), static_cast<unsigned long long>(skipped_bad),
+      static_cast<unsigned long long>(fadvise_bytes >> 10), paused_thermal ? 1 : 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2906,11 +3156,13 @@ int main(int argc, char** argv) {
   const char* relay = nullptr;
   const char* shaders_dir = nullptr;
   const char* cache_dir = nullptr;
+  const char* vulkan_driver = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   bool surface_ram_explicit = false;
   bool profile_auto = true;
   bool afbc_enabled = true;
+  bool hw_video_enabled = true;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -2947,17 +3199,23 @@ int main(int argc, char** argv) {
       profile_auto = strcmp(argv[++arg], "off") != 0;
     } else if (!strcmp(argv[arg], "--afbc") && arg + 1 < argc) {
       afbc_enabled = strcmp(argv[++arg], "0") != 0;
+    } else if (!strcmp(argv[arg], "--hw-video") && arg + 1 < argc) {
+      hw_video_enabled = strcmp(argv[++arg], "0") != 0;
+    } else if (!strcmp(argv[arg], "--vulkan-driver") && arg + 1 < argc) {
+      vulkan_driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--shaders-dir") && arg + 1 < argc) {
       shaders_dir = argv[++arg];
     } else if (!strcmp(argv[arg], "--cache-dir") && arg + 1 < argc) {
       cache_dir = argv[++arg];
+    } else if (!strcmp(argv[arg], "--prewarm-pso") && arg + 1 < argc) {
+      g_prewarm_pso = strcmp(argv[++arg], "0") != 0;
     } else {
       break;
     }
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--affinity auto] [--probe-bench] [--profile auto|off] [--afbc 0|1] [--shaders-dir DIR] [--cache-dir DIR] [--no-batch] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--affinity auto] [--probe-bench] [--profile auto|off] [--afbc 0|1] [--hw-video 0|1] [--vulkan-driver PATH] [--shaders-dir DIR] [--cache-dir DIR] [--prewarm-pso 0|1] [--no-batch] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -2965,8 +3223,11 @@ int main(int argc, char** argv) {
             "  --probe-bench    emit startup device-create latency telemetry for auto-benchmarking\n"
             "  --profile auto   probe Vulkan/RAM/CPU/Storage and auto-export DeviceProfile defaults\n"
             "  --afbc 0|1       enable AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT for Arm AFBC zero-copy\n"
+            "  --hw-video 0|1   enable AMediaCodec zero-copy H.264/H.265 8-bit NV12 hardware video decode\n"
+            "  --vulkan-driver P optional custom Vulkan ICD .so path (Turnip/PanVK; falls back to stock)\n"
             "  --shaders-dir D  directory of surgical SPIR-V replacement shaders (IDROID_SHADERS_DIR)\n"
             "  --cache-dir D    root directory for decoupled SPIR-V & atomic VkPipelineCache persistence\n"
+            "  --prewarm-pso 0|1 background idle Vulkan PSO & shader blob pre-warming (default: 1)\n"
             "  --trace          -v, and a line for each command buffer the GPU completed\n"
             "  --trace-draws    --trace plus per-draw pipeline/scissor/texture detail\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
@@ -2976,8 +3237,32 @@ int main(int argc, char** argv) {
   }
   if (shaders_dir && shaders_dir[0]) setenv("IDROID_SHADERS_DIR", shaders_dir, 1);
   if (cache_dir && cache_dir[0]) setenv("IDROID_SHADER_CACHE_DIR", cache_dir, 1);
+  setenv("IDROID_HW_VIDEO_DECODE", hw_video_enabled ? "1" : "0", 1);
+  setenv("IDROID_IDLE_PSO_PREWARM", g_prewarm_pso ? "1" : "0", 1);
+
+  static idroid::driver::DriverLoadResult g_vulkan_driver =
+      idroid::driver::init_vulkan_driver(vulkan_driver);
+  say("vulkan-driver: mode=%s name=\"%s\" fallback=%d (%s)",
+      idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.driver_name.c_str(),
+      g_vulkan_driver.used_fallback ? 1 : 0, g_vulkan_driver.detail.c_str());
+
+  const idroid::video::HardwareVideoCaps hw_video_caps =
+      idroid::video::probe_hardware_decoders(hw_video_enabled);
+  say("hw-video: enabled=%d mediandk=%d h264=%d(%s) hevc=%d(%s) (%s)",
+      hw_video_caps.enabled ? 1 : 0, hw_video_caps.mediandk_available ? 1 : 0,
+      hw_video_caps.h264_hw ? 1 : 0,
+      hw_video_caps.h264_decoder.empty() ? "-" : hw_video_caps.h264_decoder.c_str(),
+      hw_video_caps.hevc_hw ? 1 : 0,
+      hw_video_caps.hevc_decoder.empty() ? "-" : hw_video_caps.hevc_decoder.c_str(),
+      hw_video_caps.detail.c_str());
+
   if (profile_auto) {
-    const idroid::profile::DeviceProfile detected = idroid::profile::DeviceProfile::detect_current(cache_dir);
+    idroid::profile::DeviceProfile detected = idroid::profile::DeviceProfile::detect_current(cache_dir);
+    detected.custom_driver_mode = idroid::driver::mode_name(g_vulkan_driver.mode);
+    detected.custom_driver_name = g_vulkan_driver.driver_name;
+    detected.hw_video_enabled = hw_video_caps.enabled;
+    detected.hw_video_h264 = hw_video_caps.h264_hw;
+    detected.hw_video_hevc = hw_video_caps.hevc_hw;
     detected.export_env();
     g_wait_spin_us = detected.wait_spin_us;
     if (!surface_ram_explicit && detected.recommended_surface_ram_mib > 0) {
@@ -3030,6 +3315,7 @@ int main(int argc, char** argv) {
   static Host host;
   static DisplayOut display(say);
   display.set_pressure_callback([](uint32_t thermal, uint32_t trim, uint32_t glass_permille, uint32_t hz) {
+    g_live_thermal_status.store(thermal, std::memory_order_release);
     if (glass_permille >= 250 && glass_permille <= 1000) {
       g_live_glass_permille.store(glass_permille, std::memory_order_release);
       using SetGlassFn = void (*)(uint32_t);
@@ -3054,6 +3340,9 @@ int main(int argc, char** argv) {
       }
   }).detach();
   say("listening on %s", path);
+  if (g_prewarm_pso && cache_dir && cache_dir[0]) {
+    std::thread(run_idle_pso_prewarm, std::string(cache_dir)).detach();
+  }
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {

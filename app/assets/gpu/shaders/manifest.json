@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "packVersion": "1.0.0",
+  "packName": "iDroid Core Surgical SPIR-V Pack",
+  "shaderCount": 7,
+  "shaders": [
+    {
+      "key": "dual_kawase_down",
+      "tier": "tier1",
+      "stage": "frag",
+      "entrypoint": "idroid_dual_kawase_down",
+      "hash16": "73027885d89285c9",
+      "path": "tier1/73027885d89285c9.frag.spv",
+      "bytes": 156,
+      "sha256": "c0dc886a2f9f9eaf8e731bea01526a35f495f85d22fc211bc8cd9bff9175c25e",
+      "compiler": "idroid-spv-asm",
+      "purpose": "Tier-1 Liquid Glass 5-tap Dual-Kawase downsample (preserves Mali AFBC)"
+    },
+    {
+      "key": "dual_kawase_up",
+      "tier": "tier1",
+      "stage": "frag",
+      "entrypoint": "idroid_dual_kawase_up",
+      "hash16": "2997c49bfdec4d3b",
+      "path": "tier1/2997c49bfdec4d3b.frag.spv",
+      "bytes": 152,
+      "sha256": "16c54e6c5d409022acbbdd43f23a0d42d112b661b3d89d6570973fd6431b9213",
+      "compiler": "idroid-spv-asm",
+      "purpose": "Tier-1 Liquid Glass 9-tap Dual-Kawase upsample (preserves Mali AFBC)"
+    },
+    {
+      "key": "two_plane_blend",
+      "tier": "tier1",
+      "stage": "frag",
+      "entrypoint": "fixed_frag_lph_cph",
+      "hash16": "54c5b29793509d7c",
+      "path": "tier1/54c5b29793509d7c.frag.spv",
+      "bytes": 152,
+      "sha256": "1ff0656f6f7d3c0a825724b11a7a1a8779767a3350c089beac1f5c7c27a7bd96",
+      "compiler": "idroid-spv-asm",
+      "purpose": "Safe TwoPlaneBlend replacement resolving reims-vgpu #472"
+    },
+    {
+      "key": "luma_boost_copy",
+      "tier": "tier2",
+      "stage": "frag",
+      "entrypoint": "luma_boost_lph",
+      "hash16": "c55803dfb8f24d7b",
+      "path": "tier2/c55803dfb8f24d7b.frag.spv",
+      "bytes": 152,
+      "sha256": "15f4bf881927b1b594dc76441c52848f9a2aa94b599822a4721605b1571887e4",
+      "compiler": "idroid-spv-asm",
+      "purpose": "Copy-safe attachment read replacement resolving Adreno/Mali self-read refusals"
+    },
+    {
+      "key": "passthrough_vert",
+      "tier": "common",
+      "stage": "vert",
+      "entrypoint": "idroid_quarantine_vert",
+      "hash16": "5ebad23963469236",
+      "path": "common/5ebad23963469236.vert.spv",
+      "bytes": 144,
+      "sha256": "95c9ef53ddb94aed2b7414e26b1490e41f1d2886525029a75372ada989e01bad",
+      "compiler": "idroid-spv-asm",
+      "purpose": "Minimal fullscreen-triangle vertex quarantine fallback"
+    },
+    {
+      "key": "passthrough_frag",
+      "tier": "common",
+      "stage": "frag",
+      "entrypoint": "idroid_quarantine_frag",
+      "hash16": "8d510532805cf7f4",
+      "path": "common/8d510532805cf7f4.frag.spv",
+      "bytes": 156,
+      "sha256": "63baba06e923b0a66d6bda7aec66cc133bc759345687e9c59945283cc0c443ef",
+      "compiler": "idroid-spv-asm",
+      "purpose": "Minimal transparent fragment quarantine fallback"
+    },
+    {
+      "key": "passthrough_comp",
+      "tier": "common",
+      "stage": "comp",
+      "entrypoint": "idroid_quarantine_comp",
+      "hash16": "c6b5654709f9ee32",
+      "path": "common/c6b5654709f9ee32.comp.spv",
+      "bytes": 168,
+      "sha256": "b6c9944ee4864323f05da7db66d6435da78a9604d6b3b4bcff1ad996b64488bd",
+      "compiler": "idroid-spv-asm",
+      "purpose": "Minimal no-op compute quarantine fallback"
+    }
+  ]
+}

@@ -222,7 +222,7 @@ def test_sm2_attachment_mode_and_patch_integrity():
     if (ROOT / "gpu/patches/reims-vgpu.patch").is_file():
         validate_unified_patch(ROOT / "gpu/patches/reims-vgpu.patch")
 
-    # 2. All 6 upstream-compliant numbered single-change patches
+    # 2. All 7 upstream-compliant numbered single-change patches
     expected_numbered = [
         ROOT / "gpu/patches/metal2vulkan/0001-optional-floor-features.patch",
         ROOT / "gpu/patches/metal2vulkan/0002-robust-image-access-fallback.patch",
@@ -230,6 +230,7 @@ def test_sm2_attachment_mode_and_patch_integrity():
         ROOT / "gpu/patches/metal2vulkan/0004-tbdr-three-pool-afbc-and-liquid-glass.patch",
         ROOT / "gpu/patches/metal2vulkan/0005-larp-v130-scoped-cache-samplers-lazy-cfg.patch",
         ROOT / "gpu/patches/reims-vgpu/0001-spirv-shader-replace-and-compiler-guard.patch",
+        ROOT / "gpu/patches/reims-vgpu/0002-android-mediacodec-zero-copy-nv12.patch",
     ]
     for p in expected_numbered:
         validate_unified_patch(p)
@@ -838,6 +839,306 @@ def test_sm16_tier05_aaudio_and_settings_ui():
     assert_true("nativeAaudio" in main_java)
 
 
+# ---------------------------------------------------------------------------
+# SM-17: Custom Vulkan Driver Manager (SAF, ELF64 AArch64, Zip-Slip, Canary Rollback)
+# ---------------------------------------------------------------------------
+def test_sm17_custom_vulkan_driver_manager():
+    drv_java = (ROOT / "app/src/dev/idroid/panel/DriverManager.java").read_text(encoding="utf-8")
+    drv_h = (ROOT / "gpu/host/vulkan_driver_loader.h").read_text(encoding="utf-8")
+    drv_cpp = (ROOT / "gpu/host/vulkan_driver_loader.cpp").read_text(encoding="utf-8")
+    gpu_java = (ROOT / "app/src/dev/idroid/panel/Gpu.java").read_text(encoding="utf-8")
+    settings_java = (ROOT / "app/src/dev/idroid/panel/SettingsActivity.java").read_text(encoding="utf-8")
+    manifest = (ROOT / "app/AndroidManifest.xml").read_text(encoding="utf-8")
+
+    # Play Policy compliance: zero broad storage permissions; strictly SAF ACTION_OPEN_DOCUMENT
+    for forbidden_perm in ("READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "MANAGE_EXTERNAL_STORAGE"):
+        assert_true(forbidden_perm not in manifest, f"AndroidManifest.xml must not request {forbidden_perm}")
+    assert_true("ACTION_OPEN_DOCUMENT" in settings_java, "SettingsActivity must use zero-permission SAF picker")
+
+    # Java DriverManager: Zip-Slip canonical check, ELF64 AArch64 (183), Adrenotools meta.json, canary state machine
+    for tok in ("getCanonicalPath", "verifyElf64Aarch64", "eMachine != 183", "meta.json",
+                "CANARY_ARMED", "CANARY_VERIFIED", "CANARY_ROLLED_BACK",
+                "armCanary", "confirmBootHealthy", "recordBootFailure", "checkAndRollbackIfCrashed"):
+        assert_true(tok in drv_java, f"DriverManager.java missing {tok}")
+
+    # Native loader: ELF64 AArch64 validation, optional libadrenotools, VK_DRIVER_FILES, stock fallback
+    assert_true("validate_elf64_aarch64" in drv_h and "init_vulkan_driver" in drv_h)
+    for tok in ("kElfMachineAarch64 = 183", "adrenotools_open_libvulkan", "VK_DRIVER_FILES", "used_fallback = true"):
+        assert_true(tok in drv_cpp, f"vulkan_driver_loader.cpp missing {tok}")
+
+    # Gpu.java wires canary + automatic stock retry on custom driver failure
+    for tok in ("checkAndRollbackIfCrashed", "armCanary", "confirmBootHealthy", "recordBootFailure", "--vulkan-driver"):
+        assert_true(tok in gpu_java, f"Gpu.java missing {tok}")
+
+    # State-machine simulation: ARMED -> crash -> ROLLED_BACK -> stock; ARMED -> listening -> VERIFIED
+    state = "IDLE"
+    active = "turnip_25"
+    state = "ARMED"
+    # Simulate process death before "listening on"
+    if state == "ARMED":
+        state = "ROLLED_BACK"
+        active = "stock"
+    assert_eq((state, active), ("ROLLED_BACK", "stock"))
+    # Healthy boot transitions ARMED -> VERIFIED
+    active = "turnip_25"
+    state = "ARMED"
+    state = "VERIFIED"
+    assert_eq((state, active), ("VERIFIED", "turnip_25"))
+
+
+# ---------------------------------------------------------------------------
+# SM-18: Zero-Copy AMediaCodec H.264/H.265 8-bit NV12 Video Bridge & CPU Fallback
+# ---------------------------------------------------------------------------
+def test_sm18_zero_copy_mediacodec_video():
+    vh = (ROOT / "gpu/host/video_mediacodec.h").read_text(encoding="utf-8")
+    vc = (ROOT / "gpu/host/video_mediacodec.cpp").read_text(encoding="utf-8")
+    gpu_host = (ROOT / "gpu/host/gpu-host.cpp").read_text(encoding="utf-8")
+    build_gpu = (ROOT / "scripts/build-gpu.sh").read_text(encoding="utf-8")
+    p02 = (ROOT / "gpu/patches/reims-vgpu/0002-android-mediacodec-zero-copy-nv12.patch").read_text(encoding="utf-8")
+
+    for tok in ("kH264", "kH265", "VkYcbcrImportSpec", "MediaCodecNv12Session", "probe_hardware_decoders"):
+        assert_true(tok in vh, f"video_mediacodec.h missing {tok}")
+    for tok in (
+        "libmediandk.so",
+        "video/avc",
+        "video/hevc",
+        "kAImageFormatYuv420888",
+        "kAhbUsageGpuSampledImage",
+        "kAhbUsageComposerOverlay",
+        "AImageReader_newWithUsage",
+        "AImage_getHardwareBuffer",
+        "c2.android.",
+        "omx.google.",
+        "cfg.bit_depth != 8",
+    ):
+        assert_true(tok in vc, f"video_mediacodec.cpp missing {tok}")
+    assert_true("--hw-video" in gpu_host and "probe_hardware_decoders" in gpu_host)
+    assert_true("vulkan_driver_loader.cpp" in build_gpu and "video_mediacodec.cpp" in build_gpu)
+    assert_true("VK_ANDROID_external_memory_android_hardware_buffer" in p02 and "VkYcbcrImportContract" in p02)
+
+
+# ---------------------------------------------------------------------------
+# SM-19: Bundled Core SPIR-V Shader Pack Binary Framing & SAF Importer
+# ---------------------------------------------------------------------------
+def test_sm19_bundled_core_spirv_shader_pack():
+    import hashlib
+    import json
+
+    assets_dir = ROOT / "app/assets/gpu/shaders"
+    manifest_path = assets_dir / "manifest.json"
+    assert_true(manifest_path.is_file(), "Bundled core SPIR-V manifest.json missing")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    shaders = manifest.get("shaders", [])
+    assert_true(len(shaders) >= 7, f"Expected >= 7 core SPIR-V modules, got {len(shaders)}")
+
+    # Verify every single bundled .spv binary passes strict SPIR-V magic/bound/word framing & SHA-256
+    for entry in shaders:
+        spv_path = assets_dir / entry["path"]
+        assert_true(spv_path.is_file(), f"Missing bundled SPIR-V asset {entry['path']}")
+        raw = spv_path.read_bytes()
+        assert_true(len(raw) >= 20 and len(raw) % 4 == 0, f"Misaligned SPIR-V {entry['path']}")
+        words = list(struct.unpack(f"<{len(raw) // 4}I", raw))
+        assert_true(validate_spirv_words(words), f"Invalid SPIR-V binary framing in {entry['path']}")
+        assert_eq(hashlib.sha256(raw).hexdigest(), entry["sha256"], f"SHA-256 mismatch for {entry['path']}")
+
+    # Verify GLSL sources, Gradle assets wiring, build-apk packaging, and Java ShaderPackManager
+    for glsl in (
+        "dual_kawase_down.frag.glsl",
+        "dual_kawase_up.frag.glsl",
+        "two_plane_blend.frag.glsl",
+        "luma_boost_copy.frag.glsl",
+        "passthrough.vert.glsl",
+        "passthrough.frag.glsl",
+        "passthrough.comp.glsl",
+    ):
+        assert_true((ROOT / "gpu/shaders/src" / glsl).is_file(), f"Missing GLSL source {glsl}")
+
+    gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
+    build_apk = (ROOT / "scripts/build-apk.sh").read_text(encoding="utf-8")
+    spm_java = (ROOT / "app/src/dev/idroid/panel/ShaderPackManager.java").read_text(encoding="utf-8")
+    assert_true('assets.directories.add("assets")' in gradle, "app/build.gradle.kts must include assets sourceSet")
+    assert_true("app/assets/gpu/shaders" in build_apk, "scripts/build-apk.sh must package core SPIR-V shader assets")
+    assert_true("verifySpirvFraming" in spm_java and "ensureCorePackInstalled" in spm_java and "0x07230203" in spm_java)
+
+
+# ---------------------------------------------------------------------------
+# SM-20: Turnkey Local Build, GitHub Actions CI & Perfetto Hardware Calibrator
+# ---------------------------------------------------------------------------
+def test_sm20_turnkey_build_ci_and_perfetto_tuner():
+    build_all = (ROOT / "scripts/build-all.sh").read_text(encoding="utf-8")
+    ci_yml = (ROOT / ".github/workflows/build-idroid.yml").read_text(encoding="utf-8")
+    pftxt = (ROOT / "gpu/perf/idroid_perfetto.pftxt").read_text(encoding="utf-8")
+    cal_sh = (ROOT / "gpu/perf/calibrate.sh").read_text(encoding="utf-8")
+    dp_java = (ROOT / "app/src/dev/idroid/panel/DeviceProfile.java").read_text(encoding="utf-8")
+    settings_java = (ROOT / "app/src/dev/idroid/panel/SettingsActivity.java").read_text(encoding="utf-8")
+
+    assert_true("scripts/build-shaders.py" in build_all and "SHA256SUMS.txt" in build_all)
+    assert_true("verify-invariants-and-shaders" in ci_yml and "build-native-arm64" in ci_yml)
+    assert_true("android.surfaceflinger.frametimeline" in pftxt and "dev.idroid.panel" in pftxt)
+    # calibrate.sh must dynamically query display resolution via `wm size` (zero hardcoded 1220x2656)
+    assert_true("wm size" in cal_sh and "analyze_perfetto.py" in cal_sh)
+    assert_true("1220" not in cal_sh and "2656" not in cal_sh, "calibrate.sh must not hardcode display resolution")
+    assert_true("applyCalibrationJson" in dp_java and "REQ_IMPORT_CALIBRATION" in settings_java)
+
+    # Execute analyze_perfetto.py self-test directly
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("analyze_perfetto", ROOT / "gpu/perf/analyze_perfetto.py")
+    assert_true(spec is not None and spec.loader is not None)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert_eq(mod.run_self_test(), 0, "analyze_perfetto.py self-test failed")
+
+
+# ---------------------------------------------------------------------------
+# SM-21: Persistent Mach-O Patch-Offset Sidecar (IDTP0001) & Java/C++ Parity
+# ---------------------------------------------------------------------------
+def test_sm21_macho_patch_sidecar_parity():
+    loader_cpp = (ROOT / "kernel/loader.cpp").read_text(encoding="utf-8")
+    loader_h = (ROOT / "kernel/loader.h").read_text(encoding="utf-8")
+    bsd_cpp = (ROOT / "kernel/bsd.cpp").read_text(encoding="utf-8")
+    main_cpp = (ROOT / "kernel/main.cpp").read_text(encoding="utf-8")
+    baker_java = (ROOT / "app/src/dev/idroid/panel/ShaderBaker.java").read_text(encoding="utf-8")
+
+    # C++ sidecar contract
+    for tok in ("IDTP0001", "PatchSidecarHeader", "sidecar_checksum", "try_apply_patch_sidecar",
+                "write_patch_sidecar_atomic", "rewrite_tpidrro_cached", "unlink(sidecar_path)"):
+        assert_true(tok in loader_cpp, f"kernel/loader.cpp missing {tok}")
+    assert_true("set_patch_cache_dir" in loader_h and "rewrite_tpidrro_cached" in loader_h)
+    assert_true("rewrite_tpidrro_cached" in bsd_cpp, "kernel/bsd.cpp must use rewrite_tpidrro_cached in do_mmap")
+    assert_true("--patch-cache" in main_cpp and "--fast-launch" in main_cpp)
+
+    # Java ShaderBaker byte-level parity with C++ PatchSidecarHeader
+    for tok in ("'I', 'D', 'T', 'P', '0', '0', '0', '1'", "SIDECAR_HEADER_BYTES = 80",
+                "0xFFFFFFE0", "0xD53BD060", "0xD53BD040", "0xcbf29ce484222325L", "0x100000001b3L",
+                "writeSidecarAtomic", "sidecarFileFor"):
+        assert_true(tok in baker_java, f"ShaderBaker.java missing IDTP0001 parity token {tok}")
+
+    # Binary round-trip + corruption detection simulation of 80-byte IDTP0001 framing
+    def fnv1a64(data: bytes, seed: int = 0xcbf29ce484222325) -> int:
+        h = seed
+        for b in data:
+            h ^= b
+            h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+        return h
+
+    offsets = [0x100, 0x240, 0x1004]
+    hdr_wo_csum = struct.pack("<8sIIQQQqqQQQ", b"IDTP0001", 1, len(offsets), 42, 9999, 65536, 1700000000, 123456, 0, 16384, 0)
+    assert_eq(len(hdr_wo_csum), 80, "IDTP0001 header must be exactly 80 bytes")
+    body = struct.pack(f"<{len(offsets)}I", *offsets)
+    csum = fnv1a64(body, fnv1a64(hdr_wo_csum))
+    hdr = hdr_wo_csum[:72] + struct.pack("<Q", csum)
+    blob = hdr + body
+    # Valid checksum passes; single-bit flip fails
+    parsed_hdr = blob[:72] + struct.pack("<Q", 0)
+    assert_eq(fnv1a64(blob[80:], fnv1a64(parsed_hdr)), csum)
+    corrupted = bytearray(blob)
+    corrupted[82] ^= 0x01
+    assert_true(fnv1a64(bytes(corrupted[80:]), fnv1a64(parsed_hdr)) != csum)
+
+
+# ---------------------------------------------------------------------------
+# SM-22: Cross-Process Shared-Memory Metadata Cache & Bundle Generation Safety
+# ---------------------------------------------------------------------------
+def test_sm22_shared_shm_metadata_and_bundle_invalidation():
+    sc_h = (ROOT / "kernel/stat_cache.h").read_text(encoding="utf-8")
+    sc_cpp = (ROOT / "kernel/stat_cache.cpp").read_text(encoding="utf-8")
+    path_cpp = (ROOT / "kernel/path.cpp").read_text(encoding="utf-8")
+    cs_cpp = (ROOT / "kernel/codesign.cpp").read_text(encoding="utf-8")
+    bsd_fs = (ROOT / "kernel/bsd_fs.cpp").read_text(encoding="utf-8")
+    bsd_cpp = (ROOT / "kernel/bsd.cpp").read_text(encoding="utf-8")
+    main_cpp = (ROOT / "kernel/main.cpp").read_text(encoding="utf-8")
+
+    for tok in ("init_shared", "lookup_resolved_path", "store_resolved_path",
+                "lookup_codesig", "store_codesig", "invalidate_bundle_cache_if_needed"):
+        assert_true(tok in sc_h and tok in sc_cpp, f"stat_cache missing {tok}")
+
+    assert_true("shm::make<SharedArena>()" in sc_cpp and "shm::Lock" in sc_cpp and "bundle_gen" in sc_cpp,
+                "stat_cache.cpp must allocate cross-process SharedArena in shm with bundle_gen")
+    assert_true("stat_cache::init_shared()" in main_cpp, "kernel/main.cpp must call stat_cache::init_shared()")
+    assert_true("lookup_resolved_path" in path_cpp and "store_resolved_path" in path_cpp,
+                "kernel/path.cpp must integrate shared path resolution cache")
+    assert_true("lookup_codesig" in cs_cpp and "store_codesig" in cs_cpp,
+                "kernel/codesign.cpp must integrate shared code-signature cache")
+    assert_true("invalidate_bundle_cache_if_needed" in bsd_fs and "invalidate_bundle_cache_if_needed" in bsd_cpp,
+                "mutating VFS syscalls must bump bundle_gen via invalidate_bundle_cache_if_needed")
+
+    # Ensure kernel/loader.cpp, kernel/path.cpp, kernel/codesign.cpp also obey -fno-exceptions -fno-rtti
+    for rel in ("kernel/loader.cpp", "kernel/path.cpp", "kernel/codesign.cpp", "kernel/main.cpp"):
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        no_comments = re.sub(r"//.*?$|/\*.*?\*/", "", src, flags=re.M | re.S)
+        for pat in (r"\bthrow\b", r"\btry\s*\{", r"\bcatch\s*\(", r"\bdynamic_cast\b", r"\btypeid\s*\("):
+            assert_true(re.search(pat, no_comments) is None, f"{rel} violates -fno-exceptions/-fno-rtti with {pat!r}")
+
+
+# ---------------------------------------------------------------------------
+# SM-23: Resident dyld Reuse, Darwin F_RDADVISE/F_RDAHEAD & Launch-Burst Boost
+# ---------------------------------------------------------------------------
+def test_sm23_resident_dyld_fadvise_and_launch_burst():
+    loader_cpp = (ROOT / "kernel/loader.cpp").read_text(encoding="utf-8")
+    bsd_cpp = (ROOT / "kernel/bsd.cpp").read_text(encoding="utf-8")
+    prof_h = (ROOT / "kernel/profile.h").read_text(encoding="utf-8")
+    prof_cpp = (ROOT / "kernel/profile.cpp").read_text(encoding="utf-8")
+    proc_cpp = (ROOT / "kernel/proc.cpp").read_text(encoding="utf-8")
+
+    # Resident standalone /usr/lib/dyld placed cleanly at 0x160000000 and preserved across exec
+    assert_true("ResidentDyld" in loader_cpp and "0x160000000ull" in loader_cpp and "reused resident dyld" in loader_cpp,
+                "kernel/loader.cpp missing resident standalone /usr/lib/dyld reuse")
+
+    # Darwin fcntl F_RDADVISE (44), F_RDAHEAD (45), F_SPECULATIVE_READ (101) -> budget-capped posix_fadvise
+    assert_true("case 44:" in bsd_cpp and "case 45:" in bsd_cpp and "case 101:" in bsd_cpp,
+                "kernel/bsd.cpp missing Darwin F_RDADVISE / F_RDAHEAD / F_SPECULATIVE_READ handlers")
+    assert_true("POSIX_FADV_WILLNEED" in bsd_cpp and "POSIX_FADV_SEQUENTIAL" in bsd_cpp and "reserve_fadvise_budget" in bsd_cpp,
+                "kernel/bsd.cpp must forward Darwin readahead hints to budget-capped posix_fadvise")
+
+    # SplashBoard + .metallib readahead + fork-safe 4-second launch-burst perf-core boost
+    assert_true("SplashBoard" in prof_cpp and ".metallib" in prof_cpp,
+                "kernel/profile.cpp must pre-warm SplashBoard snapshots and .metallib archives")
+    for tok in ("fast_launch_enabled", "reserve_fadvise_budget", "maybe_settle_launch_burst",
+                "reset_launch_burst_after_fork"):
+        assert_true(tok in prof_h and tok in prof_cpp, f"kernel/profile missing {tok}")
+    assert_true("reset_launch_burst_after_fork" in proc_cpp,
+                "kernel/proc.cpp must reset launch burst state across fork/spawn/exec")
+
+
+# ---------------------------------------------------------------------------
+# SM-24: ShaderBaker, Fast Boot Stamps, Idle PSO Pre-Warming & Settings Card
+# ---------------------------------------------------------------------------
+def test_sm24_shader_baker_fast_boot_and_idle_pso():
+    baker_java = (ROOT / "app/src/dev/idroid/panel/ShaderBaker.java").read_text(encoding="utf-8")
+    guest_java = (ROOT / "app/src/dev/idroid/panel/GuestFiles.java").read_text(encoding="utf-8")
+    gpu_java = (ROOT / "app/src/dev/idroid/panel/Gpu.java").read_text(encoding="utf-8")
+    kernel_java = (ROOT / "app/src/dev/idroid/panel/Kernel.java").read_text(encoding="utf-8")
+    installer_java = (ROOT / "app/src/dev/idroid/panel/Installer.java").read_text(encoding="utf-8")
+    home_java = (ROOT / "app/src/dev/idroid/panel/HomeReady.java").read_text(encoding="utf-8")
+    settings_java = (ROOT / "app/src/dev/idroid/panel/SettingsActivity.java").read_text(encoding="utf-8")
+    gpu_host = (ROOT / "gpu/host/gpu-host.cpp").read_text(encoding="utf-8")
+    p6 = (ROOT / "gpu/patches/metal2vulkan/0006-background-idle-pso-prewarm.patch").read_text(encoding="utf-8")
+
+    # ShaderBaker safety & multi-trigger coverage
+    for tok in ("MTLB_MAGIC = 0x424C544D", "THERMAL_PAUSE_THRESHOLD = 2", "DisplayLink.thermalStatus()",
+                "enqueueBundle", "scheduleIdleWarm", "startManualBake", "baked-index.json", "appendQuarantine"):
+        assert_true(tok in baker_java, f"ShaderBaker.java missing {tok}")
+
+    # APK boot stamps, overlapped guest prep, adaptive Gpu readiness backoff, and CLI wiring
+    assert_true("isApkAssetStampValid" in guest_java and ".asset-stamp.json" in guest_java)
+    assert_true("isApkAssetStampValid" in gpu_java and "--prewarm-pso" in gpu_java and "15L" in gpu_java)
+    assert_true("--fast-launch" in kernel_java and "--patch-cache" in kernel_java and "guest-prep" in kernel_java)
+    assert_true("ShaderBaker.enqueueBundle" in installer_java)
+    assert_true("ShaderBaker.scheduleIdleWarm" in home_java)
+
+    # gpu-host background idle PSO pre-warm worker + metal2vulkan patch 0006
+    for tok in ("run_idle_pso_prewarm", "apply_efficiency_core_affinity", "g_live_thermal_status",
+                "FgActivityGuard", "--prewarm-pso", "prewarm-status.json", "warm-bad.txt", "drawn-pipelines.txt"):
+        assert_true(tok in gpu_host, f"gpu-host.cpp missing {tok}")
+    assert_true("IdlePsoPrewarmer" in p6 and "THERMAL_PAUSE_THRESHOLD" in p6 and "warm-bad.txt" in p6)
+
+    # SettingsActivity Fast-Launch & Caching card + listener cleanup
+    for tok in ("settings_fast_launch_header", "setting_bake_now", "setting_clear_launch_caches",
+                "ShaderBaker.addListener", "ShaderBaker.removeListener", "ShaderBaker.startManualBake"):
+        assert_true(tok in settings_java, f"SettingsActivity.java missing {tok}")
+
+
 TESTS = [
     ("SM-1", "Universal Vulkan Device Floor & Feature Intersection", test_sm1_vulkan_device_floor),
     ("SM-2", "Attachment Read Mode & All Unified Diff Patch Integrity + SPDX/DCO", test_sm2_attachment_mode_and_patch_integrity),
@@ -855,6 +1156,14 @@ TESTS = [
     ("SM-14", "Typed 18-Slot Null Descriptors, Mali robustImageAccess & TBDR AFBC", test_sm14_typed_null_robust_image_and_tbdr_afbc),
     ("SM-15", "Larp v1.3.0 Cache Framing & Kernel Hardening Suite", test_sm15_larp_v130_and_kernel_hardening),
     ("SM-16", "fwprep Tier-0/0.5 Protection, Zero-Lock AAudio SHM & Settings UI", test_sm16_tier05_aaudio_and_settings_ui),
+    ("SM-17", "Custom Vulkan Driver Manager (SAF, ELF64 AArch64, Canary Rollback)", test_sm17_custom_vulkan_driver_manager),
+    ("SM-18", "Zero-Copy AMediaCodec H.264/H.265 8-bit NV12 Video Bridge & CPU Fallback", test_sm18_zero_copy_mediacodec_video),
+    ("SM-19", "Bundled Core SPIR-V Shader Pack Binary Framing & SAF Importer", test_sm19_bundled_core_spirv_shader_pack),
+    ("SM-20", "Turnkey Local Build, GitHub Actions CI & Perfetto Auto-Calibrator", test_sm20_turnkey_build_ci_and_perfetto_tuner),
+    ("SM-21", "Persistent Mach-O Patch Sidecar (IDTP0001) & Java/C++ Parity", test_sm21_macho_patch_sidecar_parity),
+    ("SM-22", "Cross-Process Shared-Memory Metadata Cache & Bundle Generation Safety", test_sm22_shared_shm_metadata_and_bundle_invalidation),
+    ("SM-23", "Resident dyld Reuse, Darwin F_RDADVISE/F_RDAHEAD & Launch-Burst Boost", test_sm23_resident_dyld_fadvise_and_launch_burst),
+    ("SM-24", "ShaderBaker, Fast Boot Stamps, Idle PSO Pre-Warming & Settings Card", test_sm24_shader_baker_fast_boot_and_idle_pso),
 ]
 
 

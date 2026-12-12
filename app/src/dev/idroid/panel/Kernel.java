@@ -54,9 +54,27 @@ final class Kernel {
         if (cfg.lowRamMode) cmd.add("--low-ram");
         cmd.add("--stat-cache");
         cmd.add(cfg.statCacheEnabled ? "1" : "0");
-        GuestFiles.install(c, rootDir);  // the speaker's driver, the app installer
-        GuestFiles.syncLaunchdProfile(c, rootDir, cfg.lowRamMode, cfg.minimalServices);
-        cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
+        cmd.add("--fast-launch");
+        cmd.add(cfg.fastLaunchEnabled ? "1" : "0");
+        if (cfg.fastLaunchEnabled && cfg.patchOffsetCache) {
+            File patchDir = DeviceProfile.patchCacheDir(c);
+            patchDir.mkdirs();
+            cmd.add("--patch-cache");
+            cmd.add(patchDir.getPath());
+        }
+        // Overlap guest asset/profile sync with GPU host Vulkan initialization before spawning launchd.
+        Thread guestPrep = new Thread(() -> {
+            GuestFiles.install(c, rootDir);  // the speaker's driver, the app installer
+            GuestFiles.syncLaunchdProfile(c, rootDir, cfg.lowRamMode, cfg.minimalServices);
+        }, "guest-prep");
+        guestPrep.start();
+        java.util.List<String> gpuOpts = Gpu.start(c, home);  // hardware rendering, where the GPU's host starts
+        try {
+            guestPrep.join();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        cmd.addAll(gpuOpts);
         cmd.addAll(lines(new File(home, "ikernel.args")));
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);

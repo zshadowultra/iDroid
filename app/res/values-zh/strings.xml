@@ -149,10 +149,19 @@
     <string name="setting_cache_cleared">已清理 %1$s 着色器/管线缓存</string>
     <string name="setting_reset_quarantine">重置着色器隔离列表（已隔离 %1$d 项）</string>
     <string name="setting_quarantine_cleared">已清空 %1$d 项着色器隔离记录</string>
-    <string name="setting_reset_quarantine">重置着色器隔离列表（已隔离 %1$d 项）</string>
-    <string name="setting_quarantine_cleared">已清空 %1$d 项着色器隔离记录</string>
+    <string name="setting_custom_driver_header">自定义 Vulkan 驱动（Turnip / PanVK）</string>
+    <string name="setting_custom_driver_stock">系统自带驱动</string>
+    <string name="setting_import_driver">导入自定义驱动（.zip）</string>
+    <string name="setting_remove_driver">移除当前自定义驱动</string>
+    <string name="setting_driver_imported">已导入 Vulkan 驱动：%1$s</string>
+    <string name="setting_driver_removed">已移除自定义驱动并恢复系统驱动</string>
+    <string name="setting_driver_rollback_banner">启动失败后已将 %1$s 自动回退到系统自带驱动。</string>
+    <string name="setting_shader_pack_summary">核心 SPIR-V 着色器包 v%1$s · 共 %2$d 项生效（已导入 %3$d 项）</string>
+    <string name="setting_import_shader_pack">导入着色器包（.zip / .spv）</string>
+    <string name="setting_reset_shader_pack">重置为内置核心着色器</string>
+    <string name="setting_shader_pack_reset">已恢复 %1$d 个内置核心 SPIR-V 着色器</string>
 
-    <string name="settings_display_header">显示、垂直同步与帧率控制</string>
+    <string name="settings_display_header">显示、视频硬解与帧率控制</string>
     <string name="setting_refresh_cap">刷新率上限</string>
     <string name="setting_vsync">硬件 VSync（AChoreographer）</string>
     <string name="setting_vsync_desc">使用系统硬件垂直同步时间戳驱动 iOS CADisplayLink。</string>
@@ -160,6 +169,8 @@
     <string name="setting_adpf_desc">向 Android 调度器汇报帧耗时，在动画期间保持大核与 GPU 频率。</string>
     <string name="setting_afbc">AFBC 零拷贝合成</string>
     <string name="setting_afbc_desc">在 AHardwareBuffer 表面启用 Arm 帧缓冲压缩以降低内存带宽占用。</string>
+    <string name="setting_hw_video">硬件视频解码（H.264 / H.265）</string>
+    <string name="setting_hw_video_desc">通过零拷贝 AMediaCodec 8-bit NV12 硬解视频，10-bit 或不支持的码流自动回退至 CPU。</string>
     <string name="setting_native_aaudio">低延迟原生音频（AAudio）</string>
     <string name="setting_native_aaudio_desc">使用无锁原生 AAudio 环形缓冲直出音频，消除 Java GC 抖动并降低延迟。</string>
     <string name="setting_thermal_policy">温控与内存回收策略</string>
@@ -178,8 +189,28 @@
     <string name="setting_pinned_pill">始终保持悬浮设置按钮</string>
     <string name="setting_pinned_pill_desc">进入 iOS 主屏幕后仍保留半透明设置按钮（三指长按随时可打开设置）。</string>
 
-    <string name="settings_diag_header">诊断与日志</string>
+    <string name="settings_fast_launch_header">极速启动与缓存</string>
+    <string name="setting_fast_launch">极速启动加速</string>
+    <string name="setting_fast_launch_desc">跨进程常驻 /usr/lib/dyld，在共享内存中缓存路径与代码签名，并为新启动的 App 提供短暂性能爆发。</string>
+    <string name="setting_patch_cache">持久化 Mach-O 补丁偏移缓存</string>
+    <string name="setting_patch_cache_desc">将 arm64 tpidrro/tpidr 指令偏移缓存到磁盘，后续启动跳过全量二进制扫描。</string>
+    <string name="setting_auto_bake">安装与空闲时自动烘焙着色器</string>
+    <string name="setting_auto_bake_desc">在安装 IPA 后及主屏空闲时预扫描二进制并烘焙 .metallib 着色器（机身发热时自动暂停）。</string>
+    <string name="setting_idle_pso_prewarm">空闲时预热 Vulkan 管线（PSO）</string>
+    <string name="setting_idle_pso_prewarm_desc">前台 GPU 空闲时在能效核上按 drawn-pipelines.txt 预热高频管线缓存。</string>
+    <string name="setting_bake_now">立即烘焙着色器并预热缓存</string>
+    <string name="setting_bake_cancel">取消烘焙（%1$s）</string>
+    <string name="setting_bake_started">正在后台烘焙着色器并预扫描应用二进制…</string>
+    <string name="setting_bake_cancelled">已取消着色器烘焙</string>
+    <string name="setting_bake_done">极速启动缓存已就绪（%1$d 项补丁缓存 · %2$d 项着色器）</string>
+    <string name="setting_bake_paused_thermal">因设备温度偏高已自动暂停烘焙</string>
+    <string name="setting_clear_launch_caches">清理启动与补丁缓存（%1$s）</string>
+    <string name="setting_launch_caches_cleared">已清理 %1$s 启动与 Mach-O 补丁缓存</string>
+
+    <string name="settings_diag_header">诊断、校准与日志</string>
     <string name="setting_log_viewer">查看 %1$s</string>
-    <string name="settings_log_empty">尚未在 files/%1$s 生成日志。</string>
+    <string name="setting_log_empty">尚未在 files/%1$s 生成日志。</string>
+    <string name="setting_import_calibration">导入 Perfetto 校准配置（.json）</string>
+    <string name="setting_calibration_applied">已应用校准配置：%1$s</string>
     <string name="settings_copy_diag">复制硬件与配置摘要</string>
 </resources>

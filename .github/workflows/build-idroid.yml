@@ -1,0 +1,115 @@
+name: Build iDroid Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_native_gpu:
+        description: "Build native arm64 ikernel + reims-vgpu + gpu-host"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-invariants-and-shaders:
+    name: Verify Shaders, Formal Invariants & Gradle APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify Core SPIR-V Shader Pack
+        run: |
+          python3 scripts/build-shaders.py --check
+          python3 gpu/perf/analyze_perfetto.py --self-test
+
+      - name: Run 20 Formal Invariant Checks
+        run: python3 tests/host/verify_invariants.py
+
+      - name: Shell syntax verification
+        run: |
+          bash -n scripts/build-all.sh
+          bash -n scripts/build-gpu.sh
+          bash -n scripts/build-apk.sh
+          bash -n gpu/perf/calibrate.sh
+
+      - name: Assemble Android Panel Debug APK (Gradle)
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug
+
+      - name: Upload Gradle Panel APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-panel-gradle-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+  build-native-arm64:
+    name: Cross-Compile Native ARM64 (ikernel + reims-vgpu + gpu-host)
+    runs-on: ubuntu-latest
+    needs: verify-invariants-and-shaders
+    if: github.event_name != 'workflow_dispatch' || inputs.build_native_gpu == 'true'
+    env:
+      NDK_VERSION: "29.0.14206865"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Set up Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Android NDK 29 & SDK Build-Tools
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;${NDK_VERSION}" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" >/dev/null
+          echo "ANDROID_NDK=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build ikernel + reims-vgpu + gpu-host + APK
+        run: |
+          chmod +x scripts/build-all.sh scripts/build.sh scripts/build-gpu.sh scripts/build-apk.sh scripts/gpu-sources.sh
+          scripts/build-all.sh
+
+      - name: Upload Native ARM64 APK & Checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-arm64-release-bundle
+          path: |
+            build/apk/idroid.apk
+            build/apk/SHA256SUMS.txt
+          retention-days: 14

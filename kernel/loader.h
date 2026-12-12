@@ -1,7 +1,9 @@
-// Builds a guest process image: the shared cache, the commpages, the main executable and
-// the initial stack dyld expects (KernelArgs).
+// Builds a guest process image: the shared cache, the commpages, the main executable,
+// resident pre-patched /usr/lib/dyld, persistent Mach-O patch-offset sidecar caching,
+// and the initial stack dyld expects (KernelArgs).
 #pragma once
 #include <cstdint>
+#include <sys/stat.h>
 
 namespace idroid::loader {
 
@@ -16,6 +18,9 @@ struct SharedCache {
 };
 extern SharedCache g_cache;
 
+// Configure persistent on-disk Mach-O tpidrro/tpidr patch-offset sidecar cache directory.
+void set_patch_cache_dir(const char* host_dir);
+
 // (device, inode) -> guest path for the files the kernel opened itself (fsgetpath).
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path);
 const char* known_path(uint64_t dev, uint64_t ino);
@@ -23,10 +28,10 @@ const char* known_path(uint64_t dev, uint64_t ino);
 // Maps every subcache found in the guest directory with the cache (resolved under the
 // root). Fatal on failure.
 void map_shared_cache(const char* guest_dir);
-// Resets guest VM and prepares the shared cache for a fresh exec: when this process
-// inherited pristine read-only/RX shared cache mappings, keeps them intact and only
-// remaps the writable subcache data segments; otherwise performs a full vm::reset +
-// map_shared_cache.
+// Resets guest VM and prepares the shared cache (and resident /usr/lib/dyld RO segments)
+// for a fresh exec: when this process inherited pristine read-only/RX mappings, keeps them
+// intact and only remaps the writable subcache data segments; otherwise performs a full
+// vm::reset + map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
 
 struct Image {
@@ -34,10 +39,14 @@ struct Image {
   uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid
   uint64_t dev = 0, ino = 0;
 };
-// Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
+// Maps /usr/lib/dyld (MH_DYLINKER) at a slide (or reuses resident pre-patched RO/RX + trampoline).
 int map_dylinker(const char* guest_path, Image* out);
-// Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
+// Rewrites `mrs xN, tpidrro_el0` -> `mov xN, x18` and `mrs xN, tpidr_el0` -> `mov xN, xzr`.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// Sidecar-accelerated tpidrro/tpidr rewrite keyed by (dev, ino, size, mtime, file_off, len).
+// On sidecar hit, patches only recorded offsets without faulting untouched pages; on miss or
+// corruption, auto-evicts, performs full scan, and writes the sidecar atomically.
+void rewrite_tpidrro_cached(const struct stat& st, uint64_t file_off, uint64_t addr, uint64_t len);
 // Maps a thin arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 

@@ -8,6 +8,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "stat_cache.h"
 
 namespace idroid::path {
 namespace {
@@ -77,11 +78,27 @@ int chdir(const char* guest) {
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
             const char* base) {
-  // pending: the rest of the path still to walk; out: the resolved guest prefix.
-  char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
+
+  // Fast path: check cross-process shared resolved-path cache for absolute immutable &
+  // read-only app bundle paths before walking components with host lstat() syscalls.
+  if (guest[0] == '/') {
+    char cached_guest[kMax];
+    if (stat_cache::lookup_resolved_path(guest, follow_last, cached_guest, sizeof cached_guest)) {
+      if (guest_out) strcpy(guest_out, cached_guest);
+      if (strncmp(cached_guest, "/dev/", 5) == 0) {
+        strcpy(host_out, cached_guest);
+        return 0;
+      }
+      if (!to_host(cached_guest, host_out)) return darwin::ENAMETOOLONG_;
+      return 0;
+    }
+  }
+
+  // pending: the rest of the path still to walk; out: the resolved guest prefix.
+  char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   memcpy(pending, guest, plen + 1);
   size_t olen;
   if (guest[0] == '/') {
@@ -131,6 +148,9 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     return 0;
   }
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
+  if (guest[0] == '/') {
+    stat_cache::store_resolved_path(guest, follow_last, out, host_out);
+  }
   ILOG(kPath, "path %s -> %s", guest, host_out);
   return 0;
 }

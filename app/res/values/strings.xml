@@ -151,10 +151,19 @@
     <string name="setting_cache_cleared">Cleared %1$s of shader/PSO cache</string>
     <string name="setting_reset_quarantine">Reset Shader Quarantine (%1$d quarantined)</string>
     <string name="setting_quarantine_cleared">Cleared %1$d quarantined shader entries</string>
-    <string name="setting_reset_quarantine">Reset Shader Quarantine (%1$d quarantined)</string>
-    <string name="setting_quarantine_cleared">Cleared %1$d quarantined shader entries</string>
+    <string name="setting_custom_driver_header">Custom Vulkan Driver (Turnip / PanVK)</string>
+    <string name="setting_custom_driver_stock">System Stock</string>
+    <string name="setting_import_driver">Import Custom Driver (.zip)</string>
+    <string name="setting_remove_driver">Remove Active Custom Driver</string>
+    <string name="setting_driver_imported">Imported Vulkan driver: %1$s</string>
+    <string name="setting_driver_removed">Removed custom driver and restored System Stock</string>
+    <string name="setting_driver_rollback_banner">Auto-rolled back %1$s to System Stock after startup failure.</string>
+    <string name="setting_shader_pack_summary">Core SPIR-V Pack v%1$s · %2$d active (%3$d imported)</string>
+    <string name="setting_import_shader_pack">Import Shader Pack (.zip / .spv)</string>
+    <string name="setting_reset_shader_pack">Reset Shaders to Bundled Core</string>
+    <string name="setting_shader_pack_reset">Restored %1$d bundled core SPIR-V shaders</string>
 
-    <string name="settings_display_header">Display, VSync &amp; Frame Pacing</string>
+    <string name="settings_display_header">Display, Video &amp; Frame Pacing</string>
     <string name="setting_refresh_cap">Refresh Rate Cap</string>
     <string name="setting_vsync">Hardware VSync (AChoreographer)</string>
     <string name="setting_vsync_desc">Drive iOS CADisplayLink from hardware display VSync timestamps.</string>
@@ -162,6 +171,8 @@
     <string name="setting_adpf_desc">Report frame durations to Android\'s scheduler to keep big cores and GPU boosted during animations.</string>
     <string name="setting_afbc">AFBC Zero-Copy Compositing</string>
     <string name="setting_afbc_desc">Enable Arm Frame Buffer Compression on AHardwareBuffer surfaces to save LPDDR bandwidth.</string>
+    <string name="setting_hw_video">Hardware Video Decode (H.264 / H.265)</string>
+    <string name="setting_hw_video_desc">Use zero-copy AMediaCodec 8-bit NV12 AHardwareBuffer decode with automatic CPU fallback for 10-bit or unsupported streams.</string>
     <string name="setting_native_aaudio">Low-Latency Native Audio (AAudio)</string>
     <string name="setting_native_aaudio_desc">Stream PCM audio through a zero-lock native AAudio ring buffer to eliminate GC jitter and reduce latency.</string>
     <string name="setting_thermal_policy">Thermal &amp; Memory Trim Policy</string>
@@ -180,8 +191,28 @@
     <string name="setting_pinned_pill">Keep Settings Button Always Visible</string>
     <string name="setting_pinned_pill_desc">Keep a subtle floating settings button visible even after iOS reaches the Home Screen (3-finger long-press always opens Settings).</string>
 
-    <string name="settings_diag_header">Diagnostics &amp; Logs</string>
+    <string name="settings_fast_launch_header">Fast-Launch &amp; Caching</string>
+    <string name="setting_fast_launch">Fast-Launch Acceleration</string>
+    <string name="setting_fast_launch_desc">Keep /usr/lib/dyld resident across spawns, share kernel path/code-signature cache in RAM, and boost app launch burst.</string>
+    <string name="setting_patch_cache">Persistent Mach-O Patch Cache</string>
+    <string name="setting_patch_cache_desc">Cache arm64 tpidrro/tpidr instruction offsets on disk so subsequent app launches skip full binary scanning.</string>
+    <string name="setting_auto_bake">Auto-Bake Shaders on Install &amp; Idle</string>
+    <string name="setting_auto_bake_desc">Pre-scan Mach-O binaries and bake .metallib shaders after IPA install and while idle (pauses automatically when warm).</string>
+    <string name="setting_idle_pso_prewarm">Idle Vulkan PSO Pre-Warming</string>
+    <string name="setting_idle_pso_prewarm_desc">Pre-warm hot Vulkan pipelines from drawn-pipelines.txt on efficiency cores when foreground GPU is idle.</string>
+    <string name="setting_bake_now">Bake Shaders &amp; Warm Caches Now</string>
+    <string name="setting_bake_cancel">Cancel Bake (%1$s)</string>
+    <string name="setting_bake_started">Baking shaders &amp; pre-scanning app binaries…</string>
+    <string name="setting_bake_cancelled">Shader bake cancelled</string>
+    <string name="setting_bake_done">Fast-launch caches ready (%1$d patch sidecars · %2$d shaders)</string>
+    <string name="setting_bake_paused_thermal">Paused baking due to device temperature</string>
+    <string name="setting_clear_launch_caches">Clear Launch &amp; Patch Caches (%1$s)</string>
+    <string name="setting_launch_caches_cleared">Cleared %1$s of launch &amp; Mach-O patch caches</string>
+
+    <string name="settings_diag_header">Diagnostics, Calibration &amp; Logs</string>
     <string name="setting_log_viewer">View %1$s</string>
-    <string name="settings_log_empty">No log found at files/%1$s yet.</string>
+    <string name="setting_log_empty">No log found at files/%1$s yet.</string>
+    <string name="setting_import_calibration">Import Perfetto Calibration (.json)</string>
+    <string name="setting_calibration_applied">Applied calibration: %1$s</string>
     <string name="settings_copy_diag">Copy Hardware &amp; Profile Summary</string>
 </resources>

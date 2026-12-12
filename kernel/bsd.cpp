@@ -157,7 +157,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
+  if (fd >= 0 && (lflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))) {
+    stat_cache::invalidate_bundle_cache_if_needed(host_path);
+  }
   if (fd >= 0) profile::prewarm_if_icon_cache(fd, host_path);
+  profile::maybe_settle_launch_burst();
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }
@@ -232,7 +236,8 @@ Sys do_mmap(const uint64_t* a) {
     struct stat st;
     if (fstat(fd, &st) == 0 && st.st_size > off) {
       uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
-      loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
+      loader::rewrite_tpidrro_cached(st, static_cast<uint64_t>(off), addr,
+                                     (in_file < len ? in_file : len) & ~3ull);
     }
     mprotect(r, len, prot);
   } else if (!anon && fd >= 0 && (prot & PROT_READ) && !(prot & PROT_WRITE)) {
@@ -288,12 +293,32 @@ Sys do_fcntl(const uint64_t* a) {
       strncpy(gp<char>(arg), guest, 1024);
       return Sys::ok();
     }
-    case 48:   // F_NOCACHE
-    case 44:   // F_RDADVISE
+    case 44: { // F_RDADVISE: struct radvisory { off_t ra_offset; int ra_count; }
+      if (profile::fast_launch_enabled() && arg && vm::range_in_guest(arg, 12)) {
+        int64_t ra_offset = 0;
+        int32_t ra_count = 0;
+        memcpy(&ra_offset, gp<uint8_t>(arg), 8);
+        memcpy(&ra_count, gp<uint8_t>(arg) + 8, 4);
+        constexpr int32_t kMaxSingleAdvise = 16 << 20;  // 16 MiB clamp per hint
+        if (ra_offset >= 0 && ra_count > 0) {
+          uint64_t clamped = static_cast<uint64_t>(ra_count > kMaxSingleAdvise ? kMaxSingleAdvise : ra_count);
+          if (profile::reserve_fadvise_budget(clamped)) {
+            posix_fadvise(fd, static_cast<off_t>(ra_offset), static_cast<off_t>(clamped),
+                          POSIX_FADV_WILLNEED);
+          }
+        }
+      }
+      return Sys::ok();
+    }
     case 45:   // F_RDAHEAD
+    case 101:  // F_SPECULATIVE_READ
+      if (profile::fast_launch_enabled() && arg != 0) {
+        posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+      }
+      return Sys::ok();
+    case 48:   // F_NOCACHE
     case 51:   // F_FULLFSYNC
     case 85:   // F_BARRIERFSYNC
-    case 101:  // F_SPECULATIVE_READ
       return Sys::ok();
     case 59:   // F_ADDSIGS
     case 61:   // F_ADDFILESIGS

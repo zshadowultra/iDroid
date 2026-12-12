@@ -87,7 +87,9 @@ final class Installer {
                 toast(c, c.getString(found < 0 ? R.string.ipa_not_zip : R.string.ipa_no_payload, name));
                 return;
             }
-            if (!part.renameTo(new File(inbox, entry))) throw new IOException("cannot rename " + part);
+            File ready = new File(inbox, entry);
+            if (!part.renameTo(ready)) throw new IOException("cannot rename " + part);
+            ShaderBaker.enqueueBundle(c, ready);
         } catch (IOException | SecurityException e) {
             Log.e(TAG, "cannot unpack " + uri, e);
             deleteAll(part);
@@ -95,6 +97,7 @@ final class Installer {
             return;
         }
         wake(new File(inbox, ".wake"));
+        ShaderBaker.scheduleIdleWarm(c);
     }
 
     /** Payload/ of the IPA into `to`. 0: done; -1: not a ZIP archive; 1: no Payload/ in it. */

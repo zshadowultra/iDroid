@@ -28,8 +28,80 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
-        copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+        File audioDst = new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver");
+        File installerDst = new File(root, "usr/libexec/idroid-installd");
+        if (isApkAssetStampValid(c, "guest_files", audioDst, installerDst)) {
+            return;
+        }
+        copy(c, "assets/audio/iDroidAudio.driver/", audioDst);
         if (copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0) installerJob(c, root);
+        writeApkAssetStamp(c, "guest_files");
+    }
+
+    private static File assetStampFile(Context c) {
+        return new File(Kernel.home(c), "gpu/.asset-stamp.json");
+    }
+
+    private static String currentApkSignature(Context c) {
+        try {
+            String src = c.getApplicationInfo().sourceDir;
+            android.content.pm.PackageInfo pi = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
+            long ver = android.os.Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+            return src + "|" + pi.lastUpdateTime + "|" + ver;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** Returns true when the APK signature matches the stored stamp and all required extracted targets exist. */
+    static boolean isApkAssetStampValid(Context c, String key, File... requiredOutputs) {
+        String sig = currentApkSignature(c);
+        if (sig.isEmpty()) return false;
+        for (File f : requiredOutputs) {
+            if (f == null || !f.exists()) return false;
+        }
+        File stamp = assetStampFile(c);
+        if (!stamp.isFile() || stamp.length() == 0 || stamp.length() > 16384) return false;
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(
+                    new String(readAll(stamp), java.nio.charset.StandardCharsets.UTF_8));
+            return sig.equals(obj.optString(key, ""));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Atomically records the current APK signature under `key` in gpu/.asset-stamp.json. */
+    static synchronized void writeApkAssetStamp(Context c, String key) {
+        String sig = currentApkSignature(c);
+        if (sig.isEmpty()) return;
+        File stamp = assetStampFile(c);
+        File parent = stamp.getParentFile();
+        if (parent != null) parent.mkdirs();
+        org.json.JSONObject obj = new org.json.JSONObject();
+        if (stamp.isFile() && stamp.length() > 0 && stamp.length() <= 16384) {
+            try {
+                obj = new org.json.JSONObject(new String(readAll(stamp), java.nio.charset.StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            obj.put(key, sig);
+            File tmp = new File(stamp.getPath() + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(obj.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                fos.getFD().sync();
+            }
+            if (!tmp.renameTo(stamp)) tmp.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static long clearBootStamps(Context c) {
+        File stamp = assetStampFile(c);
+        long freed = stamp.isFile() ? stamp.length() : 0L;
+        if (stamp.exists()) stamp.delete();
+        return freed;
     }
 
     /**

@@ -38,6 +38,7 @@ android {
             manifest.srcFile("AndroidManifest.xml")
             java.directories.add("src")
             res.directories.add("res")
+            assets.directories.add("assets")
         }
     }
 

@@ -17,6 +17,7 @@
 #include "path.h"
 #include "profile.h"
 #include "signals.h"
+#include "stat_cache.h"
 #include "threads.h"
 #include "ipc.h"
 #include "shm.h"
@@ -37,8 +38,8 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--affinity auto|off] [--low-ram] [--stat-cache 0|1] [--scratch DIR] "
-          "/guest/program [args...]\n");
+          "[--affinity auto|off] [--low-ram] [--stat-cache 0|1] [--fast-launch 0|1] "
+          "[--patch-cache DIR] [--scratch DIR] /guest/program [args...]\n");
   exit(2);
 }
 
@@ -78,9 +79,11 @@ int main(int argc, char** argv) {
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
+  const char* patch_cache = nullptr;
   bool affinity_auto = true;
   bool low_ram = false;
   bool stat_cache_enabled = true;
+  bool fast_launch_enabled = true;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -134,6 +137,8 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--low-ram")) low_ram = true;
     else if (!strcmp(argv[i], "--stat-cache") && i + 1 < argc) stat_cache_enabled = atoi(argv[++i]) != 0;
+    else if (!strcmp(argv[i], "--fast-launch") && i + 1 < argc) fast_launch_enabled = atoi(argv[++i]) != 0;
+    else if (!strcmp(argv[i], "--patch-cache") && i + 1 < argc) patch_cache = argv[++i];
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
@@ -144,7 +149,8 @@ int main(int argc, char** argv) {
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
   log_init();
-  profile::init(affinity_auto, low_ram, stat_cache_enabled);
+  profile::init(affinity_auto, low_ram, stat_cache_enabled, fast_launch_enabled);
+  if (patch_cache) loader::set_patch_cache_dir(patch_cache);
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   {
@@ -161,6 +167,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  stat_cache::init_shared();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
