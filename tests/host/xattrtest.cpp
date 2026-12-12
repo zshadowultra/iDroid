@@ -96,6 +96,7 @@ int main() {
       check(darwin::set_owner(sock, -1, 0, 1, true) == 0, "set_owner(follow) on Unix socket");
       check(darwin::set_owner(sock, -1, 0, 0, false) == 0, "reset set_owner on Unix socket");
       check(darwin::set_guest_flags(sock, -1, 0x20, false) == 0, "set_guest_flags on Unix socket");
+      check(darwin::set_guest_mode(sock, -1, 0640, false) == 0, "set_guest_mode on Unix socket");
     } else if (errno == EACCES) {
       printf("skip bound Unix socket path checks (EACCES in %s)\n", dir);
     } else {
@@ -108,6 +109,9 @@ int main() {
     printf("ok create FIFO\n");
     check(darwin::set_owner(fifo, -1, 0, 1, false) == 0, "set_owner on FIFO");
     check(darwin::set_guest_flags(fifo, -1, 0x20, false) == 0, "set_guest_flags on FIFO");
+    // A mode is kept the same way: the host has one for the FIFO, and the xattr that would
+    // record the guest's own is refused on it, which must not fail the call.
+    check(darwin::set_guest_mode(fifo, -1, 0640, false) == 0, "set_guest_mode on FIFO");
   } else if (errno == EACCES) {
     printf("skip FIFO checks (EACCES in %s)\n", dir);
   } else {
@@ -117,6 +121,7 @@ int main() {
   check(symlink("reg", lnk) == 0, "create symlink");
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");
   check(darwin::set_guest_flags(lnk, -1, 0x20, false) == 0, "set_guest_flags(nofollow) on symlink");
+  check(darwin::set_guest_mode(lnk, -1, 0640, false) == 0, "set_guest_mode(nofollow) on symlink");
 
   // Error handling for missing paths and invalid descriptors is preserved.
   check(darwin::set_owner(missing, -1, 0, 1, false) == darwin::ENOENT_, "set_owner ENOENT on missing path");
