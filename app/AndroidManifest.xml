@@ -62,7 +62,7 @@
             android:name=".UpdateActivity"
             android:exported="false"
             android:launchMode="singleTask"
-            android:taskAffinity="dev.idroid.panel.update"
+            android:taskAffinity="dev.adroid.update"
             android:excludeFromRecents="true"
             android:configChanges="screenSize|smallestScreenSize|orientation|screenLayout"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
