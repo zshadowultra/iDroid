@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "signals.h"
 
 #include <cstdint>
@@ -7,6 +9,7 @@
 #include <time.h>
 #include <cstdlib>
 #include <signal.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -21,6 +24,8 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "commpage.h"
+#include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -306,8 +311,12 @@ ThreadHost* thread_prepare() {
   dump_signal_mask(SIG_UNBLOCK);
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
-  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0)
-    ILOG(kLoad, "PR_PAC_SET_ENABLED_KEYS failed (no PAuth or kernel < 5.13)");
+  // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
+  // with them cannot run the cache with its keys on, which needs the key-control prctl
+  // (Linux 5.13, or a backport such as Android 5.10 GKI) to turn off.
+  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 && (getauxval(AT_HWCAP) & HWCAP_PACA))
+    fatal("the processor has pointer authentication, and its keys cannot be turned off "
+          "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later, or a kernel with the backport)");
   return th;
 }
 
@@ -497,9 +506,9 @@ bool emulate_sysreg(ucontext_t* uc) {
     case 0xF78D:  // S3_6_C15_C1_5: SPRR/TPRO permission (JIT write protect): no-op
     case 0xDE85:  // S3_3_C13_C0_5: TPIDR2_EL0 (SME) when the host lacks it
       break;
-    case 0xE7D6:  // S3_4_C15_C10_6: ACNTPCT_EL0 -> CNTVCT
+    case 0xE7D6:  // S3_4_C15_C10_6: ACNTPCT_EL0
     case 0xE7D5:  // S3_4_C15_C10_5
-      asm volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
+      value = commpage::absolute_time() - *reinterpret_cast<const uint64_t*>(vm::kCommpage + 0x88);
       break;
     default:
       return false;
@@ -580,10 +589,19 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   }
   // A write into memory that is being made shareable: it waited, and goes again.
   if (sig == SIGSEGV && vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
+  if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
   if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
       memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+  if ((sig == SIGSEGV || sig == SIGBUS) &&
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
+    return;
+  }
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
@@ -598,7 +616,21 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (f[0] <= fp) break;
       fp = f[0];
     }
-    if (si->si_code <= 0) kevent::dump_recent();  // sent by kill(1): a state dump was asked for
+    if (si->si_code <= 0) {
+      // Sent by kill(1): dump guest stacks of threads waiting in syscalls and recent kevents.
+      for (auto& slot : g_live) {
+        ThreadHost* lt = slot.load(std::memory_order_acquire);
+        if (!lt) continue;
+        ucontext_t* guc = lt->in_call;
+        if (guc && vm::in_guest(guc->uc_mcontext.pc)) {
+          logf("  guest tid %d pc %#llx lr %#llx", lt->host_tid,
+               (unsigned long long)guc->uc_mcontext.pc,
+               (unsigned long long)guc->uc_mcontext.regs[30]);
+          log_guest_frames(guc->uc_mcontext.regs[29]);
+        }
+      }
+      kevent::dump_recent();
+    }
     signal(sig, SIG_DFL);
     return;
   }
@@ -611,6 +643,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
+      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
@@ -664,6 +697,7 @@ void probes_arm() {
 }
 
 void install_signal_handlers() {
+  isa_compat::init();
   struct sigaction sa{};
   sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
@@ -677,7 +711,7 @@ void install_signal_handlers() {
 }
 
 void install_seccomp() {
-  // Trap every syscall whose pc is in [4 GiB, 64 GiB): the guest's code.
+  // Trap every syscall whose pc is in [kGuestLo, kGuestHi): the guest's code.
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
       BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 2),

@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zahadowultra <88608810+zshadowultra@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:30:00 +0530
+Subject: [PATCH] Carry the negotiated Mali capabilities on Core
+
+Core keeps the dynamically negotiated optional capabilities and
+the TBDR attachment-read policy from `mali_compat`, and answers
+them, so the rest of the runtime can ask the device instead of
+the driver. The `fill_skips` lines around them are already in
+the series (0001); only the Mali lines are new here.
+
+Hand-written port of the fork's single-file gpu/patches/metal2vulkan.patch
+content into the patch-series layout. The overlap with upstream's series
+was checked against the series patch texts only (no work sources in this
+sandbox); this patch needs `scripts/gpu-sources.sh save` verification
+against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ crates/metal2vulkan-runtime/src/device.rs | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index dac4e5495acae5c1ab57e408284c4cc4910aef2b..bcf81e27d5dbfc5a10a783555e0e32e3ad9c5684 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -272,6 +272,10 @@ pub(crate) struct Core {
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+     pub(crate) adreno_two_subpasses: bool,
++    /// Optional Vulkan capabilities negotiated dynamically for non-Adreno mobile drivers
++    /// such as Arm Mali-G610 Valhall (`crate::mali_compat`).
++    optional_caps: crate::mali_compat::OptionalCaps,
++    attachment_read_mode: crate::mali_compat::AttachmentReadMode,
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+@@ -981,6 +985,11 @@ impl Device {
+         imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
+             && coherence.is_some()
+             && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
++        // Arm Mali Valhall (e.g., Mali-G610 MC4): derive dynamic optional capabilities and safe
++        // TBDR attachment-read policy without altering Adreno or desktop behavior.
++        let optional_caps = crate::mali_compat::OptionalCaps::from_driver_id(vulkan12.driver_id);
++        let attachment_read_mode =
++            crate::mali_compat::select_attachment_read_mode(vulkan12.driver_id, optional_caps);
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -1020,6 +1029,8 @@ impl Device {
+             unified_memory,
+             fill_skips,
+             adreno_two_subpasses: fill_skips,
++            optional_caps,
++            attachment_read_mode,
+             counters,
+             ticks,
+             calibrated,
+@@ -2088,6 +2099,16 @@ impl Core {
+         self.fill_skips
+     }
+ 
++    /// Negotiated optional Vulkan capabilities for mobile TBDR drivers (Arm Mali-G610 Valhall).
++    pub(crate) fn optional_caps(&self) -> crate::mali_compat::OptionalCaps {
++        self.optional_caps
++    }
++
++    /// Safe programmable-blending (`[[color(n)]]`) read policy for this physical device.
++    pub(crate) fn attachment_read_mode(&self) -> crate::mali_compat::AttachmentReadMode {
++        self.attachment_read_mode
++    }
++
+     /// A block of `class` for `len` bytes ([`Pool::take`]).
+     ///
+     /// Err: what [`Pool::take`] returns; [`Limit::BlockLen`](crate::Limit::BlockLen) past the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Guest paths: the guest's "/" is the rootfs directory on the host. Symbolic links are
 // resolved here, component by component, so that absolute link targets stay inside the
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
@@ -28,5 +30,10 @@ int chdir(const char* guest);
 // on the result reports it.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
             const char* base_guest = nullptr);
+
+// Resolved host paths. After link fails, return the Linux errno or zero for
+// a shared NetworkCache body. unlink_file follows unlink(2)'s return convention.
+int link_fallback(const char* src, const char* dst, int error);
+int unlink_file(const char* name);
 
 }  // namespace idroid::path

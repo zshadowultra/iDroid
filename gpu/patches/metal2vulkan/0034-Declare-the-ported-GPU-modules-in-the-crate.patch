@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zahadowultra <88608810+zshadowultra@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:30:00 +0530
+Subject: [PATCH] Declare the ported GPU modules in the crate
+
+The four modules ported from the fork (Liquid Glass, Mali
+compatibility, cache persistence, shader replacement) join the
+crate beside `driver_guard`, which the series already declares.
+
+Hand-written port of the fork's single-file gpu/patches/metal2vulkan.patch
+content into the patch-series layout. The overlap with upstream's series
+was checked against the series patch texts only (no work sources in this
+sandbox); this patch needs `scripts/gpu-sources.sh save` verification
+against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ crates/metal2vulkan-runtime/src/lib.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index cc2e03c2d1bd84b81f4189fa952cc326f228bd33..c0b19475d039806a7e18729e7a55c13c5b80d8b1 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -28,6 +28,10 @@ mod depth_stencil;
+ mod device;
+ mod dgc;
+ mod driver_guard;
++mod liquid_glass;
++mod mali_compat;
++mod pipeline_cache_persist;
++mod shader_replace;
+ mod encoder;
+ mod error;
+ mod event;

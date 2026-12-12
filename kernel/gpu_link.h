@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The link between ikernel and the GPU's host process (--gpu SOCKET): a guest process's calls
 // on reims-vgpu's accelerator client, carried as they are to the process that holds the device
 // and does the accelerator kext's part for it (the control ring, the region's blocks, the
@@ -58,7 +60,10 @@ enum Op : uint32_t {
   // surface's pages itself. out[0] is 1 where the picture is in the display's own buffer as
   // the call returns (the host's window drew it, a copy on the GPU, ordered before any work
   // on the surface that comes after): the display reads the surface no more, so it may be
-  // drawn into again at once, while this picture is still on the screen.
+  // drawn into again at once, while this picture is still on the screen. in[1], where nonzero,
+  // is when the compositor gave the swap (its SwapEnd, CLOCK_MONOTONIC nanoseconds) and in[2]
+  // the panel's refresh period in nanoseconds: the host times its part of the frame, the swap
+  // to the window's picture of it, against the refresh (gpu/host/frame_hint.hpp).
   kPresent = 11,
 
   // Surfaces in place: the GPU works on an IOSurface's own pages (reims-vgpu's surface blocks,

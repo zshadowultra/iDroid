@@ -1,12 +1,167 @@
 #!/bin/sh
-# Builds and runs the host-side tests (tests/host) on the device.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Builds and runs the host-side tests (tests/host) on the device, or on this machine with
+# IDROID_TARGET=local (scripts/device.sh). Only there may build/host binaries brought from
+# another machine's build be run, where there is no NDK (it has none for arm64 Linux).
+#   scripts/test-host.sh [build]    build: only builds (for another machine to run)
 set -e
 cd "$(dirname "$0")/.."
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
-CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)/clang++"
+CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
+TARGET="${IDROID_TARGET:-shell}"
+case "$TARGET" in
+  shell|app|local) ;;
+  *) echo "IDROID_TARGET=$TARGET: shell, app or local" >&2; exit 1 ;;
+esac
 mkdir -p build/host
-"$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-  tests/host/locktest.cpp kernel/shm.cpp -o build/host/locktest
-adb push -q build/host/locktest /data/local/tmp/idroid/locktest >/dev/null
+if [ -x "$CXX" ]; then
+  # --gc-sections: the test calls into the kernel's own files, and drops what it does not.
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/locktest.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp \
+    -o build/host/locktest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/waittest.cpp kernel/shm.cpp -o build/host/waittest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/darwin.cpp -o build/host/socktest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/stattest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/stattest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/keventtest.cpp kernel/kevent.cpp -o build/host/keventtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/signtest.cpp -o build/host/signtest
+  # proctest drives kernel/proc.cpp's process table; --gc-sections drops what it
+  # does not reach, so only the pieces it calls have to be there.
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/proctest.cpp kernel/proc.cpp kernel/shm.cpp -o build/host/proctest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp -o build/host/msgtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    -o build/host/iokittest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/exctest.cpp kernel/exc.cpp -o build/host/exctest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iotest.cpp kernel/bsd_io.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/iotest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/torchtest.cpp kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp -o build/host/torchtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/machotest.cpp -o build/host/machotest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
+    tests/host/framehinttest.cpp -ldl -o build/host/framehinttest
+elif [ "$1" = build ] || [ "$TARGET" != local ]; then
+  echo "test-host.sh: no NDK ($NDK)" >&2
+  exit 1
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/proctest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/iosurfacetest ]; then
+  echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
+  exit 1
+fi
+# fdtest, iotest, xattrtest, keventtest and machotest need nothing of Android: without the NDK, this machine
+# builds them.
+if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+fi
+# socktest needs nothing of Android either.
+if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/darwin.cpp -o build/host/socktest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/machotest.cpp -o build/host/machotest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+fi
+# keventtest includes the kernel headers (an aarch64 context): it builds only on arm64.
+if [ "$TARGET" = local ] && [ ! -x build/host/keventtest ] && [ "$(uname -m)" = aarch64 ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/keventtest.cpp kernel/kevent.cpp -o build/host/keventtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp -o build/host/msgtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/memobjtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/signtest.cpp -o build/host/signtest
+fi
+# exctest needs nothing of Android either.
+if [ "$TARGET" = local ] && [ ! -x build/host/exctest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/exctest.cpp kernel/exc.cpp -o build/host/exctest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/iotest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/iotest.cpp kernel/bsd_io.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/iotest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/framehinttest.cpp -o build/host/framehinttest
+fi
+[ "$1" = build ] && exit 0
+if [ "$TARGET" = local ]; then
+  . scripts/device.sh
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/framehinttest
+  build/host/machotest
+  build/host/pathtest
+  build/host/fdtest
+  build/host/iotest
+  build/host/waittest
+  build/host/socktest
+  build/host/stattest
+  build/host/xattrtest
+  [ -x build/host/keventtest ] && build/host/keventtest
+  build/host/torchtest
+  build/host/signtest
+  build/host/proctest
+  build/host/msgtest
+  build/host/memobjtest
+  build/host/iokittest
+  build/host/exctest
+  build/host/iosurfacetest
+  build/host/framehinttest
+  exec build/host/locktest
+fi
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/framehinttest /data/local/tmp/idroid/ >/dev/null
+adb shell /data/local/tmp/idroid/machotest
+adb shell /data/local/tmp/idroid/pathtest
+adb shell /data/local/tmp/idroid/fdtest
+adb shell /data/local/tmp/idroid/iotest
+adb shell /data/local/tmp/idroid/waittest
+adb shell /data/local/tmp/idroid/socktest
+adb shell /data/local/tmp/idroid/stattest
+adb shell /data/local/tmp/idroid/xattrtest
+adb shell /data/local/tmp/idroid/keventtest
+adb shell /data/local/tmp/idroid/torchtest
+adb shell /data/local/tmp/idroid/signtest
+adb shell /data/local/tmp/idroid/proctest
+adb shell /data/local/tmp/idroid/msgtest
+adb shell /data/local/tmp/idroid/memobjtest
+adb shell /data/local/tmp/idroid/iokittest
+adb shell /data/local/tmp/idroid/exctest
+adb shell /data/local/tmp/idroid/iosurfacetest
+adb shell /data/local/tmp/idroid/framehinttest
 adb shell /data/local/tmp/idroid/locktest
+adb shell /data/local/tmp/idroid/iosurfacetest

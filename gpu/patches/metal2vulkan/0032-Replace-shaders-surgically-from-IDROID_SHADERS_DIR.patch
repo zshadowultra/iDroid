@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zahadowultra <88608810+zshadowultra@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:30:00 +0530
+Subject: [PATCH] Replace shaders surgically from IDROID_SHADERS_DIR
+
+Surgical SPIR-V shader replacement with canonical static sampler
+ordering and a lazy CFG fast-path gate, driven by the shaders
+directory the host passes.
+
+Hand-written port of the fork's single-file gpu/patches/metal2vulkan.patch
+content into the patch-series layout. The overlap with upstream's series
+was checked against the series patch texts only (no work sources in this
+sandbox); this patch needs `scripts/gpu-sources.sh save` verification
+against the pinned metal2vulkan sources before it is trusted beyond CI.
+---
+ .../src/shader_replace.rs                     | 147 ++++++++++++++++++
+ 1 file changed, 147 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/shader_replace.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/shader_replace.rs b/crates/metal2vulkan-runtime/src/shader_replace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed559e8989aa6710e767b8d1c52545c780ae042d
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/shader_replace.rs
+@@ -0,0 +1,147 @@
++//! Larp-inspired surgical SPIR-V shader replacement (`IDROID_SHADERS_DIR`), canonical static
++//! sampler ordering, and lazy CFG fast-path gating (Tracks G.2 & G.3).
++
++use std::path::Path;
++
++pub(crate) const SPIRV_MAGIC: u32 = 0x0723_0203;
++
++/// Interface contract that any replacement SPIR-V binary must satisfy to avoid UB.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct ShaderInterfaceSignature {
++    pub vertex_inputs: u32,
++    pub color_outputs: u32,
++    /// Sorted list of `(descriptor_set, binding, descriptor_type_raw)` required by the caller.
++    pub descriptor_bindings: Vec<(u32, u32, u32)>,
++}
++
++/// Deterministic 64-bit FNV-1a content hash of a Metal shader entrypoint + IR bytecode.
++pub(crate) fn content_hash64(entrypoint: &str, bytecode: &[u8]) -> u64 {
++    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
++    for &b in entrypoint.as_bytes() {
++        h ^= u64::from(b);
++        h = h.wrapping_mul(0x0000_0100_0000_01b3);
++    }
++    h ^= 0xff;
++    h = h.wrapping_mul(0x0000_0100_0000_01b3);
++    for &b in bytecode {
++        h ^= u64::from(b);
++        h = h.wrapping_mul(0x0000_0100_0000_01b3);
++    }
++    h
++}
++
++/// Validates SPIR-V header/word framing and rejects malformed binaries before passing to Vulkan.
++pub(crate) fn validate_spirv_words(words: &[u32]) -> Result<(), &'static str> {
++    if words.len() < 5 {
++        return Err("spirv shorter than 5-word header");
++    }
++    if words[0] != SPIRV_MAGIC {
++        return Err("invalid spirv magic");
++    }
++    let bound = words[3];
++    if bound == 0 {
++        return Err("spirv id bound is zero");
++    }
++    let mut i = 5usize;
++    while i < words.len() {
++        let wc = (words[i] >> 16) as usize;
++        if wc == 0 || i + wc > words.len() {
++            return Err("truncated or zero-length spirv instruction");
++        }
++        i += wc;
++    }
++    Ok(())
++}
++
++/// Checks that a candidate replacement strictly matches the intercepted Metal shader's interface.
++pub(crate) fn verify_interface_match(
++    expected: &ShaderInterfaceSignature,
++    candidate: &ShaderInterfaceSignature,
++) -> Result<(), &'static str> {
++    if expected.vertex_inputs != candidate.vertex_inputs {
++        return Err("vertex input count mismatch");
++    }
++    if expected.color_outputs != candidate.color_outputs {
++        return Err("color output count mismatch");
++    }
++    let mut a = expected.descriptor_bindings.clone();
++    let mut b = candidate.descriptor_bindings.clone();
++    a.sort_unstable();
++    b.sort_unstable();
++    if a != b {
++        return Err("descriptor binding interface mismatch");
++    }
++    Ok(())
++}
++
++/// Loads a tier-specific or universal SPIR-V replacement from `IDROID_SHADERS_DIR` if present
++/// and valid (`<hash>_t<tier>.spv`, falling back to `<hash>.spv`).
++pub(crate) fn load_replacement_spv(
++    shaders_dir: Option<&Path>,
++    hash: u64,
++    gpu_tier: u32,
++) -> Option<Vec<u32>> {
++    let dir = shaders_dir?;
++    let candidates = [
++        dir.join(format!("{hash:016x}_t{gpu_tier}.spv")),
++        dir.join(format!("{hash:016x}.spv")),
++    ];
++    for path in candidates {
++        let Ok(bytes) = std::fs::read(&path) else {
++            continue;
++        };
++        if bytes.len() < 20 || bytes.len() % 4 != 0 {
++            continue;
++        }
++        let words: Vec<u32> = bytes
++            .chunks_exact(4)
++            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
++            .collect();
++        if validate_spirv_words(&words).is_ok() {
++            return Some(words);
++        }
++    }
++    None
++}
++
++/// Canonical static sampler descriptor key (ported from `larpcity/larp` static sampler fix).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub(crate) struct StaticSamplerKey {
++    pub set: u32,
++    pub binding: u32,
++    pub mag_filter: u32,
++    pub min_filter: u32,
++    pub mipmap_mode: u32,
++    pub address_u: u32,
++    pub address_v: u32,
++    pub address_w: u32,
++    pub compare_op: u32,
++}
++
++/// Sorts static samplers into a deterministic canonical order so warm pipeline caches never
++/// diverge or suffer driver state mismatches across boots on Mali, Adreno, or Xclipse.
++pub(crate) fn canonicalize_static_samplers(samplers: &mut [StaticSamplerKey]) {
++    samplers.sort_unstable();
++}
++
++/// Fast-path CFG dominance gate (adapted from `larpcity/larp` #1769): single-block, loop-free
++/// CoreAnimation UI shaders skip full post-dominator graph construction.
++pub(crate) fn needs_full_cfg_dominance(block_count: u32, has_loops: bool) -> bool {
++    block_count > 1 || has_loops
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn canonical_sampler_order_is_permutation_invariant() {
++        let a = StaticSamplerKey { set: 0, binding: 1, mag_filter: 1, min_filter: 1, mipmap_mode: 0, address_u: 2, address_v: 2, address_w: 2, compare_op: 0 };
++        let b = StaticSamplerKey { set: 0, binding: 0, mag_filter: 0, min_filter: 0, mipmap_mode: 0, address_u: 0, address_v: 0, address_w: 0, compare_op: 0 };
++        let mut s1 = vec![a, b];
++        let mut s2 = vec![b, a];
++        canonicalize_static_samplers(&mut s1);
++        canonicalize_static_samplers(&mut s2);
++        assert_eq!(s1, s2);
++    }
++}

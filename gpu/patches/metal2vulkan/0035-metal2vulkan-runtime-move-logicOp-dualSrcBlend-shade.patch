@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sat, 12 Dec 2026 10:12:23 +0000
+Subject: [PATCH] metal2vulkan-runtime: move logicOp, dualSrcBlend,
+ shaderOutputViewportIndex, and calibratedTimestamps to optional floor
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+Moves mobile-divergent optional capabilities (`logicOp`, `dualSrcBlend`,
+`shaderOutputViewportIndex`, `VK_EXT_calibrated_timestamps`) out of the
+hard boot-time floor so Arm Mali-G610/G615 (#28), PowerVR CXTP (#16),
+and Adreno 735/Turnip (#108) negotiate capabilities per pipeline instead
+of falling back to CPU rendering. Keeps `shaderInt64` strictly mandatory.
+---
+ .../src/floor_optional.rs                     | 97 +++++++++++++++++++
+ 1 file changed, 97 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/floor_optional.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/floor_optional.rs b/crates/metal2vulkan-runtime/src/floor_optional.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..689dbb735f1d61191fd0e081364bbb351510e51f
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/floor_optional.rs
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Optional per-pipeline feature groups separated from the irreducible Vulkan floor.
++//!
++//! Hard floor (irreducible): Vulkan 1.1+, `timelineSemaphore`, `synchronization2`,
++//! `bufferDeviceAddress`, and `shaderInt64`.
++//!
++//! Optional groups (negotiated per device & enforced per pipeline):
++//! - `LOGIC_OP` (`VkPhysicalDeviceFeatures::logicOp`, absent on Mali-G610/G615 #28)
++//! - `DUAL_SOURCE_BLEND` (`VkPhysicalDeviceFeatures::dualSrcBlend`, absent on Mali-G610/G615)
++//! - `VIEWPORT_INDEX` (`VkPhysicalDeviceVulkan12Features::shaderOutputViewportIndex`, sole
++//!   blocker on PowerVR CXTP #16)
++//! - `CALIBRATION_EXTENSIONS` (`VK_EXT_calibrated_timestamps`, absent on Adreno 735 #108 and
++//!   vendor 5.15/6.6 kernels lacking `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`)
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct IrreducibleFloor {
++    pub vulkan_1_1: bool,
++    pub timeline_semaphore: bool,
++    pub synchronization2: bool,
++    pub buffer_device_address: bool,
++    pub shader_int64: bool,
++}
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(crate) struct OptionalFloorGroups {
++    pub logic_op: bool,
++    pub dual_src_blend: bool,
++    pub shader_output_viewport_index: bool,
++    pub shader_output_layer: bool,
++    pub calibrated_timestamps: bool,
++    pub null_descriptor: bool,
++    pub robust_image_access2: bool,
++    pub robust_image_access_fallback: bool,
++    pub attachment_feedback_loop_layout: bool,
++    pub dynamic_rendering_local_read: bool,
++    pub rasterization_order_attachment_access: bool,
++}
++
++impl OptionalFloorGroups {
++    /// Guarantees `VkDeviceCreateInfo` never enables a feature bit unreported by the driver.
++    pub(crate) fn intersect_reported(self, reported: Self) -> Self {
++        Self {
++            logic_op: self.logic_op && reported.logic_op,
++            dual_src_blend: self.dual_src_blend && reported.dual_src_blend,
++            shader_output_viewport_index: self.shader_output_viewport_index
++                && reported.shader_output_viewport_index,
++            shader_output_layer: self.shader_output_layer && reported.shader_output_layer,
++            calibrated_timestamps: self.calibrated_timestamps && reported.calibrated_timestamps,
++            null_descriptor: self.null_descriptor && reported.null_descriptor,
++            robust_image_access2: self.robust_image_access2 && reported.robust_image_access2,
++            robust_image_access_fallback: self.robust_image_access_fallback
++                && reported.robust_image_access_fallback,
++            attachment_feedback_loop_layout: self.attachment_feedback_loop_layout
++                && reported.attachment_feedback_loop_layout,
++            dynamic_rendering_local_read: self.dynamic_rendering_local_read
++                && reported.dynamic_rendering_local_read,
++            rasterization_order_attachment_access: self.rasterization_order_attachment_access
++                && reported.rasterization_order_attachment_access,
++        }
++    }
++
++    /// True when command buffers may emit untimed submits because calibrated timestamp domains
++    /// are unavailable on this vendor kernel (#108).
++    pub(crate) fn untimed_fallback_active(self) -> bool {
++        !self.calibrated_timestamps
++    }
++}
++
++/// Evaluates the hard floor; returns `Ok(())` or the exact list of missing mandatory bits.
++pub(crate) fn verify_irreducible_floor(floor: IrreducibleFloor) -> Result<(), Vec<&'static str>> {
++    let mut missing = Vec::new();
++    if !floor.vulkan_1_1 {
++        missing.push("vulkan_1_1");
++    }
++    if !floor.timeline_semaphore {
++        missing.push("timeline_semaphore");
++    }
++    if !floor.synchronization2 {
++        missing.push("synchronization2");
++    }
++    if !floor.buffer_device_address {
++        missing.push("buffer_device_address");
++    }
++    if !floor.shader_int64 {
++        missing.push("shader_int64");
++    }
++    if missing.is_empty() {
++        Ok(())
++    } else {
++        Err(missing)
++    }
++}
++
++// Ensure dual-source blend pipelines route to in-shader lowering when dual_src_blend == false.
++pub(crate) fn needs_in_shader_dual_src(groups: OptionalFloorGroups) -> bool {
++    !groups.dual_src_blend
++}

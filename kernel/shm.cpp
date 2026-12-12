@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "shm.h"
 
 #include <fcntl.h>
@@ -133,6 +135,10 @@ void Lock::unlock() {
   if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 }
 
+void futex_wake_one(std::atomic<uint32_t>* w) {
+  syscall(SYS_futex, w, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+
 void futex_wake_all(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
@@ -142,13 +148,14 @@ void wake_all(std::atomic<uint32_t>* w) {
   futex_wake_all(w);
 }
 
-bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns) {
+bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
   struct timespec ts, *tp = nullptr;
   if (timeout_ns >= 0) {
     ts = {static_cast<time_t>(timeout_ns / 1000000000), static_cast<long>(timeout_ns % 1000000000)};
     tp = &ts;
   }
   long r = syscall(SYS_futex, w, FUTEX_WAIT, expect, tp, nullptr, 0);
+  if (interrupted) *interrupted = r < 0 && errno == EINTR;
   return !(r < 0 && errno == ETIMEDOUT);
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.idroid.panel;
 
 import android.media.AudioAttributes;
@@ -17,7 +19,6 @@ import java.nio.ByteOrder;
  * samples only while something plays there. Reconnects for as long as it runs.
  */
 final class AudioLink {
-    static final int PORT = PanelLink.PORT + 1;
     private static final int FORMAT = 0x55414449;  // 'IDAU'
 
     private static volatile boolean nativeLoaded;
@@ -36,18 +37,26 @@ final class AudioLink {
 
     private volatile boolean running = true;
     private volatile boolean usingNative = false;
+    private boolean started;
+    private int port = PanelLink.PORT + 1;
     private volatile Socket socket;
     private Thread thread;
 
     void start() {
-        start(true);
+        start(PanelLink.PORT + 1, true);
     }
 
-    void start(boolean preferNativeAaudio) {
-        running = true;
+    synchronized void start(int port) {
+        start(port, true);
+    }
+
+    synchronized void start(int port, boolean preferNativeAaudio) {
+        if (!running || started || port <= 0) return;
+        this.port = port;
+        started = true;
         if (preferNativeAaudio && nativeLoaded) {
             try {
-                if (nativeStart(PORT)) {
+                if (nativeStart(port)) {
                     usingNative = true;
                     return;
                 }
@@ -70,19 +79,24 @@ final class AudioLink {
     }
 
     void stop() {
-        running = false;
         if (usingNative && nativeLoaded) {
+            running = false;
             usingNative = false;
             try {
                 nativeStop();
             } catch (UnsatisfiedLinkError ignored) { }
             return;
         }
-        Socket s = socket;
+        Socket s;
+        Thread t;
+        synchronized (this) {
+            running = false;
+            s = socket;
+            t = thread;
+        }
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        Thread t = thread;
         if (t != null) t.interrupt();
     }
 
@@ -91,9 +105,12 @@ final class AudioLink {
         while (running) {
             AudioTrack track = null;
             try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
+                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);  // the port after the panel's
                 s.setTcpNoDelay(true);
-                socket = s;
+                synchronized (this) {
+                    if (!running) break;
+                    socket = s;
+                }
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);
                 ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
@@ -154,7 +171,9 @@ final class AudioLink {
             } catch (IOException | RuntimeException e) {
                 // Not running yet, gone, or no way to play this: try again.
             } finally {
-                socket = null;
+                synchronized (this) {
+                    socket = null;
+                }
                 if (track != null) track.release();
             }
             try {
