@@ -820,8 +820,6 @@ int apply(int kq, const Kev& c) {
         if (k.enabled) epoll_arm(i);
         break;
       }
-        break;
-      }
       case EVFILT_SOCK:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (k.enabled && is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
