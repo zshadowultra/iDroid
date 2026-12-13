@@ -1072,7 +1072,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    private void send(long nanos, int finger, int phase, float px, float py) {
+    private void send(long nanos, int finger, int phase, float px, float py, long receivedUptimeMs, boolean history) {
         float x, y;
         synchronized (lock) {
             x = (px - screen.left) / screen.width();
@@ -1080,7 +1080,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         fingerX[finger] = Math.max(0f, Math.min(1f, x));
         fingerY[finger] = Math.max(0f, Math.min(1f, y));
-        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger]);
+        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], receivedUptimeMs, history);
     }
 
     // ---- Android's back ----
@@ -1213,6 +1213,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        long receivedUptimeMs = SystemClock.uptimeMillis();
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
@@ -1221,17 +1222,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 if (posed) back = new android.graphics.Matrix(poseBack);
             }
         }
-        if (back == null) return touch(e);
+        if (back == null) return touch(e, receivedUptimeMs);
         MotionEvent on = MotionEvent.obtain(e);  // where the finger is on the panel as it is turned
         on.transform(back);
         try {
-            return touch(on);
+            return touch(on, receivedUptimeMs);
         } finally {
             on.recycle();
         }
     }
 
-    private boolean touch(MotionEvent e) {
+    private boolean touch(MotionEvent e, long receivedUptimeMs) {
         if (link == null) return false;
         int action = e.getActionMasked();
         synchronized (lock) {
@@ -1271,7 +1272,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), true);
-                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
+                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)), receivedUptimeMs, false);
                 break;
             }
             case MotionEvent.ACTION_MOVE:
@@ -1283,8 +1284,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     for (int i = 0; i < e.getPointerCount(); ++i) {
                         int f = fingerOf(e.getPointerId(i), false);
                         if (f < 0) continue;
-                        if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
-                        else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
+                        if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i), receivedUptimeMs, false);
+                        else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h),
+                                receivedUptimeMs, true);
                     }
                 }
                 break;
@@ -1293,7 +1295,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), false);
                 if (f >= 0) {
-                    send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i));
+                    send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i), receivedUptimeMs, false);
                     pointerOfFinger[f] = -1;
                 }
                 break;
@@ -1302,7 +1304,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 for (int i = 0; i < e.getPointerCount(); ++i) {
                     int f = fingerOf(e.getPointerId(i), false);
                     if (f >= 0) {
-                        send(timeOf(e), f, PanelLink.CANCEL, e.getX(i), e.getY(i));
+                        send(timeOf(e), f, PanelLink.CANCEL, e.getX(i), e.getY(i), receivedUptimeMs, false);
                         pointerOfFinger[f] = -1;
                     }
                 }

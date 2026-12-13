@@ -33,7 +33,10 @@ enum class Reason : uint32_t {
   command_completion_ring_only, gpu_timestamp_subset, runtime_host_initialization,
   renderer_selection_only, probe_refused, runtime_initialization_failed,
   canvas_post_failed, separate_frame_identities, guest_render_unobservable, bridge_send_only,
-  gpu_display_route_fallback,
+  gpu_display_route_fallback, android_touch_dispatch_only, android_uptime_event_clock,
+  panel_writer_queue_only, panel_digitizer_queue_only, input_bridge_identity_unavailable,
+  historical_touch_samples_forwarded, input_frame_causal_identity_unavailable,
+  guest_input_processing_unobservable, next_cpu_panel_frame_receipt_only,
 };
 
 // Each family owns 16 stable slots. Unassigned slots stay unavailable.
@@ -60,7 +63,8 @@ enum MetricId : size_t {
   animation_frames_replaced, animation_frames_dropped_explicit, animation_unmatched,
   animation_refresh_millihz, guest_animation,
   frame_guest_request = 60, frame_guest_scene_update, frame_guest_render, frame_request_to_present,
-  input_events = 64, input_to_guest_queue, input_to_response,
+  input_events_eligible = 64, input_socket_to_guest_queue_us, input_events_delivered,
+  input_event_to_android_us,
   hostlink_async_completion = 77, panel_ingress_service, panel_egress_service,
   guest_births = 80, guest_exits, trap_dispatch, trap_duration, hostlink_requests,
   guest_birth_attempts, guest_birth_failures, guest_live_observed, guest_live_peak,
@@ -75,6 +79,8 @@ enum MetricId : size_t {
   gpu_display_fallbacks, frame_panel_scan_us, frame_panel_send_us,
   gpu_hardware_submit_cpu_us = 75, gpu_hardware_submit_to_completion_us = 76,
   memory_samples = 112, memory_rss, memory_pss,
+  input_bridge_queue_us, input_events_sampled, input_events_coalesced_observed,
+  input_events_cancelled, input_correlation_dropped,
   attach_failures = 120, snapshot_failures, slot_exhausted, records_dropped,
   guest_runtime_attached, gpu_host_attachments, shared_arena_init, guest_ui_ready,
   metric_slots = 128,

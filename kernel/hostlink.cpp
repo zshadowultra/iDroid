@@ -189,7 +189,13 @@ void* touch_main(void* arg) {
       break;
     }
     InputSink sink = g_sink.load();
+    uint64_t queued_us = b1p::missing_time;
+    const auto timing = in.kind == Input::kTouch
+        ? b1p::input_socket_sample(in.b, service.timing.start_us)
+        : b1p::Sample{false, b1p::missing_time};
+    if (timing.chosen) in.digitizer_queued_us = &queued_us;
     if (sink) sink(in);
+    b1p::finish_input_socket_sample(timing, queued_us);
     service.finish(sink != nullptr);
   }
   Input ended{};
@@ -958,6 +964,9 @@ void start() {
                            b1p::panel_ingress_service, b1p::panel_egress_service})
     b1p::declare(id, b1p::State::measured, b1p::Reason::panel_transport_only);
   b1p::declare(b1p::hostlink_async_completion, b1p::State::unavailable, b1p::Reason::boundary_unobservable);
+  b1p::declare(b1p::input_events_delivered, b1p::State::not_exercised, b1p::Reason::panel_digitizer_queue_only);
+  b1p::declare(b1p::input_socket_to_guest_queue_us, b1p::State::not_exercised,
+               b1p::Reason::panel_digitizer_queue_only);
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);

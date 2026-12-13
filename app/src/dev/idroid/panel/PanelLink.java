@@ -53,7 +53,17 @@ final class PanelLink {
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
-    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<Object> outgoing = new LinkedBlockingQueue<>();
+
+    private static final class TimedTouch {
+        final byte[] bytes;
+        final long token;
+
+        TimedTouch(byte[] bytes, long token) {
+            this.bytes = bytes;
+            this.token = token;
+        }
+    }
     private volatile boolean running = true;
     private boolean started;
     private int port = PORT;
@@ -105,7 +115,12 @@ final class PanelLink {
      * A touch change that happened at `nanos` of the monotonic clock (a MotionEvent's time);
      * 0: now, as the server gets it.
      */
-    synchronized void touch(long nanos, int finger, int phase, float x, float y) {
+    void touch(long nanos, int finger, int phase, float x, float y) {
+        touch(nanos, finger, phase, x, y, -1, false);
+    }
+
+    synchronized void touch(long nanos, int finger, int phase, float x, float y,
+                            long receivedUptimeMs, boolean history) {
         // iOS can miss the first orientation during startup. Without a fresh sample,
         // AssistiveTouch can wait for the phone to turn before opening its menu.
         if (firstTouch && phase == DOWN) {
@@ -116,7 +131,11 @@ final class PanelLink {
             touchTime = nanos;
             send(packet(TIME).putLong(nanos).putLong(0));
         }
-        send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        byte[] bytes = packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y).array();
+        boolean connected = socket != null;
+        long token = benchmark == null ? 0 : benchmark.input.enqueue(this, connected,
+                phase == MOVE, phase == CANCEL, history, nanos, receivedUptimeMs, B1Session.nowUs());
+        if (connected) outgoing.offer(token == 0 ? bytes : new TimedTouch(bytes, token));
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
@@ -189,6 +208,7 @@ final class PanelLink {
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     outgoing.clear();
+                    if (benchmark != null) benchmark.input.discard(this);
                     touchTime = 0;
                     firstTouch = true;
                     socket = s;
@@ -212,7 +232,10 @@ final class PanelLink {
                         int size = a * b * 4;
                         if (pixels == null || pixels.capacity() != size) pixels = ByteBuffer.allocate(size);
                         in.readFully(pixels.array(), 0, size);
-                        if (benchmark != null) benchmark.panelFrameReceived();
+                        if (benchmark != null) {
+                            benchmark.input.frameReceived(this, B1Session.nowUs());
+                            benchmark.panelFrameReceived();
+                        }
                         pixels.rewind();
                         listener.onFrame(a, b, pixels);
                     } else {
@@ -225,6 +248,7 @@ final class PanelLink {
                 sensors.off();
                 synchronized (this) {
                     socket = null;
+                    if (benchmark != null) benchmark.input.disconnect(this, B1Session.nowUs());
                 }
                 if (notified) listener.onConnection(this, false);
             }
@@ -237,19 +261,31 @@ final class PanelLink {
     }
 
     private void writeLoop() {
-        while (running) {
-            try {
-                byte[] packet = outgoing.take();
-                Socket s = socket;
-                if (s == null) continue;
-                OutputStream out = s.getOutputStream();
-                out.write(packet);
-                out.flush();
-            } catch (InterruptedException e) {
-                return;
-            } catch (IOException e) {
-                // The reader notices the broken connection and reconnects.
+        try {
+            while (running) {
+                try {
+                    Object item = outgoing.take();
+                    byte[] packet;
+                    if (item instanceof TimedTouch) {
+                        TimedTouch timed = (TimedTouch) item;
+                        benchmark.input.dequeue(timed.token, B1Session.nowUs());
+                        packet = timed.bytes;
+                    } else {
+                        packet = (byte[]) item;
+                    }
+                    Socket s = socket;
+                    if (s == null) continue;
+                    OutputStream out = s.getOutputStream();
+                    out.write(packet);
+                    out.flush();
+                } catch (InterruptedException e) {
+                    return;
+                } catch (IOException e) {
+                    // The reader notices the broken connection and reconnects.
+                }
             }
+        } finally {
+            if (benchmark != null) benchmark.input.discard(this);
         }
     }
 }

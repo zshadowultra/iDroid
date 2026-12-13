@@ -1738,7 +1738,8 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
-void hid_enqueue(HidService& d, const void* data, uint32_t size) {
+void hid_enqueue(HidService& d, const void* data, uint32_t size,
+                 const hostlink::Input* panel_touch = nullptr) {
   if (!d.queue || !d.notify_port) {
     // Its client has not mapped the queue (or given the port it is sent to) yet: a motion
     // sensor's samples are all dropped until it does. Say so once in a while.
@@ -1773,6 +1774,11 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
+  if (panel_touch && b1p::enabled()) {
+    if (panel_touch->digitizer_queued_us) *panel_touch->digitizer_queued_us = b1p::monotonic_us();
+    if (b1p::add(b1p::input_events_delivered) == 0)
+      b1p::declare(b1p::input_events_delivered, b1p::State::measured, b1p::Reason::panel_digitizer_queue_only);
+  }
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
@@ -1827,7 +1833,8 @@ constexpr uint32_t kHidOptAbsolute = 1;
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
-void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
+void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns,
+                     const hostlink::Input* panel_touch = nullptr) {
   if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
@@ -1897,7 +1904,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
-  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)), panel_touch);
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -2190,7 +2197,7 @@ void input_from_host(const hostlink::Input& in) {
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
       } else if (f.source != in.source) return;
-      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns, &in);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
       // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.

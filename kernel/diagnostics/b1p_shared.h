@@ -83,6 +83,8 @@ struct Sample {
 };
 Sample sample(MetricId id, uint32_t stride, uint64_t (*clock)());
 void finish_sample(MetricId id, Sample sample, uint64_t (*clock)());
+Sample input_socket_sample(uint32_t phase, uint64_t received_us);
+void finish_input_socket_sample(Sample sample, uint64_t queued_us);
 
 } // namespace b1p
 #endif

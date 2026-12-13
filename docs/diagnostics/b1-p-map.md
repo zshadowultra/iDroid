@@ -181,6 +181,44 @@ the snapshot is stable per metric and there is no common cut across slots.
 Each timing distribution has its own count. Open, lookup, and advice timings
 have no shared request identity or end-to-end total.
 
+## B1-P input coverage
+
+The Android session records touch packets offered by `PanelLink`, including
+synthetic panel touches, with all starts, ends and cancels and every 16th move
+starting at ordinal zero. `input_event_to_android_us` uses MotionEvent's uptime
+base and the `SystemClock.uptimeMillis()` reading at entry to
+`PanelView.onTouchEvent`. It reports whole-millisecond differences in
+microseconds. Synthetic touches have no Android event age. `input_clock_invalid`
+is the ingress metric's dropped count for sampled invalid or future timestamps.
+`input_events_coalesced_observed` counts forwarded historical pointer samples
+from Android's move batches. It has no coverage of samples discarded before
+dispatch. `input_bridge_queue_us` uses `System.nanoTime()` and a local token on
+the existing outbound item, from queue offer preparation to writer dequeue.
+
+The native socket independently samples touch packets with its own move ordinal.
+`input_socket_to_guest_queue_us` starts at complete packet receipt and ends at
+IOHID digitizer queue tail publication. Its selected and dropped counts cover
+missing delivery and capacity overflow. `input_events_delivered` counts each
+successful touch publication, including unsampled touches. Pointer-mode
+translation, internally generated contact cleanup and guest dequeue are outside
+this delivery count. The Android token never goes on the wire. The protocol's
+reused slot and timestamps do not establish a unique join, so
+`input_android_to_guest_us` is unavailable.
+
+`Timeline.inputResponse` exposes `input_to_next_observed_frame_us` as an
+estimated proxy from Android writer-queue enqueue to the next complete CPU
+panel frame receipt on the same connection. Both timestamps come from the
+same Java monotonic clock. GPU frames have no receipt identity here. Queue
+and proxy pending records each have a capacity of 256 per session. Proxy
+records expire at five seconds on input or frame activity, and remaining
+records are retired on disconnect or session end. Counts retain expired and
+otherwise dropped candidates. The proxy is separate from causal metrics and
+has its own count and percentile intervals. `B1Stats.InputUnavailable`
+provides reasons for missing causal stages, causal match and ambiguity counts,
+and physical presentation. `unmatched` counts all sampled Android input
+events without causal attribution, including proxy matches. No diagnostics
+record stores input payloads.
+
 ## Build, tests and workflow
 
 - **Authoritative APK lane.** `.github/workflows/apk.yml` uses `xcode-27` with full history/tags, builds ikernel via `scripts/build.sh`, guest components on the iOS SDK, GPU components via `scripts/build-gpu.sh`, then packages via `scripts/build-apk.sh`. Push triggers are `main` and `v*` tags. Pull requests and manual dispatch are supported. The push/PR path filter ignores Markdown-only edits. The job rejects missing-component warnings from packaging, uploads an APK plus SHA-256, and has a tag release job. Repository `ANDROID_KEYSTORE` is the stable signing source, with its absence fatal for tag releases. Local script signing uses `build/debug.keystore`, creating it when absent. The APK package is renamed `dev.adroid` at `aapt2 link`, its label is `A droid` in `app/AndroidManifest.xml`, and its code defaults to `git rev-list --count HEAD`. Version name comes from `git describe` with a fallback. `UpdateCheck.currentVersion` reads the installed version name. `device.txt` has no separate installed `versionCode` or revision field. The revision can be present in the version name depending on how the APK was produced.

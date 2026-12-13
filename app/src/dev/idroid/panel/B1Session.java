@@ -153,6 +153,7 @@ final class B1Session {
     final String buildVersionName, buildRevision;
     private ClockCalibration clock;
     private final B1Stats stats = B1Stats.create(launchId);
+    final B1Input input;
     private final long[] markers = new long[Marker.values().length];
     private BootStats boot;
     private Process child;
@@ -180,6 +181,7 @@ final class B1Session {
         mark(Marker.GUEST_LAUNCH_REQUESTED, requestedUs);
         nativeMetrics = B1NativeMetrics.open(context, launchId);
         B1Animation.initialize(stats);
+        input = new B1Input(stats);
     }
 
     private synchronized void mark(Marker marker, long atUs) {
@@ -269,13 +271,19 @@ final class B1Session {
 
     private synchronized void finish(String reason) {
         animationWindow(0, android.os.SystemClock.uptimeMillis());
+        input.close(nowUs());
         endReason = reason;
     }
 
     private synchronized Timeline snapshot() {
-        B1Stats copy = stats.mutableCopy();
+        B1Stats copy;
+        B1Input.Response inputResponse;
+        synchronized (input) {
+            copy = stats.mutableCopy();
+            inputResponse = input.snapshotResponse();
+        }
         if (animationStartMs != MISSING) recordAnimationDuration(copy, android.os.SystemClock.uptimeMillis());
-        return new Timeline(this, markers.clone(), endReason, copy.readOnlyView());
+        return new Timeline(this, markers.clone(), endReason, copy.readOnlyView(), inputResponse);
     }
 
     static final class ClockCalibration {
@@ -320,10 +328,12 @@ final class B1Session {
         final B1Stats.State osProcessStartState = B1Stats.State.UNAVAILABLE;
         final String osProcessStartReason = "os_process_creation_not_observed";
         final B1Stats stats;
+        final B1Input.Response inputResponse;
         final B1NativeMetrics nativeMetrics;
         private final long[] markers;
 
-        private Timeline(B1Session session, long[] markers, String endReason, B1Stats stats) {
+        private Timeline(B1Session session, long[] markers, String endReason, B1Stats stats,
+                         B1Input.Response inputResponse) {
             boolean started = markers[Marker.GUEST_CHILD_STARTED.ordinal()] != MISSING;
             sessionId = started ? session.launchId : null;
             launchRequestId = started ? null : session.launchId;
@@ -338,6 +348,7 @@ final class B1Session {
             clockState = clock == null ? B1Stats.State.UNAVAILABLE : B1Stats.State.MEASURED;
             clockReason = clock == null ? "native_clock_sample_unavailable" : "jni_monotonic_bracket";
             this.stats = stats;
+            this.inputResponse = inputResponse;
             this.nativeMetrics = started ? session.nativeMetrics : null;
             this.markers = markers;
         }

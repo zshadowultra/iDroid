@@ -33,7 +33,10 @@ final class B1Stats {
         COMMAND_COMPLETION_RING_ONLY, GPU_TIMESTAMP_SUBSET, RUNTIME_HOST_INITIALIZATION,
         RENDERER_SELECTION_ONLY, PROBE_REFUSED, RUNTIME_INITIALIZATION_FAILED,
         CANVAS_POST_FAILED, SEPARATE_FRAME_IDENTITIES, GUEST_RENDER_UNOBSERVABLE, BRIDGE_SEND_ONLY,
-        GPU_DISPLAY_ROUTE_FALLBACK
+        GPU_DISPLAY_ROUTE_FALLBACK, ANDROID_TOUCH_DISPATCH_ONLY, ANDROID_UPTIME_EVENT_CLOCK,
+        PANEL_WRITER_QUEUE_ONLY, PANEL_DIGITIZER_QUEUE_ONLY, INPUT_BRIDGE_IDENTITY_UNAVAILABLE,
+        HISTORICAL_TOUCH_SAMPLES_FORWARDED, INPUT_FRAME_CAUSAL_IDENTITY_UNAVAILABLE,
+        GUEST_INPUT_PROCESSING_UNOBSERVABLE, NEXT_CPU_PANEL_FRAME_RECEIPT_ONLY
     }
 
     enum Id {
@@ -62,7 +65,8 @@ final class B1Stats {
         ANIMATION_REFRESH_MILLIHZ(58), GUEST_ANIMATION(59),
         FRAME_GUEST_REQUEST(60), FRAME_GUEST_SCENE_UPDATE(61), FRAME_GUEST_RENDER(62),
         FRAME_REQUEST_TO_PRESENT(63),
-        INPUT_EVENTS(64), INPUT_TO_GUEST_QUEUE(65), INPUT_TO_RESPONSE(66),
+        INPUT_EVENTS_ELIGIBLE(64), INPUT_SOCKET_TO_GUEST_QUEUE_US(65), INPUT_EVENTS_DELIVERED(66),
+        INPUT_EVENT_TO_ANDROID_US(67),
         HOSTLINK_ASYNC_COMPLETION(77), PANEL_INGRESS_SERVICE(78), PANEL_EGRESS_SERVICE(79),
         GUEST_BIRTH_SUCCESS(80), GUEST_EXITS_OBSERVED(81), TRAP_DISPATCH(82), TRAP_DURATION(83), HOSTLINK_REQUESTS(84),
         GUEST_BIRTH_ATTEMPTS(85), GUEST_BIRTH_FAILURES(86), GUEST_LIVE_OBSERVED(87),
@@ -78,6 +82,8 @@ final class B1Stats {
         FRAME_SAMPLED_BEGINS(68), FRAME_OUTSTANDING(69), FRAME_PRESENT_INTERVAL(70), FRAME_BUFFER_WAIT(71),
         GPU_DISPLAY_FALLBACKS(72), FRAME_PANEL_SCAN_US(73), FRAME_PANEL_SEND_US(74),
         MEMORY_SAMPLES(112), MEMORY_RSS(113), MEMORY_PSS(114),
+        INPUT_BRIDGE_QUEUE_US(115), INPUT_EVENTS_SAMPLED(116), INPUT_EVENTS_COALESCED_OBSERVED(117),
+        INPUT_EVENTS_CANCELLED(118), INPUT_CORRELATION_DROPPED(119),
         ATTACH_FAILURES(120), SNAPSHOT_FAILURES(121), SLOT_EXHAUSTED(122), RECORDS_DROPPED(123),
         GUEST_RUNTIME_ATTACHED(124), GPU_HOST_ATTACHMENTS(125), SHARED_ARENA_INIT(126), GUEST_UI_READY(127);
 
@@ -85,6 +91,26 @@ final class B1Stats {
 
         Id(int slot) { this.slot = slot; }
     }
+
+    enum InputUnavailable {
+        INPUT_ANDROID_TO_GUEST_US(Reason.INPUT_BRIDGE_IDENTITY_UNAVAILABLE),
+        INPUT_GUEST_PROCESSED(Reason.GUEST_INPUT_PROCESSING_UNOBSERVABLE),
+        INPUT_RESPONSE_FRAME_IDENTIFIED, INPUT_RESPONSE_RENDER_STARTED, INPUT_RESPONSE_SUBMITTED,
+        INPUT_RESPONSE_COMPLETED, INPUT_RESPONSE_PRESENTED(Reason.PHYSICAL_DISPLAY_UNOBSERVABLE),
+        INPUT_GUEST_TO_RESPONSE_US, INPUT_RESPONSE_RENDER_US, INPUT_RESPONSE_TO_SUBMIT_US,
+        INPUT_SUBMIT_TO_PRESENT_US(Reason.PHYSICAL_DISPLAY_UNOBSERVABLE),
+        INPUT_EVENT_TO_PRESENT_US(Reason.PHYSICAL_DISPLAY_UNOBSERVABLE), CAUSAL_MATCHES, AMBIGUOUS;
+
+        private final Reason reason;
+
+        InputUnavailable() { this(Reason.INPUT_FRAME_CAUSAL_IDENTITY_UNAVAILABLE); }
+        InputUnavailable(Reason reason) { this.reason = reason; }
+
+        State state() { return State.UNAVAILABLE; }
+        Reason reason() { return reason; }
+    }
+
+    long inputClockInvalid() { return metric(Id.INPUT_EVENT_TO_ANDROID_US).dropped(); }
 
     // Guest firmware owns these boundaries. Report the fields even when the native source is absent.
     enum IconUnavailable {
@@ -161,6 +187,10 @@ final class B1Stats {
         return new B1Stats(copy);
     }
 
+    static Metric standaloneMetric() {
+        return new Metric(ByteBuffer.allocate(METRIC_BYTES).order(ByteOrder.LITTLE_ENDIAN), 0);
+    }
+
     // Obtain a view during setup and keep it at the call site. Updates are single-writer.
     Metric metric(Id id) { return new Metric(bytes, HEADER_BYTES + id.slot * METRIC_BYTES); }
 
@@ -194,6 +224,14 @@ final class B1Stats {
         private Metric(ByteBuffer bytes, int base) {
             this.bytes = bytes;
             this.base = base;
+        }
+
+        Metric snapshot() {
+            ByteBuffer source = bytes.duplicate();
+            source.position(base).limit(base + METRIC_BYTES);
+            ByteBuffer copy = ByteBuffer.allocate(METRIC_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            copy.put(source);
+            return new Metric(copy.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN), 0);
         }
 
         State state() { return STATES[bytes.getInt(base)]; }

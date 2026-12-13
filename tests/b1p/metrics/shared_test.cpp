@@ -79,6 +79,30 @@ static void frames_and_gpu(const char* path) {
   assert(m[gpu_hardware_submit_success].state == State::unavailable);
 }
 
+static void native_input(const char* path) {
+  for (unsigned i = 0; i <= 16; ++i) {
+    const auto move = input_socket_sample(1, 100);
+    assert(move.chosen == (i == 0 || i == 16));
+    finish_input_socket_sample(move, 120);
+  }
+  finish_input_socket_sample(input_socket_sample(0, 100), 130);
+  finish_input_socket_sample(input_socket_sample(2, 100), missing_time);
+  finish_input_socket_sample(input_socket_sample(3, 100), 99);
+  Sample pending[correlation_capacity];
+  for (auto& sample : pending) {
+    sample = input_socket_sample(0, 100);
+    assert(sample.chosen);
+  }
+  assert(!input_socket_sample(0, 100).chosen);
+  for (auto sample : pending) finish_input_socket_sample(sample, 110);
+  Snapshot snapshot{};
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
+  const auto& metric = snapshot.metrics[input_socket_to_guest_queue_us];
+  assert(metric.state == State::sampled && metric.reason == Reason::panel_digitizer_queue_only);
+  assert(metric.eligible == 21 + correlation_capacity && metric.dropped == 3);
+  assert(metric.count == 3 + correlation_capacity && metric.total_us == 70 + 10 * correlation_capacity);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "gpu-attach") == 0)
     return b1p_attach_from_env(0, 0) ? 0 : 1;
@@ -118,6 +142,7 @@ int main(int argc, char** argv) {
   assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == -2);
   assert(b1p_attach_from_env(1, 2));
   assert(b1p_attach_from_env(1, 2));
+  native_input(path);
   begin_stage(native_runtime_init);
   begin_stage(shared_arena_init);
   finish_stage(shared_arena_init, 7, 7);

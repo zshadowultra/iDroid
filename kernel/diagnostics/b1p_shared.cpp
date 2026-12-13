@@ -577,6 +577,34 @@ void process_gone(size_t slot, uint64_t guest_pid, bool exit_observed) {
   publish(shared.inventory_sequence, previous);
 }
 
+// A native touch travels synchronously from the socket reader to the digitizer sink.
+// It has its own move ordinal because the wire carries no Android sampling identity.
+static std::atomic<uint64_t> input_move_ordinal{0};
+static std::atomic<unsigned> input_samples_pending{0};
+
+Sample input_socket_sample(uint32_t phase, uint64_t received_us) {
+  if (!attached || phase > 3) return {false, missing_time};
+  auto& metric = attached->metrics[input_socket_to_guest_queue_us];
+  increase(metric.eligible, 1, &metric.saturated);
+  if (phase == 1 && !sampled(input_move_ordinal.fetch_add(1, std::memory_order_relaxed),
+                             input_move_sample_stride)) return {false, missing_time};
+  if (increase(metric.counter, 1, &metric.saturated) == 0)
+    declare(input_socket_to_guest_queue_us, State::incomplete, Reason::panel_digitizer_queue_only);
+  if (input_samples_pending.fetch_add(1, std::memory_order_relaxed) >= correlation_capacity) {
+    input_samples_pending.fetch_sub(1, std::memory_order_relaxed);
+    dropped(*attached, metric);
+    return {false, missing_time};
+  }
+  return {true, received_us};
+}
+
+void finish_input_socket_sample(Sample sample, uint64_t queued_us) {
+  if (!sample.chosen) return;
+  timed(input_socket_to_guest_queue_us, sample.start_us, queued_us, State::sampled,
+        Reason::panel_digitizer_queue_only);
+  input_samples_pending.fetch_sub(1, std::memory_order_relaxed);
+}
+
 Sample sample(MetricId id, uint32_t stride, uint64_t (*clock)()) {
   if (!attached) return {false, missing_time};
   Metric& metric = attached->metrics[id];
