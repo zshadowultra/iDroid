@@ -87,10 +87,75 @@ Requested animation frames, guest-rendered frames, accepted swaps, GPU command c
 | `BootStats.java`, `BootDiagnostics.java`, `ExitReport.java`, `IdroidApp.java` in the panel package | `Kernel.stats` retains current in-process boot counters/timestamps. The dialog renders them on demand. ExitReport keeps a single latest nonzero exit summary in preferences, with version/category/code, UTC minute and elapsed seconds. Java crash capture overwrites its report file and caps the report string sent by Intent at 180,000 characters before adding its truncation notice. These stores have separate lifetimes. |
 | `app/src/dev/idroid/panel/LogShare.java::{collect,tail,logcat,crashReports}` | `collect` deletes prior files in `cache/logs` and writes a new time-named ZIP. `device.txt` has version name, device/setup facts and a one-level file listing with sizes and mtimes. `tail` seeks to the final 16 MiB per listed log/settings file, aligns to the next line when truncated and reads to EOF. A live file can grow past the original length during collection, so the seek window is not a hard ZIP size cap. Missing files are skipped. `logcat -d -v threadtime` is streamed into a 4 MiB tail ring for `logcat.txt`. The newest 30 files in each of the two guest crash directories are eligible, with a 1 MiB tail window apiece. ZIP close completes collection, and Android's chooser receives the content URI. There is no aggregate archive cap or structured performance entry. |
 
+## B1-P v1 metrics schema
+
+`kernel/diagnostics/b1p_metrics.h` and `app/src/dev/idroid/panel/B1Stats.java` define a
+289,832-byte little-endian snapshot for one session. Its 40-byte header has four
+32-bit fields (`B1PM` magic, `b1p_version`, byte size, clock ID), two 64-bit UUID
+words (most significant first), a 32-bit snapshot state, and a reserved 32-bit
+zero. Clock ID 1 denotes microseconds in Android's `CLOCK_MONOTONIC` domain.
+
+The 128 metric slots are 2,264 bytes each. Fixed ID ranges begin at 0 (startup),
+16 (icon), 32 (frame), 48 (animation), 64 (input), 80 (guest), 96 (GPU) and 112
+(memory). Slot fields are 32-bit state and reason, then 64-bit counter, eligible,
+observed, dropped, saturated, duration count, total µs, min µs, max µs, counts
+strictly above 16,700 and 50,000 µs, overflow count, and 270 bucket counts.
+State codes 0–5 are `unavailable`, `measured`, `sampled`, `estimated`,
+`not_exercised`, and `incomplete`. State/reason and eligible/observed/dropped
+counts carry coverage. Zero-initialized slots are unavailable with reason
+`uninstrumented`. Empty histograms have unavailable extrema and percentiles.
+Counter and total additions saturate at 2^63−1 and record saturation.
+
+Buckets 0–255 cover inclusive 250 µs ranges from 0 through 63,999 µs. The next
+14 cover `[64000 × 2^i, 64000 × 2^(i+1) − 1]` µs for `i = 0…13`. Values at
+or above 1,048,576,000 µs use overflow. p50 and p95 use nearest rank and return
+the inclusive interval of the bucket, or `[1048576000, max_us]` for overflow.
+Frame and move timing use zero-based eligible ordinals divisible by 16. Gesture
+starts and ends bypass sampling. Correlation capacity is 256 per class. The
+schema has a dropped-record counter. The correlation tables and cross-process
+publication protocol belong to their respective producer and transport briefs.
+Updates require one writer per slot or external synchronization. A stable
+snapshot is required for percentile reporting. Native compile-time checks cover
+byte order, offsets, size and lock-free aligned 64-bit atomics. The APK workflow
+runs the fixture that compares Java and native snapshot bytes.
+
+## B1-P Android startup evidence
+
+`B1Session` reserves a launch ID when `Kernel.boot` takes its new-launch path and
+publishes it as `session_id` only after `ProcessBuilder.start()` returns. A launch
+that fails first retains a separate failed-launch record and ID. The app process
+holds any pending launch, the active session, the last session whose child ended
+or was superseded, and the last failed launch. Activity recreation and link attachment reuse the
+session for the corresponding `BootStats` and panel port. An app process attaching
+to a guest it did not launch cannot reconstruct that guest's startup session.
+Android UI and launch coordination run in the same app process. The guest child,
+runtime GPU host, and relay remain separate processes.
+
+The timeline uses integer microseconds from `System.nanoTime()`. The observed
+Android process-start marker is the entry to `IdroidApp.onCreate`. Activity
+creation is the entry to the first associated `MainActivity.onCreate`, when there
+is one. The launch request is the decision to take the new-launch path after checking
+for a reusable guest. The child-start marker is the return from `ProcessBuilder.start`.
+Surface readiness records the panel surface callback and can precede the launch
+request. CPU receipt is the first full frame packet observed by a link attached
+to the launch. Unjoined GPU ingress and physical presentation have explicit
+unavailable reasons. Setup's same-device preflight attempt ID is a one-time
+in-process handoff at Start. It identifies setup evidence and carries no claim
+about which runtime GPU configuration was selected.
+
+Stage totals cover launch preparation, the guest-prep worker's asset/profile
+calls, the synchronous `Gpu.start` call, the existing `guestPrep.join` wait,
+and the guest `ProcessBuilder` launch. The GPU and guest-prep spans overlap.
+`Gpu.start` includes its existing eligibility checks and retries. A missing end
+or interrupted join has no fabricated duration. The display JNI samples
+`CLOCK_MONOTONIC` between two Java clock reads and retains the raw nanosecond pair
+and bracket. The bracket gives an offset interval for the sample. Cross-process
+publication and on-device verification of that mapping are downstream work.
+
 ## Build, tests and workflow
 
 - **Authoritative APK lane.** `.github/workflows/apk.yml` uses `xcode-27` with full history/tags, builds ikernel via `scripts/build.sh`, guest components on the iOS SDK, GPU components via `scripts/build-gpu.sh`, then packages via `scripts/build-apk.sh`. Push triggers are `main` and `v*` tags. Pull requests and manual dispatch are supported. The push/PR path filter ignores Markdown-only edits. The job rejects missing-component warnings from packaging, uploads an APK plus SHA-256, and has a tag release job. Repository `ANDROID_KEYSTORE` is the stable signing source, with its absence fatal for tag releases. Local script signing uses `build/debug.keystore`, creating it when absent. The APK package is renamed `dev.adroid` at `aapt2 link`, its label is `A droid` in `app/AndroidManifest.xml`, and its code defaults to `git rev-list --count HEAD`. Version name comes from `git describe` with a fallback. `UpdateCheck.currentVersion` reads the installed version name. `device.txt` has no separate installed `versionCode` or revision field. The revision can be present in the version name depending on how the APK was produced.
-- **Source inclusion.** `scripts/build-apk.sh` compiles Java under `app/src` and generated `R` sources using `javac --release 8`, then `d8`. It explicitly compiles `app/jni/{display,audio}.c` into `libidroidpanel.so` and `tools/display-relay.c` into `libidroidrelay.so`. The APK carries the ikernel executable as `libikernel.so`, with GPU executables/libraries and helper assets when built. `scripts/build.sh` uses CMake/Ninja and the NDK, with explicit `add_executable(ikernel …)` inputs in root `CMakeLists.txt`. `scripts/build-gpu.sh host` explicitly lists C++ sources under `gpu/host`, includes `kernel/`, and links the dependency library. New compiled diagnostics sources need to be listed by each consuming build. `app/build.gradle.kts` and `.github/workflows/build-idroid.yml` form a separate Ubuntu Gradle and optional native lane on main/master pushes and PRs and manual dispatch. Gradle uses its own fixed version fields and app source sets. The macOS CLI lane supplies the required release identity.
+- **Source inclusion.** `scripts/build-apk.sh` compiles Java under `app/src` and generated `R` sources using `javac --release 8`, then `d8`. It explicitly compiles `app/jni/{display,audio}.c` into `libidroidpanel.so` and `tools/display-relay.c` into `libidroidrelay.so`. The APK carries the ikernel executable as `libikernel.so`, with GPU executables/libraries and helper assets when built. `scripts/build.sh` uses CMake/Ninja and the NDK, with explicit `add_executable(ikernel …)` inputs in root `CMakeLists.txt`. `scripts/build-gpu.sh host` explicitly lists C++ sources under `gpu/host`, includes `kernel/`, and links the dependency library. The B1-P metrics header is compiled by the native schema fixture in `apk.yml`. Runtime consumption of the header begins with the shared transport. New compiled diagnostics sources need to be listed by each consuming build. `app/build.gradle.kts` and `.github/workflows/build-idroid.yml` form a separate Ubuntu Gradle and optional native lane on main/master pushes and PRs and manual dispatch. Gradle uses its own fixed version fields and app source sets. The macOS CLI lane supplies the required release identity.
 - **Dependency ownership.** `gpu/sources.lock` pins reims-vgpu `abc5591f05303feed659d4236edfdef15c03aec7` and metal2vulkan `ea3ae5c095719234b213ec521b67e16b5dffc6d5`. `scripts/gpu-sources.sh` materializes patched dependency checkouts under ignored `work/src/`. Tracked patch files establish visible dependency boundaries, including the surface-copy acknowledgement and runtime floor. Driver/device selection, model-specific feature support, actual Vulkan `queue_submit`/`queue_present` work, runtime wait/fence/GPU internals and vendor driver execution remain dependency/platform-owned below the host calls and observable ring records. Existing failure lines and exported timing can be consumed without patch changes. Successful probe readiness cannot establish rendering during boot or performance on a phone.
 - **Standalone checks.** `tests/android/` has plain Java `main` fixtures. `.github/workflows/test.yml` demonstrates targeted `javac --release 8` and `java -cp` on the host JVM. `scripts/test-host.sh` builds/runs native host tests in `tests/host/`; `scripts/test-guest.sh`, `scripts/test-abi.sh`, and `scripts/test-gpu.sh` cover guest, XNU ABI comparison and GPU workloads with their SDK, firmware and target prerequisites. `IDROID_TARGET=local` is supported for guest/host tests in the documented arm64 Linux setup. `scripts/test-gpu-patches.sh series|commits` uses its own working copies. `test.yml` runs on main and `ci/**` pushes, PRs and manual dispatch and ignores Markdown-only changes. `gpu-patches.yml` filters GPU source/patch/build paths and supports manual dispatch. B1-P fixtures can follow the host Java/native conventions under the proposed test root.
 - **Change boundary.** `CONTRIBUTING.md` and `AGENTS.md` require clean-room source, applicable SPDX for new source files, and signed-off commits. This map is left uncommitted for mediator verification. No dedicated repository Markdown checker was found. The document can be checked for whitespace, tracked-path accuracy and alias coverage without an APK build.

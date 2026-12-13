@@ -636,6 +636,7 @@ public final class SetupActivity extends Activity {
         next.setEnabled(firmware);
         next.setOnClickListener(v -> {
             Setup.markDone(this);
+            B1Session.setupHandoff(gpuFor, gpu == null ? null : gpu.evidence.attemptId());
             startActivity(new Intent(this, MainActivity.class));
             finish();
         });

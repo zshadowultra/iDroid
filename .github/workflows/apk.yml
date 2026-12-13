@@ -120,6 +120,9 @@ jobs:
           rustup toolchain install   # the one its rust-toolchain.toml names
           rustup target add aarch64-linux-android
 
+      - name: B1-P metrics schema and fixtures
+        run: sh tests/b1p/metrics/run.sh
+
       - name: ikernel
         run: scripts/build.sh
       - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)

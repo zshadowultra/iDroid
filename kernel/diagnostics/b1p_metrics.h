@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace b1p {
+
+// Keep the little-endian snapshot layout in sync with B1Stats.java.
+inline constexpr uint32_t magic = 0x4d503142; // bytes "B1PM"
+inline constexpr uint32_t version = 1;
+inline constexpr uint32_t clock_monotonic_us = 1;
+inline constexpr uint64_t value_max = INT64_MAX;
+inline constexpr uint32_t frame_sample_stride = 16;
+inline constexpr uint32_t input_move_sample_stride = 16;
+inline constexpr uint32_t correlation_capacity = 256;
+inline constexpr size_t native_storage_limit = 1024 * 1024;
+
+enum class State : uint32_t { unavailable, measured, sampled, estimated, not_exercised, incomplete };
+enum class Reason : uint32_t { uninstrumented, none, boundary_unobservable, no_observations, partial_snapshot };
+
+// Each family owns 16 stable slots. Unassigned slots stay unavailable.
+enum MetricId : size_t {
+  launch_prepare = 0, guest_files_prepare, gpu_start, guest_prep_join, guest_process_start,
+  native_runtime_init, guest_bootstrap,
+  icon_requests = 16, icon_completions, icon_decode, icon_cache_hits,
+  frame_received = 32, frame_bridge, frame_submission, frame_completion, frame_presented,
+  animation_ticks = 48, animation_active, animation_frames_displayed,
+  input_events = 64, input_to_guest_queue, input_to_response,
+  guest_births = 80, guest_exits, trap_dispatch, trap_duration, hostlink_requests,
+  gpu_requests = 96, gpu_command_duration, gpu_completion_delivery,
+  memory_samples = 112, memory_rss, memory_pss,
+  metric_slots = 128,
+};
+
+inline constexpr size_t linear_buckets = 256;
+inline constexpr size_t log_buckets = 14;
+inline constexpr size_t bucket_count = linear_buckets + log_buckets;
+inline constexpr uint64_t linear_width_us = 250;
+inline constexpr uint64_t log_start_us = linear_buckets * linear_width_us;
+inline constexpr uint64_t overflow_start_us = log_start_us << log_buckets;
+
+// Eligible ordinals start at zero. Gesture starts/ends bypass the move sampler.
+constexpr bool sampled(uint64_t ordinal, uint32_t power_of_two_stride) {
+  return (ordinal & (power_of_two_stride - 1)) == 0;
+}
+
+constexpr bool add_saturated(uint64_t& value, uint64_t increment) {
+  if (increment > value_max - value) {
+    value = value_max;
+    return true;
+  }
+  value += increment;
+  return false;
+}
+
+struct Metric {
+  State state{};
+  Reason reason{};
+  uint64_t counter{}, eligible{}, observed{}, dropped{}, saturated{};
+  uint64_t count{}, total_us{}, min_us{}, max_us{}, over_16700{}, over_50000{}, overflow{};
+  uint64_t buckets[bucket_count]{};
+
+  // One writer or externally synchronized. A live cross-process publication protocol
+  // must be supplied by the transport; this layout also serves as its snapshot format.
+  void add(uint64_t& field, uint64_t increment) {
+    if (add_saturated(field, increment)) add_saturated(saturated, 1);
+  }
+
+  void record_drop() { add(dropped, 1); }
+
+  void record_duration(uint64_t us) {
+    if (us > value_max) {
+      record_drop();
+      return;
+    }
+    if (count == value_max) {
+      add_saturated(saturated, 1);
+      record_drop();
+      return;
+    }
+    if (count == 0 || us < min_us) min_us = us;
+    if (us > max_us) max_us = us;
+    ++count;
+    add(total_us, us);
+    if (us > 16700) ++over_16700;
+    if (us > 50000) ++over_50000;
+    if (us >= overflow_start_us) {
+      ++overflow;
+    } else if (us < log_start_us) {
+      ++buckets[us / linear_width_us];
+    } else {
+      ++buckets[linear_buckets + std::bit_width(us / log_start_us) - 1];
+    }
+  }
+
+  struct Interval {
+    bool available;
+    uint64_t lower_us, upper_us;
+  };
+
+  // Nearest rank, with inclusive bin limits. Call only on a stable snapshot.
+  Interval percentile(unsigned percent) const {
+    if (count == 0 || percent == 0 || percent > 100) return {};
+    uint64_t rank = count / 100 * percent + (count % 100 * percent + 99) / 100;
+    for (size_t i = 0; i < bucket_count; ++i) {
+      if (rank > buckets[i]) {
+        rank -= buckets[i];
+        continue;
+      }
+      if (i < linear_buckets) {
+        uint64_t lower = i * linear_width_us;
+        return {true, lower, lower + linear_width_us - 1};
+      }
+      uint64_t lower = log_start_us << (i - linear_buckets);
+      return {true, lower, (lower << 1) - 1};
+    }
+    if (rank <= overflow) return {true, overflow_start_us, max_us};
+    return {};
+  }
+};
+
+struct Header {
+  uint32_t magic_value, schema_version, byte_size, clock_id;
+  uint64_t session_msb, session_lsb;
+  State snapshot_state;
+  uint32_t reserved;
+};
+
+struct Snapshot {
+  Header header;
+  Metric metrics[metric_slots];
+};
+
+inline constexpr size_t snapshot_bytes = sizeof(Snapshot);
+static_assert(std::endian::native == std::endian::little);
+static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+static_assert(std::atomic_ref<uint64_t>::required_alignment == alignof(uint64_t));
+static_assert(sizeof(Header) == 40 && offsetof(Header, session_msb) == 16);
+static_assert(sizeof(Metric) == 2264 && offsetof(Metric, buckets) == 104);
+static_assert(offsetof(Snapshot, metrics) == 40 && snapshot_bytes == 289832);
+static_assert(snapshot_bytes < native_storage_limit);
+
+constexpr Header header_for(uint64_t session_msb, uint64_t session_lsb) {
+  return {magic, version, snapshot_bytes, clock_monotonic_us, session_msb, session_lsb,
+          State::incomplete, 0};
+}
+
+} // namespace b1p

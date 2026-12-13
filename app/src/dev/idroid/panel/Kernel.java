@@ -49,12 +49,17 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        return boot(c, null);
+    }
+
+    static synchronized State boot(Context c, B1Session.ActivityStart activity) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
+        long launchRequestedUs = B1Session.nowUs();
         // A panel that does not answer belongs to a system an earlier app process booted: its
         // kernel is a child of a process that is gone, this app cannot drive it, and the
         // screen it shows stays black. That boot's remains are ended below, and this process
@@ -94,15 +99,21 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        B1Session session = B1Session.begin(c, activity, launchRequestedUs);
+        session.stageStarted(B1Stats.Id.LAUNCH_PREPARE);
+        session.stageStarted(B1Stats.Id.GUEST_FILES_PREPARE);
         // Overlap guest asset/profile sync with GPU host Vulkan initialization before spawning launchd.
         Thread guestPrep = new Thread(() -> {
+            long beginUs = B1Session.nowUs();
             GuestFiles.install(c, rootDir);  // the speaker's driver, the app installer, an 8-bit framebuffer
             GuestFiles.syncLaunchdProfile(c, rootDir, cfg.lowRamMode, cfg.minimalServices);
+            session.duration(B1Stats.Id.GUEST_FILES_PREPARE, beginUs, B1Session.nowUs());
         }, "guest-prep");
         guestPrep.start();
 
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
+        session.bindSetupProbe(device);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
@@ -113,6 +124,8 @@ final class Kernel {
                 display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
                         power != null && power.isPowerSaveMode()).effective(extra);
             } catch (IllegalArgumentException e) {
+                session.calibrateClock();
+                B1Session.launchFailed(session, "invalid_phone_display_option");
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
             if (display != null && !extra.contains("--phone-display")) {
@@ -126,9 +139,15 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
+        session.stageStarted(B1Stats.Id.GPU_START);
+        long gpuStartUs = B1Session.nowUs();
         java.util.List<String> gpu = Gpu.start(c, home, display);
+        session.duration(B1Stats.Id.GPU_START, gpuStartUs, B1Session.nowUs());
+        session.stageStarted(B1Stats.Id.GUEST_PREP_JOIN);
+        long joinStartedUs = B1Session.nowUs();
         try {
             guestPrep.join();
+            session.duration(B1Stats.Id.GUEST_PREP_JOIN, joinStartedUs, B1Session.nowUs());
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
@@ -157,24 +176,34 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
+        session.stageStarted(B1Stats.Id.GUEST_PROCESS_START);
+        long childStartRequestUs = B1Session.nowUs();
+        session.duration(B1Stats.Id.LAUNCH_PREPARE, launchRequestedUs, childStartRequestUs);
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            long childStartedUs = B1Session.nowUs();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;
                 boot.gpu = requestsGpu;
             }
+            session.duration(B1Stats.Id.GUEST_PROCESS_START, childStartRequestUs, childStartedUs);
+            session.calibrateClock();
+            B1Session.launched(session, boot, process, port, childStartedUs);
             ExitReport.watch(c, process);
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
-            watchEnd(c.getApplicationContext(), process, ended, thisBoot);
+            watchEnd(c.getApplicationContext(), process, ended, thisBoot, session);
             return State.RUNNING;
         } catch (IOException e) {
+            session.duration(B1Stats.Id.GUEST_PROCESS_START, childStartRequestUs, B1Session.nowUs());
+            session.calibrateClock();
+            B1Session.launchFailed(session, "process_builder_start_failed");
             return launchFailed(c, boot, "cannot start ikernel", e);
         }
     }
@@ -324,13 +353,14 @@ final class Kernel {
      * screen is told (onEnd): it closes for a shut down, and boots again and recreates its
      * links (new ports) for a restart.
      */
-    private static void watchEnd(Context c, Process p, File ended, int boot) {
+    private static void watchEnd(Context c, Process p, File ended, int boot, B1Session session) {
         Thread t = new Thread(() -> {
             try {
                 p.waitFor();
             } catch (InterruptedException e) {
                 return;
             }
+            B1Session.exited(session);
             boolean restart;
             synchronized (bootLock) {
                 if (boot != generation) return;  // a later boot owns the marker and the screen

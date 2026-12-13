@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
     private PanelLink link;
+    private B1Session.ActivityStart activityStart;
     private final MicLink mic = new MicLink(this);
     private AudioLink sound;
     private CameraLink camera;
@@ -79,6 +80,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        activityStart = new B1Session.ActivityStart();
         super.onCreate(savedInstanceState);
         UpdateActivity.opened(this);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
@@ -118,7 +120,7 @@ public final class MainActivity extends Activity {
         setRequestedOrientation(mac
                 ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-        panel = new PanelView(this);
+        panel = new PanelView(this, activityStart);
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
@@ -685,12 +687,14 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
+            Kernel.State state = Kernel.boot(app, activityStart);
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             int port = Kernel.panelPort;
             if (state != Kernel.State.FAILED && port > 0) {
-                startLink.start(port);
+                B1Session session = B1Session.forBoot(current, port);
+                activityStart.observe(session);
+                startLink.start(port, session);
                 startSound.start(port + 1, DeviceProfile.load(app).nativeAaudio);
             }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said

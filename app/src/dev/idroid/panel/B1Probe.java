@@ -99,6 +99,8 @@ final class B1Probe {
         persist(false);
     }
 
+    String attemptId() { return id; }
+
     Child beforeLaunch(boolean turnip, boolean small, long nowNs) {
         Child child = new Child(children.size() + 1, turnip, small, nowNs);
         children.add(child);

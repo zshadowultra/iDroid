@@ -60,6 +60,7 @@ final class PanelLink {
     private volatile Socket socket;
     private long touchTime;  // the time the server has for the touches and samples that follow
     private boolean firstTouch;
+    private B1Session benchmark;  // assigned before starting the reader
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
@@ -69,9 +70,10 @@ final class PanelLink {
         this.context = context;
     }
 
-    synchronized void start(int port) {
+    synchronized void start(int port, B1Session benchmark) {
         if (!running || started || port <= 0) return;
         this.port = port;
+        this.benchmark = benchmark;
         started = true;
         sensors = new MotionSensors(context, this);
         reader = new Thread(this::readLoop, "panel-link-in");
@@ -210,6 +212,7 @@ final class PanelLink {
                         int size = a * b * 4;
                         if (pixels == null || pixels.capacity() != size) pixels = ByteBuffer.allocate(size);
                         in.readFully(pixels.array(), 0, size);
+                        if (benchmark != null) benchmark.panelFrameReceived();
                         pixels.rewind();
                         listener.onFrame(a, b, pixels);
                     } else {

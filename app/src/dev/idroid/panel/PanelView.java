@@ -137,6 +137,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long QUIET_MS = 300, MOVING_MS = 1500, NO_FRAMES_MS = 3000;
 
     private final Object lock = new Object();
+    private final B1Session.ActivityStart activityStart;
     private Bitmap frame;              // guarded by lock
     private boolean surfaceReady;      // guarded by lock
     private volatile boolean panelOn = true;
@@ -217,8 +218,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         keepMoving();
     };
 
-    PanelView(Context context) {
+    PanelView(Context context, B1Session.ActivityStart activityStart) {
         super(context);
+        this.activityStart = activityStart;
         Device device = Device.current(context);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
@@ -356,6 +358,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        long surfaceCreatedUs = B1Session.nowUs();
         synchronized (lock) {
             surfaceReady = true;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
@@ -365,6 +368,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         applyRateNow();
         draw();
         keepMoving();
+        activityStart.surfaceCreated(surfaceCreatedUs);
     }
 
     @Override
@@ -375,6 +379,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        activityStart.surfaceDestroyed();
         DisplayLink.surface(this, null);
         synchronized (lock) {
             surfaceReady = false;

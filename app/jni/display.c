@@ -381,6 +381,15 @@ static int64_t mono_ns(void) {
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+// Pair this clock read with Java timestamps for B1-P without touching the display state.
+JNIEXPORT jlong JNICALL Java_dev_idroid_panel_B1Session_nativeClockMonotonicNs(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
 static void hint_init_for_tid(int32_t tid) {
   static int looked;
   if (!looked) {
