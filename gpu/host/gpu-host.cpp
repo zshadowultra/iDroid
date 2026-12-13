@@ -46,7 +46,8 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <sched.h>#include <pthread.h>
+#include <sched.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
