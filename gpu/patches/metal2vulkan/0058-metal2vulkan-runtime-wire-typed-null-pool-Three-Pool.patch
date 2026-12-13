@@ -27,9 +27,9 @@ Activates the previously unwired modules in the hot paths:
  .../src/larp_v130_cache.rs                    |  20 ++-
  crates/metal2vulkan-runtime/src/pass.rs       |   9 ++
  crates/metal2vulkan-runtime/src/render.rs     |  13 ++
- .../src/render_encoder.rs                     |  38 ++++-
+ .../src/render_encoder.rs                     |  40 ++++-
  .../metal2vulkan-runtime/src/tests/cache.rs   |   9 ++
- 7 files changed, 167 insertions(+), 93 deletions(-)
+ 7 files changed, 169 insertions(+), 93 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
 index 88e862d7c883b81875d712f5ef45162be4ee185c..8990fb727c1d109c225dde2f09b02672208486ee 100644
@@ -432,7 +432,7 @@ index 521a61b6559075016a1894b1bd9e8152001fe847..c2155c77319067f7ab6d97fc955e77a2
      /// the translated SPIR-V of the state's stages, summed, taken as a number when the state's
      /// content is made. It is our code's size, not the driver's compiled binary, which the
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..1c4bc47a4d6c98f2ad8cc8f714fb07e4b880f76a 100644
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..8dbf81e49c9da0109646f8e4dfcb1e4bc756ae4f 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -867,6 +867,9 @@ pub struct RenderCommandEncoder {
@@ -495,25 +495,27 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..1c4bc47a4d6c98f2ad8cc8f714fb07e4
          if self.base.as_ref().is_some_and(|set| set.is(state)) {
              return Ok(());
          }
-@@ -5327,6 +5350,17 @@ impl RenderCommandEncoder {
+@@ -5327,6 +5350,19 @@ impl RenderCommandEncoder {
                  let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
                  for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
                      *at = vk_viewport(viewport);
 +                    // The render pass has already begun. Scale the full-target raster area
 +                    // only, keeping guest subrectangles and attachment allocations intact.
-+                    if let Some((width, height)) = self.glass_extent
-+                        && viewport.origin_x == 0.0 && viewport.origin_y == 0.0
-+                        && at.width == self.pass.area[0] as f32
-+                        && -at.height == self.pass.area[1] as f32
-+                    {
-+                        at.width = width as f32;
-+                        at.height = -(height as f32);
-+                        at.y = height as f32;
++                    if let Some((width, height)) = self.glass_extent {
++                        if viewport.origin_x == 0.0
++                            && viewport.origin_y == 0.0
++                            && at.width == self.pass.area[0] as f32
++                            && -at.height == self.pass.area[1] as f32
++                        {
++                            at.width = width as f32;
++                            at.height = -(height as f32);
++                            at.y = height as f32;
++                        }
 +                    }
                      // The depth range twin's vertex function folds the range into its position.
                      if self.folded {
                          (at.min_depth, at.max_depth) = (0.0, 1.0);
-@@ -5617,7 +5651,7 @@ impl RenderCommandEncoder {
+@@ -5617,7 +5653,7 @@ impl RenderCommandEncoder {
                  let partial = self.pass.reach != y.luma_att.extent;
                  let load_op = match partial {
                      true => vk::AttachmentLoadOp::LOAD,
