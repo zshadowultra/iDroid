@@ -24,7 +24,8 @@ final class B1Stats {
     enum Reason {
         UNINSTRUMENTED, NONE, BOUNDARY_UNOBSERVABLE, NO_OBSERVATIONS, PARTIAL_SNAPSHOT,
         PROCESS_TABLE_EXIT_OBSERVATIONS, PANEL_TRANSPORT_ONLY, DISPATCHER_RETURN_ONLY,
-        UNSUPPORTED_CLASSIFICATION, HOME_READY_MARKER_PROXY
+        UNSUPPORTED_CLASSIFICATION, HOME_READY_MARKER_PROXY, GUEST_ICON_PIPELINE_UNOBSERVABLE,
+        ICONS_CACHE_FILE_ONLY, ICONS_CACHE_METADATA_ONLY, ICON_EXPECTED_COUNT_UNAVAILABLE
     }
 
     enum Id {
@@ -34,6 +35,11 @@ final class B1Stats {
         SHARED_ARENA_INIT_BEGIN(10), SHARED_ARENA_INIT_END(11), GUEST_INITIAL_PROCESS_BEGIN(12),
         GUEST_INITIAL_PROCESS_STARTED(13), GUEST_BOOTSTRAP_BEGIN(14), GUEST_BOOTSTRAP_END(15),
         ICON_REQUESTS(16), ICON_COMPLETIONS(17), ICON_DECODE(18), ICON_CACHE_HITS(19),
+            ICONS_CACHE_FILE_OPEN_US(20), ICONS_CACHE_FILE_OPEN_OK(21), ICONS_CACHE_FILE_OPEN_FAILED(22),
+        ICONS_CACHE_METADATA_LOOKUP_US(23), ICONS_CACHE_METADATA_POSITIVE_HIT(24),
+        ICONS_CACHE_METADATA_NEGATIVE_HIT(25), ICONS_CACHE_METADATA_MISS(26),
+        ICONS_CACHE_METADATA_BYPASS(27), ICONS_CACHE_FADVISE_US(28), ICONS_CACHE_FADVISE_FAILED(29),
+        ICONS_CACHE_MADVISE_US(30), ICONS_CACHE_MADVISE_FAILED(31),
         FRAME_RECEIVED(32), FRAME_BRIDGE(33), FRAME_SUBMISSION(34), FRAME_COMPLETION(35), FRAME_PRESENTED(36),
         ANIMATION_TICKS(48), ANIMATION_ACTIVE(49), ANIMATION_FRAMES_DISPLAYED(50),
         INPUT_EVENTS(64), INPUT_TO_GUEST_QUEUE(65), INPUT_TO_RESPONSE(66),
@@ -51,6 +57,35 @@ final class B1Stats {
         final int slot;
 
         Id(int slot) { this.slot = slot; }
+    }
+
+    // Guest firmware owns these boundaries. Report the fields even when the native source is absent.
+    enum IconUnavailable {
+        ICON_POPULATION_BEGIN, ICON_EXPECTED, ICON_REQUESTED, ICON_STARTED, ICON_COMPLETED,
+        ICON_FAILED, ICON_CANCELLED, ICON_BOUND, ICON_VISIBLE, ICON_FIRST_COMPLETED_US,
+        ICON_FIRST_VISIBLE_US, ICON_POPULATION_COMPLETE_US, ICON_INFLIGHT_PEAK,
+        ICON_POPULATION_25_US, ICON_POPULATION_50_US, ICON_POPULATION_75_US,
+        ICON_POPULATION_90_US, ICON_POPULATION_100_US,
+        ICON_QUEUE_US, ICON_LOOKUP_US, ICON_READ_US, ICON_DECODE_US, ICON_TRANSFER_US, ICON_BIND_US,
+        ICON_REQUEST_TO_COMPLETE_US, ICON_COMPLETE_TO_VISIBLE_US,
+        ICON_CACHE_LOOKUP, ICON_CACHE_HIT, ICON_CACHE_MISS, ICON_CACHE_ERROR, ICON_CACHE_BYPASS,
+        ICON_CACHE_CLASSIFIED_HIT_RATE;
+
+        State state() { return State.UNAVAILABLE; }
+
+        Reason reason() {
+            switch (this) {
+                case ICON_EXPECTED:
+                case ICON_POPULATION_25_US:
+                case ICON_POPULATION_50_US:
+                case ICON_POPULATION_75_US:
+                case ICON_POPULATION_90_US:
+                case ICON_POPULATION_100_US:
+                    return Reason.ICON_EXPECTED_COUNT_UNAVAILABLE;
+                default:
+                    return Reason.GUEST_ICON_PIPELINE_UNOBSERVABLE;
+            }
+        }
     }
 
     private final ByteBuffer bytes;
@@ -89,6 +124,19 @@ final class B1Stats {
 
     // Obtain a view during setup and keep it at the call site. Updates are single-writer.
     Metric metric(Id id) { return new Metric(bytes, HEADER_BYTES + id.slot * METRIC_BYTES); }
+
+    /** Proportion of classified file metadata lookups. Null when absent or saturated. */
+    Double iconsCacheMetadataHitRate() {
+        Metric positive = metric(Id.ICONS_CACHE_METADATA_POSITIVE_HIT);
+        Metric negative = metric(Id.ICONS_CACHE_METADATA_NEGATIVE_HIT);
+        Metric miss = metric(Id.ICONS_CACHE_METADATA_MISS);
+        if (positive.state() != State.MEASURED || negative.state() != State.MEASURED
+                || miss.state() != State.MEASURED || positive.saturated() != 0
+                || negative.saturated() != 0 || miss.saturated() != 0) return null;
+        double hits = (double) positive.counter() + negative.counter();
+        double classified = hits + miss.counter();
+        return classified == 0 ? null : hits / classified;
+    }
 
     static boolean sampled(long ordinal, int powerOfTwoStride) {
         return (ordinal & (powerOfTwoStride - 1)) == 0;

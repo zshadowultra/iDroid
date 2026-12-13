@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "diagnostics/b1p_icons.h"
 #include "diagnostics/b1p_shared.h"
 
 #include <cassert>
@@ -17,6 +18,13 @@ int main(int argc, char** argv) {
     return b1p_attach_from_env(0, 0) ? 0 : 1;
 
   assert(!enabled() && add(guest_births) == 0);
+  static_assert(icons_cache_path("/root/private/var/mobile/Library/Caches/com.apple.IconsCache/store.index", "/root"));
+  static_assert(icons_cache_path("/root/var/mobile/Library/Caches/com.apple.IconsCache", "/root"));
+  static_assert(!icons_cache_path("/root/var/mobile/Library/Caches/com.apple.IconsCacheBackup/a", "/root"));
+  static_assert(!icons_cache_path("/root/var/mobile/Library/Caches/MappedImageCache/a", "/root"));
+  static_assert(!icons_cache_path("/root/System/Library/Assets.car", "/root"));
+  static_assert(!icons_cache_path("/root/var/mobile/Library/Caches/com.apple.IconsCache/store.index", ""));
+  static_assert(!icons_cache_path("/other/var/mobile/Library/Caches/com.apple.IconsCache", "/root"));
   char dir[] = "/tmp/b1p-transport-XXXXXX";
   assert(mkdtemp(dir));
   char path[128];
@@ -48,6 +56,16 @@ int main(int argc, char** argv) {
   begin_stage(shared_arena_init);
   finish_stage(shared_arena_init, 7, 7);
   process_seen(0, getpid(), 1, 7);
+  auto icon_begin = []() -> uint64_t { return 20; };
+  auto icon_end = []() -> uint64_t { return 30; };
+  for (unsigned i = 0; i < 10; ++i) {
+    auto open = sample(icons_cache_file_open_us, 1, icon_begin);
+    finish_sample(icons_cache_file_open_us, open, icon_end);
+    add(icons_cache_file_open_ok);
+  }
+  auto lookup = sample(icons_cache_metadata_lookup_us, 1, icon_begin);
+  finish_sample(icons_cache_metadata_lookup_us, lookup, icon_end);
+  add(icons_cache_metadata_bypass);
   const int iterations = 30000;
   pid_t pid = fork();
   assert(pid >= 0);
@@ -71,6 +89,16 @@ int main(int argc, char** argv) {
   assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
   assert(snapshot.metrics[guest_runtime_attached].counter == 1);
   assert(snapshot.metrics[gpu_host_attachments].counter == 1);
+  const auto& opens = snapshot.metrics[icons_cache_file_open_us];
+  assert(opens.state == State::measured && opens.reason == Reason::icons_cache_file_only);
+  assert(opens.eligible == 10 && opens.observed == 10 && opens.count == 10 && opens.total_us == 100);
+  assert(snapshot.metrics[icons_cache_file_open_ok].counter == 10);
+  assert(snapshot.metrics[icon_completions].state == State::unavailable);
+  assert(snapshot.metrics[icon_completions].reason == Reason::guest_icon_pipeline_unobservable);
+  assert(snapshot.metrics[icons_cache_metadata_lookup_us].count == 1);
+  assert(snapshot.metrics[icons_cache_metadata_bypass].counter == 1);
+  assert(snapshot.metrics[icons_cache_metadata_miss].counter == 0);
+  assert(!snapshot.metrics[icons_cache_fadvise_us].percentile(50).available);
   assert(snapshot.metrics[guest_births].counter == iterations);
   assert(snapshot.metrics[guest_bootstrap].count == iterations);
   assert(snapshot.metrics[native_runtime_init].state == State::incomplete);

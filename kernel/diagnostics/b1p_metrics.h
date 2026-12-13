@@ -24,7 +24,8 @@ enum class State : uint32_t { unavailable, measured, sampled, estimated, not_exe
 enum class Reason : uint32_t {
   uninstrumented, none, boundary_unobservable, no_observations, partial_snapshot,
   process_table_exit_observations, panel_transport_only, dispatcher_return_only,
-  unsupported_classification, home_ready_marker_proxy,
+  unsupported_classification, home_ready_marker_proxy, guest_icon_pipeline_unobservable,
+  icons_cache_file_only, icons_cache_metadata_only, icon_expected_count_unavailable,
 };
 
 // Each family owns 16 stable slots. Unassigned slots stay unavailable.
@@ -35,6 +36,10 @@ enum MetricId : size_t {
   guest_initial_process_begin, guest_initial_process_started,
   guest_bootstrap_begin, guest_bootstrap_end,
   icon_requests = 16, icon_completions, icon_decode, icon_cache_hits,
+  icons_cache_file_open_us, icons_cache_file_open_ok, icons_cache_file_open_failed,
+  icons_cache_metadata_lookup_us, icons_cache_metadata_positive_hit,
+  icons_cache_metadata_negative_hit, icons_cache_metadata_miss, icons_cache_metadata_bypass,
+  icons_cache_fadvise_us, icons_cache_fadvise_failed, icons_cache_madvise_us, icons_cache_madvise_failed,
   frame_received = 32, frame_bridge, frame_submission, frame_completion, frame_presented,
   animation_ticks = 48, animation_active, animation_frames_displayed,
   input_events = 64, input_to_guest_queue, input_to_response,

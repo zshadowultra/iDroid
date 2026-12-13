@@ -208,6 +208,16 @@ int b1p_create(const char* path, uint64_t msb, uint64_t lsb) {
   for (MetricId id : {attach_failures, snapshot_failures, slot_exhausted, records_dropped,
                       guest_runtime_attached, gpu_host_attachments})
     coverage(shared->metrics[id], State::measured, Reason::none);
+  for (MetricId id : {icon_requests, icon_completions, icon_decode, icon_cache_hits})
+    coverage(shared->metrics[id], State::unavailable, Reason::guest_icon_pipeline_unobservable);
+  for (MetricId id : {icons_cache_file_open_us, icons_cache_file_open_ok, icons_cache_file_open_failed,
+                      icons_cache_fadvise_us, icons_cache_fadvise_failed,
+                      icons_cache_madvise_us, icons_cache_madvise_failed})
+    coverage(shared->metrics[id], State::measured, Reason::icons_cache_file_only);
+  for (MetricId id : {icons_cache_metadata_lookup_us, icons_cache_metadata_positive_hit,
+                      icons_cache_metadata_negative_hit, icons_cache_metadata_miss,
+                      icons_cache_metadata_bypass})
+    coverage(shared->metrics[id], State::measured, Reason::icons_cache_metadata_only);
   std::atomic_ref<uint32_t>(shared->header.magic_value).store(magic, std::memory_order_release);
   munmap(shared, sizeof(Shared));
   return 1;

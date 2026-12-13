@@ -205,13 +205,13 @@ void invalidate_bundle_cache_if_needed(const char* host_path) {
   }
 }
 
-bool lookup(const char* host_path, bool follow, darwin::stat64_* out) {
+Lookup lookup(const char* host_path, bool follow, darwin::stat64_* out) {
   bool is_bundle = false;
   if (!out || !profile::stat_cache_enabled() || !cacheable_kind(host_path, &is_bundle)) {
-    return false;
+    return Lookup::bypass;
   }
   const size_t len = strlen(host_path);
-  if (len >= kMaxKeyLen) return false;
+  if (len >= kMaxKeyLen) return Lookup::bypass;
   const uint64_t h = fnv1a_path(host_path, follow);
   const uint64_t want_gen = is_bundle ? current_bundle_gen() : 0ull;
 
@@ -224,10 +224,10 @@ bool lookup(const char* host_path, bool follow, darwin::stat64_* out) {
       if (sl.hash == h && sl.follow == follow && sl.gen == want_gen &&
           strcmp(sl.key, host_path) == 0) {
         *out = sl.value;
-        return true;
+        return Lookup::hit;
       }
     }
-    return false;
+    return Lookup::miss;
   }
 
   const size_t idx = static_cast<size_t>(h & 2047u);
@@ -244,7 +244,7 @@ bool lookup(const char* host_path, bool follow, darwin::stat64_* out) {
     }
   }
   pthread_rwlock_unlock(&g_rwlock);
-  return hit;
+  return hit ? Lookup::hit : Lookup::miss;
 }
 
 void store(const char* host_path, bool follow, const darwin::stat64_& st) {
@@ -300,23 +300,23 @@ void store(const char* host_path, bool follow, const darwin::stat64_& st) {
   pthread_rwlock_unlock(&g_rwlock);
 }
 
-bool lookup_missing(const char* host_path, bool follow) {
-  if (!profile::stat_cache_enabled() || !is_immutable_system_library(host_path)) return false;
-  if (strlen(host_path) >= kMaxKeyLen) return false;
+Lookup lookup_missing(const char* host_path, bool follow) {
+  if (!profile::stat_cache_enabled() || !is_immutable_system_library(host_path)) return Lookup::bypass;
+  if (strlen(host_path) >= kMaxKeyLen) return Lookup::bypass;
   const uint64_t h = fnv1a_path(host_path, follow);
 
   if (g_shared) {
     shm::Hold hold(g_shared->lock);
-    if (!bloom_may_contain(g_shared->neg_bloom, h)) return false;
+    if (!bloom_may_contain(g_shared->neg_bloom, h)) return Lookup::miss;
     const size_t idx = static_cast<size_t>(h & (kNegSlots - 1));
     for (size_t probe = 0; probe < 4; ++probe) {
       const NegSlot& sl = g_shared->neg_slots[(idx + probe) & (kNegSlots - 1)];
       if (!sl.used) break;
       if (sl.hash == h && sl.follow == follow && strcmp(sl.key, host_path) == 0) {
-        return true;
+        return Lookup::hit;
       }
     }
-    return false;
+    return Lookup::miss;
   }
 
   pthread_rwlock_rdlock(&g_rwlock);
@@ -333,7 +333,7 @@ bool lookup_missing(const char* host_path, bool follow) {
     }
   }
   pthread_rwlock_unlock(&g_rwlock);
-  return hit;
+  return hit ? Lookup::hit : Lookup::miss;
 }
 
 void store_missing(const char* host_path, bool follow) {

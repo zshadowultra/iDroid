@@ -35,6 +35,7 @@
 #include "iokit.h"
 #include "torch.h"
 #include "darwin.h"
+#include "diagnostics/b1p_icons.h"
 #include "diagnostics/b1p_shared.h"
 #include "loader.h"
 #include "log.h"
@@ -264,7 +265,15 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
+  // This covers the existing open(2) call on a cache-store path only.
+  const bool observe_icon_store = b1p::enabled() && b1p::icons_cache_path(host_path, path::root());
+  const auto open_sample = observe_icon_store
+      ? b1p::sample(b1p::icons_cache_file_open_us, 1, b1p::monotonic_us) : b1p::Sample{};
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  if (open_sample.chosen) {
+    b1p::finish_sample(b1p::icons_cache_file_open_us, open_sample, b1p::monotonic_us);
+    b1p::add(fd >= 0 ? b1p::icons_cache_file_open_ok : b1p::icons_cache_file_open_failed);
+  }
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   if (fd >= 0 && (lflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))) {
@@ -277,12 +286,28 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
 }
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out) {
+  const bool observe_icon_store = b1p::enabled() && b1p::icons_cache_path(host_path, path::root());
+  const auto lookup_sample = observe_icon_store
+      ? b1p::sample(b1p::icons_cache_metadata_lookup_us, 1, b1p::monotonic_us) : b1p::Sample{};
   d::stat64_ cached{};
-  if (stat_cache::lookup(host_path, follow, &cached)) {
+  using stat_cache::Lookup;
+  const Lookup positive = stat_cache::lookup(host_path, follow, &cached);
+  if (positive == Lookup::hit) {
+    if (lookup_sample.chosen) {
+      b1p::finish_sample(b1p::icons_cache_metadata_lookup_us, lookup_sample, b1p::monotonic_us);
+      b1p::add(b1p::icons_cache_metadata_positive_hit);
+    }
     *gp<d::stat64_>(out) = cached;
     return Sys::ok();
   }
-  if (stat_cache::lookup_missing(host_path, follow)) {
+  const Lookup negative = stat_cache::lookup_missing(host_path, follow);
+  if (lookup_sample.chosen) {
+    b1p::finish_sample(b1p::icons_cache_metadata_lookup_us, lookup_sample, b1p::monotonic_us);
+    if (negative == Lookup::hit) b1p::add(b1p::icons_cache_metadata_negative_hit);
+    else if (positive == Lookup::miss || negative == Lookup::miss) b1p::add(b1p::icons_cache_metadata_miss);
+    else b1p::add(b1p::icons_cache_metadata_bypass);
+  }
+  if (negative == Lookup::hit) {
     return Sys::fail(d::err(ENOENT));
   }
   struct stat st;

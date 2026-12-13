@@ -152,6 +152,35 @@ or interrupted join has no fabricated duration. The display JNI samples
 and bracket. The bracket gives an offset interval for the sample. Cross-process
 publication and on-device verification of that mapping are downstream work.
 
+## B1-P icon coverage
+
+`B1Stats.IconUnavailable` exposes the guest icon lifecycle, the five population
+milestones, stage timing, and guest icon-cache outcomes for reports. SpringBoard
+and its guest services own these boundaries. There is no stable icon or request
+identity, authoritative expected count, or visibility signal at the fork-owned
+boundary. The existing `GUEST_UI_READY` startup marker stays separate. Repeated
+file operations add to the file counters and supply no population progress.
+
+The native slots 20–31 cover only the `/var/mobile/Library/Caches/com.apple.IconsCache`
+store under the configured guest root, including its `/private/var` spelling.
+They record `open(2)` duration and return outcomes, the metadata lookup branch
+in `do_stat`, and durations and error returns of existing `posix_fadvise` and
+`madvise` calls that reach the store. The mmap advice measurement uses the
+existing fd-path read and skips possibly truncated paths. Advice durations end
+when the calls return. They have no evidence of storage reads or cache fills.
+Other mapped image stores and generic assets are outside this scope.
+
+Metadata results are positive hit, negative hit, miss after a table check, or
+bypass when both tables decline the lookup. The mutable icon-store paths bypass
+both tables with the current policy. The metadata hit rate uses classified
+hits divided by hits plus misses and is unavailable without a classified
+denominator. The lookup timing slot records eligible starts, observed durations
+and dropped timings. The outcome counters record classified returns including
+bypasses. A gap from eligible starts can include in-flight operations, since
+the snapshot is stable per metric and there is no common cut across slots.
+Each timing distribution has its own count. Open, lookup, and advice timings
+have no shared request identity or end-to-end total.
+
 ## Build, tests and workflow
 
 - **Authoritative APK lane.** `.github/workflows/apk.yml` uses `xcode-27` with full history/tags, builds ikernel via `scripts/build.sh`, guest components on the iOS SDK, GPU components via `scripts/build-gpu.sh`, then packages via `scripts/build-apk.sh`. Push triggers are `main` and `v*` tags. Pull requests and manual dispatch are supported. The push/PR path filter ignores Markdown-only edits. The job rejects missing-component warnings from packaging, uploads an APK plus SHA-256, and has a tag release job. Repository `ANDROID_KEYSTORE` is the stable signing source, with its absence fatal for tag releases. Local script signing uses `build/debug.keystore`, creating it when absent. The APK package is renamed `dev.adroid` at `aapt2 link`, its label is `A droid` in `app/AndroidManifest.xml`, and its code defaults to `git rev-list --count HEAD`. Version name comes from `git describe` with a fallback. `UpdateCheck.currentVersion` reads the installed version name. `device.txt` has no separate installed `versionCode` or revision field. The revision can be present in the version name depending on how the APK was produced.

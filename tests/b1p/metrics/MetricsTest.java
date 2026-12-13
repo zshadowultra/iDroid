@@ -19,7 +19,33 @@ public final class MetricsTest {
         check(interval != null && interval.lowerUs == lower && interval.upperUs == upper, "percentile " + percentile);
     }
 
+    private static void icons() {
+        for (B1Stats.IconUnavailable field : B1Stats.IconUnavailable.values())
+            check(field.state() == B1Stats.State.UNAVAILABLE, field.name());
+        for (B1Stats.IconUnavailable field : new B1Stats.IconUnavailable[]{
+                B1Stats.IconUnavailable.ICON_EXPECTED, B1Stats.IconUnavailable.ICON_POPULATION_25_US,
+                B1Stats.IconUnavailable.ICON_POPULATION_50_US, B1Stats.IconUnavailable.ICON_POPULATION_75_US,
+                B1Stats.IconUnavailable.ICON_POPULATION_90_US, B1Stats.IconUnavailable.ICON_POPULATION_100_US}) {
+            check(field.reason() == B1Stats.Reason.ICON_EXPECTED_COUNT_UNAVAILABLE, field.name());
+        }
+        B1Stats stats = B1Stats.create(ID);
+        for (B1Stats.Id id : new B1Stats.Id[]{B1Stats.Id.ICONS_CACHE_METADATA_POSITIVE_HIT,
+                B1Stats.Id.ICONS_CACHE_METADATA_NEGATIVE_HIT, B1Stats.Id.ICONS_CACHE_METADATA_MISS,
+                B1Stats.Id.ICONS_CACHE_METADATA_BYPASS}) {
+            stats.metric(id).coverage(B1Stats.State.MEASURED, B1Stats.Reason.ICONS_CACHE_METADATA_ONLY);
+        }
+        stats.metric(B1Stats.Id.ICONS_CACHE_METADATA_BYPASS).addCounter(4);
+        check(stats.iconsCacheMetadataHitRate() == null, "bypass-only has no classified hit rate");
+        stats.metric(B1Stats.Id.ICONS_CACHE_METADATA_POSITIVE_HIT).addCounter(5);
+        stats.metric(B1Stats.Id.ICONS_CACHE_METADATA_NEGATIVE_HIT).addCounter(2);
+        stats.metric(B1Stats.Id.ICONS_CACHE_METADATA_MISS).addCounter(3);
+        check(stats.iconsCacheMetadataHitRate() == 0.7, "seven hits, three misses, four bypasses");
+        check(stats.metric(B1Stats.Id.ICON_DECODE).count() == 0
+                && stats.metric(B1Stats.Id.ICON_DECODE).percentile(50) == null, "no absent decode duration");
+    }
+
     public static void main(String[] args) throws Exception {
+        icons();
         B1Stats stats = B1Stats.create(ID);
         B1Stats.Metric metric = stats.metric(B1Stats.Id.FRAME_BRIDGE);
         check(metric.percentile(50) == null && metric.percentile(95) == null, "empty");
