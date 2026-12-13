@@ -572,7 +572,9 @@ void patch_shared_cache_fast_svc() {
     bool is_corecrypto = (strcmp(name, "/usr/lib/system/libcorecrypto.dylib") == 0);
     bool do_svc = !is_corecrypto &&
                   (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
-                   strcmp(name, "/usr/lib/dyld") == 0);
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/IOKit") == 0);
     bool do_tpidr = !is_corecrypto &&
                     (do_svc ||
                      strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
