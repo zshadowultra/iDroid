@@ -172,43 +172,18 @@ final class MotionSensors implements SensorEventListener {
         @Override
         public void onSensorChanged(SensorEvent e) {
             int now = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 0
-                    ? 1 : fromGravity(e.values);
+                    ? 1 : MotionAxes.fromGravity(e.values, G, displayRotation(), held);
             if (now == 0 || (now == held && !reportOrientation)) return;
             reportOrientation = false;
             held = now;
             link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
         }
 
-        private int fromGravity(float[] v) {
-            // iOS's acceleration, in g: gravity reads -1 along the way down.
-            float x = -v[0] / G, y = -v[1] / G, z = -v[2] / G;
-            float g = (float) Math.sqrt(x * x + y * y + z * z);
-            if (g < 0.8f || g > 1.2f) return held;  // moving, not held still
-            int now = held;
-            if (Math.hypot(x, y) > 0.5f * g) {
-                // Gravity's angle in the screen's plane: 0 portrait, 90 landscape to the right.
-                double angle = Math.toDegrees(Math.atan2(x, -y));
-                if (held < 1 || held > 4 || distance(angle, ANGLES[held]) > 60) {
-                    now = 1;
-                    for (int o = 2; o <= 4; ++o)
-                        if (distance(angle, ANGLES[o]) < distance(angle, ANGLES[now])) now = o;
-                }
-            } else if (Math.abs(z) > 0.9f * g) {
-                now = z < 0 ? 5 : 6;
-            }
-            return now;
-        }
 
         @Override
         public void onAccuracyChanged(Sensor sensor, int accuracy) {
         }
     };
 
-    // Where gravity is in the screen's plane for portrait, upside down, landscape left, right.
-    private static final double[] ANGLES = {0, 0, 180, -90, 90};
 
-    private static double distance(double a, double b) {
-        double d = Math.abs(a - b) % 360;
-        return d > 180 ? 360 - d : d;
-    }
 }
