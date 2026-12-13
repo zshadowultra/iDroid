@@ -42,8 +42,6 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <sched.h>
-#include <sys/resource.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -69,7 +67,6 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
-#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <map>
@@ -78,7 +75,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -225,7 +221,6 @@ bool g_probe_bench = false;    // --probe-bench: emit startup init & device late
 bool g_prewarm_pso = true;     // --prewarm-pso 0|1: background idle PSO/shader cache pre-warming
 uint32_t g_wait_spin_us = 0;   // Bounded hybrid spin-before-futex (50us Tier3 / 25us Tier2 / 0us Tier1)
 std::atomic<bool> g_stopping{false};
-std::atomic<int> g_listener_fd{-1};
 std::atomic<uint32_t> g_live_glass_permille{1000};
 std::atomic<uint32_t> g_live_thermal_status{0};
 std::atomic<uint32_t> g_fg_active_calls{0};
@@ -877,7 +872,7 @@ class Host {
     perf_.init();
     service_ = std::thread([this] {
       apply_big_core_affinity();
-      g_gpu_adpf.register_current_thread();
+      if (g_frame_hint) g_gpu_adpf.register_current_thread();
       service_loop();
     });
     RgfxDeviceInfo info;
@@ -899,39 +894,12 @@ class Host {
     return true;
   }
 
-  // Graceful shutdown on SIGTERM/SIGINT: quiesces in-flight GPU work and releases the device so
-  // metal2vulkan flushes its VkPipelineCache to disk within `timeout_ms` (liveness bound: 1500 ms).
-  void shutdown_gracefully(int timeout_ms) {
-    if (shutdown_started_.exchange(true)) return;
-    say("shutting down gracefully (flushing pipeline cache, budget %d ms)", timeout_ms);
-    int ls = g_listener_fd.exchange(-1);
-    if (ls >= 0) {
-      shutdown(ls, SHUT_RDWR);
-      close(ls);
-    }
-    std::atomic<bool> done{false};
-    std::thread releaser([this, &done] {
-      // Call rvg_quiesce_for_exit if exported by libreims_vgpu.so, then release device_.
-      using QuiesceFn = void (*)();
-      auto quiesce = reinterpret_cast<QuiesceFn>(dlsym(RTLD_DEFAULT, "rvg_quiesce_for_exit"));
-      if (quiesce) quiesce();
-      if (device_) {
-        rvg_graphics_device_release(device_);
-        device_ = nullptr;
-      }
-      done.store(true, std::memory_order_release);
-    });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-      usleep(10000);
-    }
-    if (done.load(std::memory_order_acquire)) {
-      if (releaser.joinable()) releaser.join();
-      say("pipeline cache flushed cleanly");
-      _exit(0);
-    }
-    releaser.detach();
-    say("graceful shutdown timed out after %d ms; exiting", timeout_ms);
+  // The runtime bounds the drain and flushes its pipeline cache. Keep the listener
+  // alive until _exit so main cannot return while the flush is in progress.
+  [[noreturn]] static void shutdown_gracefully(int timeout_ms) {
+    g_stopping.store(true, std::memory_order_release);
+    bool clean = rvg_quiesce_for_exit(timeout_ms);
+    fprintf(stderr, "gpu-host: quiesced (%s)\n", clean ? "clean" : "not clean");
     _exit(0);
   }
 
@@ -1325,12 +1293,9 @@ class Host {
           memcpy(&h, bytes.data(), sizeof h);
           if (h.type == kPresentCopied) {
             std::lock_guard<std::mutex> hold(present_lock_);
-            if (h.seqno > last_copied_seqno_) last_copied_seqno_ = h.seqno;
             auto pending = copies_.find(h.seqno);
             if (pending != copies_.end()) {
-              pending->second = true;
-              copy_changed_.notify_all();
-            } else {
+              pending->second = CopyState::kDrawn;
               copy_changed_.notify_all();
             }
             continue;
@@ -1761,6 +1726,7 @@ class Host {
     free_[offset] = bytes;
   }
 
+ public:
   // Reclaim physical pages of all currently-free region blocks under Android memory trim
   // (e.g. 8 GB RAM hosts under TRIM_MEMORY_RUNNING_LOW) without disturbing live IOSurfaces.
   void reclaim_free_blocks() {
@@ -1781,6 +1747,7 @@ class Host {
     }
   }
 
+ private:
   // Whether [offset, offset + length) lies in one of the client's blocks (lock_ held).
   static bool in_blocks(const Client& c, uint64_t offset, uint64_t length) {
     auto it = c.blocks.upper_bound(offset);
@@ -3608,43 +3575,32 @@ class Host {
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
+    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     display_out_->note_presented();
     const auto p_cpu_end = std::chrono::steady_clock::now();
-    static const bool async_present = []() {
-      const char* v = getenv("IDROID_ASYNC_PRESENT");
-      return !v || (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
-    }();
-    bool drawn = false;
-    if (async_present) {
-      // Decouple backboardd present() from blocking up to 50 ms on IDCP copy completion.
-      // Apply bounded backpressure only when >2 frames are still uncopied in flight so the
-      // swapchain queue stays bounded without starving 60/90/120 Hz frame pacing.
-      if (seqno > last_copied_seqno_ + 2) {
-        copy_changed_.wait_for(hold, std::chrono::milliseconds(8),
-                               [&] { return last_copied_seqno_ + 2 >= seqno; });
-      }
-      drawn = true;
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
+                           [&] { return pending->second != CopyState::kPending; });
+    const CopyState state = pending->second;
+    copies_.erase(pending);
+    if (state == CopyState::kRefused) return kIOReturnUnsupported;
+    const bool drawn = state == CopyState::kDrawn;
+    if (drawn)
       *copied = 1;
-    } else {
-      auto pending = copies_.emplace(seqno, false).first;
-      drawn = copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; });
-      if (drawn)
-        *copied = 1;
-      else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-        say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
-            (unsigned long long)presents_not_drawn_.load());
-      copies_.erase(pending);
-    }
+    else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
+      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
+          (unsigned long long)presents_not_drawn_.load());
     const auto p_gpu_end = std::chrono::steady_clock::now();
     const int64_t cpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_cpu_end - p_start).count();
     const int64_t gpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_gpu_end - p_cpu_end).count();
     const int64_t target_ns = display_out_->vsync_period_ns() > 0 ? display_out_->vsync_period_ns() : 16666666ll;
     hold.unlock();
     // Report ADPF work durations strictly outside present_lock_ to avoid lock contention with JNI/Binder.
-    g_gpu_adpf.register_current_thread();
-    g_gpu_adpf.report_frame(cpu_ns, gpu_ns, target_ns);
-    if (cpu_ns + gpu_ns > target_ns * 2)
-      g_gpu_adpf.notify_spike(cpu_ns > target_ns, gpu_ns > target_ns);
+    if (g_frame_hint) {
+      g_gpu_adpf.register_current_thread();
+      g_gpu_adpf.report_frame(cpu_ns, gpu_ns, target_ns);
+      if (cpu_ns + gpu_ns > target_ns * 2)
+        g_gpu_adpf.notify_spike(cpu_ns > target_ns, gpu_ns > target_ns);
+    }
     if (drawn && since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -3709,6 +3665,10 @@ class Host {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
+      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+        pending->second = CopyState::kRefused;
+        copy_changed_.notify_all();
+      }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
             presents_refused_);
@@ -3831,10 +3791,10 @@ class Host {
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
+  enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
-  std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
-  uint64_t last_copied_seqno_ = 0;   // latest IDCP seqno completed (under present_lock_)
+  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
@@ -3842,7 +3802,6 @@ class Host {
   uint64_t shown_seqno_ = 0;
   uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;
-  std::atomic<bool> shutdown_started_{false};
 
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
@@ -3983,9 +3942,7 @@ void run_idle_pso_prewarm(std::string cache_dir) {
 // library's caches are written once more (the pipeline cache keeps what this run compiled: a
 // driver whose compiles are slow, PowerVR's, otherwise compiles them again at every boot). A
 // thread of its own waits for the signal, blocked everywhere else before any thread starts:
-// the quiesce is not a call for a signal handler. SIGUSR1 and SIGUSR2 (main's dump thread's) are
-// blocked here too, before this thread starts, so that neither reaches it, nor any other thread
-// the host starts, where its default action would end the host.
+// the quiesce is not a call for a signal handler. The same waiter handles SIGUSR1 and SIGUSR2.
 //
 // Before the host has started (its device made, `started`), a SIGTERM ends it at once, as the
 // signal's default action did: the app sends one where the host has not answered in time (Gpu's
@@ -4012,14 +3969,8 @@ static void start_signal_thread() {
           fprintf(stderr, "gpu-host: signal %d before the host started: exiting\n", sig);
           _exit(0);
         }
-        g_stopping.store(true, std::memory_order_release);
         fprintf(stderr, "gpu-host: signal %d: quiescing, then exiting\n", sig);
-        if (Host* h = g_signal_host.load(std::memory_order_acquire)) {
-          h->shutdown_gracefully(1500);
-        }
-        bool clean = rvg_quiesce_for_exit(2500);
-        fprintf(stderr, "gpu-host: quiesced (%s)\n", clean ? "clean" : "not clean");
-        _exit(0);
+        Host::shutdown_gracefully(2500);
       } else if (sig == SIGUSR2) {
         threads::dump_all();
       } else if (sig == SIGUSR1) {
@@ -4214,7 +4165,7 @@ int main(int argc, char** argv) {
     if (v >= 0 && v <= 200) g_wait_spin_us = static_cast<uint32_t>(v);
   }
   apply_big_core_affinity();
-  g_gpu_adpf.register_current_thread();
+  if (g_frame_hint) g_gpu_adpf.register_current_thread();
   if (driver && !use_driver(driver)) return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
@@ -4236,10 +4187,8 @@ int main(int argc, char** argv) {
     say("cannot listen on %s: %s", path, strerror(errno));
     return 1;
   }
-  g_listener_fd.store(listener, std::memory_order_release);
   threads::install();
   static Host host;
-  g_signal_host.store(&host, std::memory_order_release);
   static DisplayOut display(say);
   display.set_pressure_callback([](uint32_t thermal, uint32_t trim, uint32_t glass_permille, uint32_t hz) {
     g_live_thermal_status.store(thermal, std::memory_order_release);
@@ -4266,6 +4215,7 @@ int main(int argc, char** argv) {
     say("probe-failed: graphics host failed to initialize on %s", path);
     return 1;
   }
+  g_signal_host.store(&host, std::memory_order_release);
   started.store(true, std::memory_order_release);
   say("listening on %s", path);
   if (g_prewarm_pso && cache_dir && cache_dir[0]) {
@@ -4274,7 +4224,6 @@ int main(int argc, char** argv) {
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
-      if (g_stopping.load(std::memory_order_acquire)) return 0;
       if (errno == EINTR) continue;
       say("accept: %s", strerror(errno));
       return 1;

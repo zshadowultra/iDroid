@@ -143,6 +143,15 @@ final class Kernel {
             Thread.currentThread().interrupt();
         }
         cmd.addAll(gpu);
+        if (gpu.isEmpty()) {
+            // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
+            // rate is passed here, so that it holds for either way of drawing.
+            int limited = Gpu.limitedRate(c);
+            if (limited > 0) {
+                cmd.add("--refresh");
+                cmd.add(String.valueOf(limited));
+            }
+        }
         if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under

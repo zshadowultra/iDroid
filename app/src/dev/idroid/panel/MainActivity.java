@@ -4,7 +4,6 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.TypedValue;
@@ -38,7 +37,7 @@ public final class MainActivity extends Activity {
     private android.media.AudioManager audio;
     private int maxVolume;
     private float guestVolume = -1;  // iOS's, the last said
-    private float sentVolume = -1;   // what the phone last told iOS
+    private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private GuestQuickActions quickActions;
@@ -49,6 +48,7 @@ public final class MainActivity extends Activity {
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
+    private MacExternalDisplay macExternal;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
@@ -67,6 +67,9 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
+        macExternal = new MacExternalDisplay(this, panel, macControls::setExternalDisplay,
+                macControls::handleKeyEvent);
+        macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
     }
@@ -679,7 +682,8 @@ public final class MainActivity extends Activity {
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this);
-        volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
+        volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
+                this::onGuestVolume, mac ? this::syncMacVolume : null);
         volume.start();
         if (audio != null) {
             audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
@@ -696,6 +700,7 @@ public final class MainActivity extends Activity {
         if (audio != null && startLink != null) {
             startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         }
+        if (macExternal != null) macExternal.start();
     }
 
     /**
@@ -772,6 +777,15 @@ public final class MainActivity extends Activity {
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
 
+    /** Seeds macOS with Android's current media volume whenever the volume link connects. */
+    private void syncMacVolume() {
+        if (audio == null) return;
+        float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+        sentVolume = v;
+        VolumeLink l = volume;
+        if (l != null) l.set(v);
+    }
+
     /**
      * iOS's volume: the phone's media volume follows it, so the sound heard is the volume the
      * iOS HUD shows (the keys are iOS's, and its HUD is the one that appears).
@@ -815,6 +829,7 @@ public final class MainActivity extends Activity {
         if (sound != null) sound.stop();
         if (link != null) link.stop();
         if (homeReady != null) homeReady.stop();
+        if (macExternal != null) macExternal.stop();
         if (panel != null) {
             link = new PanelLink(panel, this);
             volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down

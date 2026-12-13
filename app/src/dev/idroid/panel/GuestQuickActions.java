@@ -5,14 +5,10 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
-import android.os.Build;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -71,13 +67,6 @@ final class GuestQuickActions {
 
     private int dp(int size) {
         return ui.dp(size);
-    }
-
-    private GradientDrawable background(int radius, int top, int bottom) {
-        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{top, bottom});
-        g.setCornerRadius(dp(radius));
-        g.setStroke(dp(1), 0x88ffffff);
-        return g;
     }
 
     private LinearLayout.LayoutParams cell() {

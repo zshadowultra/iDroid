@@ -561,8 +561,8 @@ def test_sm9_fwprep_low_ram_disjointness():
     assert_eq(always_disabled & minimal_disabled, set(), "Tier-0.5 service must not be in always_disabled!")
     assert_eq(low_ram_disabled & minimal_disabled, set(), "Tier-0.5 service must not be in low_ram_disabled!")
 
-    # Verify distinct v6 profile stamps exist so toggling Low-RAM or Minimal Services triggers clean re-application
-    for stamp in ("p1-2-v6-std", "p1-2-v6-std-min", "p1-2-v6-lowram", "p1-2-v6-lowram-min"):
+    # Verify distinct v16 profile stamps exist so toggling Low-RAM or Minimal Services triggers clean re-application
+    for stamp in ("p1-2-v16-std", "p1-2-v16-std-min", "p1-2-v16-lowram", "p1-2-v16-lowram-min"):
         assert_true(stamp in src, f"Profile version stamp {stamp!r} missing")
     assert_true("apply-profile" in src, "-apply-profile live toggle flag missing")
     assert_true("minimal-services" in src, "-minimal-services flag missing")
@@ -604,15 +604,15 @@ def test_sm10_native_android_apis():
 
 
 # ---------------------------------------------------------------------------
-# SM-11: Graceful SIGTERM + Bounded 1500 ms Shutdown & Thread-Safe Pressure Callback
+# SM-11: Graceful SIGTERM + Bounded 2500 ms Shutdown & Thread-Safe Pressure Callback
 # ---------------------------------------------------------------------------
 def test_sm11_graceful_shutdown():
     gpu_host = (ROOT / "gpu/host/gpu-host.cpp").read_text(encoding="utf-8")
     kernel_java = (ROOT / "app/src/dev/idroid/panel/Kernel.java").read_text(encoding="utf-8")
-    assert_true("SIGTERM" in gpu_host and "g_stopping" in gpu_host and "shutdown_gracefully(1500)" in gpu_host,
-                "gpu-host.cpp must handle SIGTERM with bounded 1500 ms graceful shutdown")
-    assert_true("SIGTERM" in kernel_java and "1500" in kernel_java,
-                "Kernel.java must send SIGTERM to gpu-host with bounded 1500 ms drain before SIGKILL")
+    assert_true("SIGTERM" in gpu_host and "g_stopping" in gpu_host and "shutdown_gracefully(2500)" in gpu_host,
+                "gpu-host.cpp must handle SIGTERM with bounded 2500 ms graceful shutdown")
+    assert_true("SIGTERM" in kernel_java and "HOST_EXIT_MS = 3000" in kernel_java,
+                "Kernel.java must send SIGTERM to gpu-host with bounded 3000 ms drain before SIGKILL")
     # Thread-safety check: pressure callback must NOT call setenv() from background thread
     m = re.search(r"set_pressure_callback\(\[\]\(.*?\)\s*\{(.*?)\}\);", gpu_host, re.S)
     assert_true(m is not None, "pressure callback missing in gpu-host.cpp")
@@ -1150,7 +1150,7 @@ TESTS = [
     ("SM-8", "Lock-Free SPSC AsyncSubmitRing<64> FIFO & Zero-Drop Backpressure", test_sm8_spsc_gpu_ring),
     ("SM-9", "fwprep 8 GB Low-RAM & Tier-0.5 Daemon Profile Disjointness", test_sm9_fwprep_low_ram_disjointness),
     ("SM-10", "ADPF / AChoreographer / AThermalManager JNI & dlsym Safety", test_sm10_native_android_apis),
-    ("SM-11", "Graceful SIGTERM + Bounded 1500 ms Shutdown Contract", test_sm11_graceful_shutdown),
+    ("SM-11", "Graceful SIGTERM + Bounded 2500 ms Shutdown Contract", test_sm11_graceful_shutdown),
     ("SM-12", "Universal 4-Axis Profile Purity & Kernel -fno-exceptions/-fno-rtti", test_sm12_universal_profile_and_cpp_discipline),
     ("SM-13", "TGID-Partitioned ADPF, API 33+ VSync Timeline & Hybrid Spin", test_sm13_tgid_adpf_vsync_and_spin),
     ("SM-14", "Typed 18-Slot Null Descriptors, Mali robustImageAccess & TBDR AFBC", test_sm14_typed_null_robust_image_and_tbdr_afbc),
