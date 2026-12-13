@@ -576,6 +576,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
+        if (activityStart != null) activityStart.foreground(resumed && !small);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         mic.focus(!small && resumed && hasWindowFocus());
         if (panel == null) return;
@@ -600,6 +601,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        activityStart.foreground(!isInPictureInPictureMode());
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
@@ -616,6 +618,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        activityStart.foreground(false);
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         mic.focus(false);

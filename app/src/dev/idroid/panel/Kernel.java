@@ -54,7 +54,10 @@ final class Kernel {
 
     static synchronized State boot(Context c, B1Session.ActivityStart activity) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
+        if (process != null && process.isAlive()) {
+            B1Session.reusedByBoot();
+            return State.RUNNING;
+        }
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted

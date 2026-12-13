@@ -17,6 +17,7 @@ final class B1Session {
     private static final Pattern REVISION = Pattern.compile("-[0-9]+-g([0-9a-f]+)(?:-dirty)?$");
     private static volatile long appObservedUs = MISSING;
     private static B1Session pending, active, completed, failedLaunch;
+    private static final android.os.Handler DIAGNOSTICS_TIMER = new android.os.Handler(android.os.Looper.getMainLooper());
     private static Device setupDevice;
     private static String setupAttemptId;
     private static boolean setupRefused;
@@ -44,10 +45,18 @@ final class B1Session {
         final long createdUs = nowUs();
         private long surfaceUs = MISSING;
         private B1Session session;
+        private boolean foreground;
+
+        synchronized void foreground(boolean visible) {
+            foreground = visible;
+            if (session != null) session.foreground(this, visible);
+        }
 
         synchronized void observe(B1Session next) {
+            if (session != null && session != next) session.foreground(this, false);
             session = next;
             if (next != null) {
+                next.foreground(this, foreground);
                 next.mark(Marker.ACTIVITY_CREATE, createdUs);
                 if (surfaceUs != MISSING) next.mark(Marker.SURFACE_READY, surfaceUs);
             }
@@ -105,12 +114,15 @@ final class B1Session {
             active.finish("superseded_by_guest_launch");
             retainCompleted(active);
         }
-        session.mark(Marker.GUEST_CHILD_STARTED, childStartedUs);
+        session.guestLaunched(child, childStartedUs);
         session.boot = boot;
-        session.child = child;
         session.port = port;
         active = session;
         pending = null;
+    }
+
+    static synchronized void reusedByBoot() {
+        if (active != null) active.warmAttached();
     }
 
     static synchronized B1Session forBoot(BootStats boot, int port) {
@@ -136,12 +148,44 @@ final class B1Session {
         completed = session;
     }
 
-    static synchronized Timeline[] snapshots() {
-        return new Timeline[] { snapshot(active), snapshot(completed), snapshot(pending), snapshot(failedLaunch) };
+    static Timeline[] snapshots() { return snapshots(null); }
+
+    private static Timeline[] snapshots(ShareRequest request) {
+        B1Session[] sessions;
+        synchronized (B1Session.class) {
+            sessions = request == null ? new B1Session[] { active, completed, pending, failedLaunch } : request.sessions;
+        }
+        Timeline[] result = new Timeline[sessions.length];
+        for (int i = 0; i < sessions.length; i++) {
+            if (sessions[i] != null) result[i] = sessions[i].snapshot(request);
+        }
+        return result;
     }
 
-    private static Timeline snapshot(B1Session session) {
-        return session == null ? null : session.snapshot();
+    /** Captures only small counter cuts on the requesting UI thread. */
+    static synchronized ShareRequest requestShare() {
+        return new ShareRequest(new B1Session[] { active, completed, pending, failedLaunch });
+    }
+
+    static final class ShareRequest {
+        private final B1Session[] sessions;
+        private final B1Phases.Cut[] starts;
+        private final long requestedUs = nowUs();
+
+        private ShareRequest(B1Session[] sessions) {
+            this.sessions = sessions;
+            starts = new B1Phases.Cut[sessions.length];
+            for (int i = 0; i < sessions.length; i++) {
+                if (sessions[i] != null) starts[i] = sessions[i].shareStart(requestedUs);
+            }
+        }
+
+        B1Phases.Cut startFor(B1Session session) {
+            for (int i = 0; i < sessions.length; i++) if (sessions[i] == session) return starts[i];
+            return null;
+        }
+
+        Timeline[] capture() { return snapshots(this); }
     }
 
     final UUID launchId = UUID.randomUUID();
@@ -149,6 +193,15 @@ final class B1Session {
     private String setupProbeAttemptId;
     private boolean setupProbeRefused;
     private boolean gpuAttempted;
+    private Process gpuChild;
+    private final B1Memory memory;
+    private final B1Phases phases = new B1Phases();
+    private final Runnable diagnosticsTick = this::diagnosticsTick;
+    private ActivityStart foregroundOwner;
+    private long foregroundEpoch, nextMemoryForegroundUs;
+    private boolean memoryInFlight, warmAttachment;
+    private String lastMemoryFailure;
+    private B1Phases.Interval lastExport;
     final long buildVersionCode;
     final String buildVersionName, buildRevision;
     private ClockCalibration clock;
@@ -182,6 +235,125 @@ final class B1Session {
         nativeMetrics = B1NativeMetrics.open(context, launchId);
         B1Animation.initialize(stats);
         input = new B1Input(stats);
+        memory = new B1Memory(context.getApplicationInfo().nativeLibraryDir);
+    }
+
+    private synchronized void guestLaunched(Process child, long atUs) {
+        this.child = child;
+        mark(Marker.GUEST_CHILD_STARTED, atUs);
+        phases.launch(atUs, phaseCounters(atUs));
+        scheduleDiagnostics();
+    }
+
+    private synchronized void warmAttached() { warmAttachment = true; }
+
+    private synchronized void foreground(ActivityStart owner, boolean visible) {
+        if (endReason != null) return;
+        if (visible ? foregroundOwner == owner : foregroundOwner != owner) return;
+        long now = nowUs();
+        foregroundOwner = visible ? owner : null;
+        foregroundEpoch++;
+        phases.foreground(visible, now, phaseCounters(now));
+        scheduleDiagnostics();
+    }
+
+    private B1Phases.Counters phaseCounters(long atUs) {
+        synchronized (input) { return new B1Phases.Counters(atUs, stats); }
+    }
+
+    private void scheduleDiagnostics() {
+        DIAGNOSTICS_TIMER.removeCallbacks(diagnosticsTick);
+        if (!phases.collecting()) return;
+        long waitUs = memoryInFlight ? Long.MAX_VALUE : Math.max(0, nextMemoryForegroundUs - phases.foregroundUs());
+        waitUs = Math.min(waitUs, phases.remainingUs());
+        if (waitUs != Long.MAX_VALUE) DIAGNOSTICS_TIMER.postDelayed(diagnosticsTick, (waitUs + 999) / 1000);
+    }
+
+    private synchronized void diagnosticsTick() {
+        long now = nowUs();
+        phases.advance(now, phaseCounters(now));
+        if (!phases.collecting()) return;
+        if (memoryInFlight || phases.foregroundUs() < nextMemoryForegroundUs) {
+            scheduleDiagnostics();
+            return;
+        }
+        memoryInFlight = true;
+        long epoch = foregroundEpoch;
+        // Share the existing background executor used for setup diagnostics.
+        try {
+            java.util.concurrent.ForkJoinPool.commonPool().execute(() -> collectMemory(epoch));
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            memoryInFlight = false;
+            lastMemoryFailure = "background_executor_rejected";
+            memory.collectionFailed();
+            nextMemoryForegroundUs = phases.foregroundUs() + B1Memory.PERIOD_US;
+        }
+        scheduleDiagnostics();
+    }
+
+    private void collectMemory(long epoch) {
+        try {
+            long atUs, activeUs;
+            boolean startup, sustained, gpuTried, gpuAlive;
+            synchronized (this) {
+                atUs = nowUs();
+                phases.advance(atUs, phaseCounters(atUs));
+                if (!phases.collecting() || epoch != foregroundEpoch) {
+                    memory.collectionInterrupted();
+                    return;
+                }
+                nextMemoryForegroundUs = phases.foregroundUs() + B1Memory.PERIOD_US;
+                activeUs = phases.activeUs();
+                startup = phases.startup.end == null;
+                sustained = phases.sustained.start != null;
+                gpuTried = gpuAttempted;
+                gpuAlive = gpuChild != null && gpuChild.isAlive();
+            }
+            B1Memory.Sample sample = memory.collect(nativeMetrics, gpuTried, gpuAlive, atUs, activeUs, startup, sustained);
+            synchronized (this) {
+                long finishedUs = nowUs();
+                phases.advance(finishedUs, phaseCounters(finishedUs));
+                if (endReason == null && epoch == foregroundEpoch
+                        && (!startup || finishedUs <= phases.startupEndUs())
+                        && (!sustained || finishedUs <= phases.sustainedEndUs())) {
+                    memory.record(sample);
+                } else {
+                    memory.collectionInterrupted();
+                }
+            }
+        } catch (RuntimeException ignored) {
+            synchronized (this) {
+                lastMemoryFailure = "memory_collection_failed";
+                memory.collectionFailed();
+            }
+        } finally {
+            synchronized (this) {
+                memoryInFlight = false;
+                scheduleDiagnostics();
+            }
+        }
+    }
+
+    synchronized void panelGesture(Object connection, int finger, int phase, long atUs) {
+        if (endReason != null || foregroundOwner == null) return;
+        if (phases.interaction.end != null) return;
+        if (phase == PanelLink.DOWN && finger != 0) return;
+        B1Phases.Counters counters = phaseCounters(atUs);
+        if (phase == PanelLink.DOWN && phases.startup.end == null) {
+            // Locally consumed splash/wake touches never enter the connected panel queue.
+            phases.readiness(atUs, "connected_panel_interaction_readiness_proxy", counters);
+        }
+        phases.gesture(connection, finger, phase == PanelLink.DOWN, phase == PanelLink.CANCEL, atUs, counters);
+        scheduleDiagnostics();
+    }
+
+    synchronized void panelDisconnected(Object connection) {
+        long now = nowUs();
+        phases.disconnected(connection, now, phaseCounters(now));
+    }
+
+    private synchronized B1Phases.Cut shareStart(long atUs) {
+        return new B1Phases.Cut(atUs, phaseCounters(nowUs()));
     }
 
     private synchronized void mark(Marker marker, long atUs) {
@@ -189,9 +361,15 @@ final class B1Session {
     }
 
     void panelFrameReceived() {
-        if (firstFrameReceived || !child.isAlive()) return;
-        mark(Marker.FIRST_GUEST_FRAME_RECEIVED, nowUs());
+        if (!firstFrameReceived) observeFirstPanelFrame();
+    }
+
+    private synchronized void observeFirstPanelFrame() {
+        if (firstFrameReceived || endReason != null || !child.isAlive()) return;
+        long now = nowUs();
+        mark(Marker.FIRST_GUEST_FRAME_RECEIVED, now);
         firstFrameReceived = true;
+        if (!homeMarkerEligible) phases.readiness(now, "first_cpu_panel_packet_readiness_proxy", phaseCounters(now));
     }
 
     synchronized void homeMarkerExpected(boolean ios, boolean cleared) {
@@ -205,13 +383,17 @@ final class B1Session {
         if (!homeMarkerEligible || endReason != null || child == null || !child.isAlive()) return;
         B1Stats.Metric metric = stats.metric(B1Stats.Id.GUEST_UI_READY);
         if (metric.observed() != 0) return;
-        metric.addCounter(nowUs());
+        long now = nowUs();
+        metric.addCounter(now);
         metric.recordEligible();
         metric.recordObserved();
         metric.coverage(B1Stats.State.ESTIMATED, B1Stats.Reason.HOME_READY_MARKER_PROXY);
+        phases.readiness(now, "springboard_finishedstartup_marker_proxy", phaseCounters(now));
     }
 
     synchronized void gpuRuntimeAttempt() { gpuAttempted = true; }
+
+    synchronized void gpuChildStarted(Process process) { gpuChild = process; }
 
     synchronized void gpuRuntimeSelection(boolean requested, boolean hostReady) {
         stats.recordGpuRuntimeSelection(requested, hostReady, gpuAttempted, setupProbeRefused);
@@ -271,19 +453,37 @@ final class B1Session {
 
     private synchronized void finish(String reason) {
         animationWindow(0, android.os.SystemClock.uptimeMillis());
-        input.close(nowUs());
+        long now = nowUs();
+        input.close(now);
+        phases.finish(now, phaseCounters(now), reason);
+        DIAGNOSTICS_TIMER.removeCallbacks(diagnosticsTick);
+        foregroundOwner = null;
         endReason = reason;
     }
 
-    private synchronized Timeline snapshot() {
+    private synchronized Timeline snapshot(ShareRequest request) {
+        long atUs;
+        B1Phases.Counters counters;
         B1Stats copy;
         B1Input.Response inputResponse;
         synchronized (input) {
+            atUs = nowUs();
+            counters = new B1Phases.Counters(atUs, stats);
             copy = stats.mutableCopy();
             inputResponse = input.snapshotResponse();
         }
+        phases.advance(atUs, counters);
         if (animationStartMs != MISSING) recordAnimationDuration(copy, android.os.SystemClock.uptimeMillis());
-        return new Timeline(this, markers.clone(), endReason, copy.readOnlyView(), inputResponse);
+        B1Memory.Snapshot memoryView = memory.snapshot(phases.completedUs());
+        B1Phases.Cut exportStart = request == null ? null : request.startFor(this);
+        if (exportStart != null) {
+            lastExport = new B1Phases.Interval();
+            lastExport.start(exportStart.atUs, exportStart.counters, "share_logs_requested");
+            long doneUs = nowUs();
+            lastExport.end(doneUs, phaseCounters(doneUs), "bounded_benchmark_snapshot_copied", true);
+        }
+        B1Phases.Snapshot phaseView = phases.snapshot(atUs, counters, lastExport, warmAttachment);
+        return new Timeline(this, markers.clone(), endReason, copy.readOnlyView(), inputResponse, memoryView, phaseView);
     }
 
     static final class ClockCalibration {
@@ -329,11 +529,14 @@ final class B1Session {
         final String osProcessStartReason = "os_process_creation_not_observed";
         final B1Stats stats;
         final B1Input.Response inputResponse;
+        final B1Memory.Snapshot memory;
+        final String memoryFailure;
+        final B1Phases.Snapshot phases;
         final B1NativeMetrics nativeMetrics;
         private final long[] markers;
 
         private Timeline(B1Session session, long[] markers, String endReason, B1Stats stats,
-                         B1Input.Response inputResponse) {
+                         B1Input.Response inputResponse, B1Memory.Snapshot memory, B1Phases.Snapshot phases) {
             boolean started = markers[Marker.GUEST_CHILD_STARTED.ordinal()] != MISSING;
             sessionId = started ? session.launchId : null;
             launchRequestId = started ? null : session.launchId;
@@ -349,6 +552,9 @@ final class B1Session {
             clockReason = clock == null ? "native_clock_sample_unavailable" : "jni_monotonic_bracket";
             this.stats = stats;
             this.inputResponse = inputResponse;
+            this.memory = memory;
+            memoryFailure = session.lastMemoryFailure;
+            this.phases = phases;
             this.nativeMetrics = started ? session.nativeMetrics : null;
             this.markers = markers;
         }

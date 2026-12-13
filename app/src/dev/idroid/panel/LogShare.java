@@ -38,7 +38,10 @@ final class LogShare {
     private LogShare() {}
 
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
-    static File collect(Context c) throws IOException {
+    static File collect(Context c, B1Session.ShareRequest benchmark) throws IOException {
+        String performance;
+        try { performance = B1Report.format(benchmark.capture()); }
+        catch (RuntimeException ignored) { performance = "b1p_version=1\nstate=unavailable\nreason=benchmark_snapshot_failed\n"; }
         File dir = LogProvider.dir(c);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
         File[] old = dir.listFiles();
@@ -48,6 +51,7 @@ final class LogShare {
         File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
         File home = Kernel.home(c);
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            text(out, "b1-performance.txt", performance);
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);

@@ -190,6 +190,7 @@ final class Gpu {
                     session.gpuRuntimeAttempt();
                     session.nativeMetrics.exportEnvironment(gpuEnv);
                     Process p = launch(cmd, dir, log, small, gpuEnv);
+                    session.gpuChildStarted(p);
                     // It listens once it has its device: a moment where there is one.
                     if (listens(p, log, from, SOCKET)) {
                         if (roundDriver != null) DriverManager.confirmBootHealthy(c);

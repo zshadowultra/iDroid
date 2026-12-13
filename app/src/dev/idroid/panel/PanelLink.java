@@ -133,9 +133,13 @@ final class PanelLink {
         }
         byte[] bytes = packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y).array();
         boolean connected = socket != null;
+        long now = benchmark == null ? 0 : B1Session.nowUs();
+        boolean trackedGesture = benchmark != null && connected && receivedUptimeMs >= 0 && phase != MOVE;
+        if (trackedGesture && phase == DOWN) benchmark.panelGesture(this, finger, phase, now);
         long token = benchmark == null ? 0 : benchmark.input.enqueue(this, connected,
-                phase == MOVE, phase == CANCEL, history, nanos, receivedUptimeMs, B1Session.nowUs());
+                phase == MOVE, phase == CANCEL, history, nanos, receivedUptimeMs, now);
         if (connected) outgoing.offer(token == 0 ? bytes : new TimedTouch(bytes, token));
+        if (trackedGesture && phase != DOWN) benchmark.panelGesture(this, finger, phase, now);
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
@@ -248,7 +252,10 @@ final class PanelLink {
                 sensors.off();
                 synchronized (this) {
                     socket = null;
-                    if (benchmark != null) benchmark.input.disconnect(this, B1Session.nowUs());
+                    if (benchmark != null) {
+                        benchmark.input.disconnect(this, B1Session.nowUs());
+                        benchmark.panelDisconnected(this);
+                    }
                 }
                 if (notified) listener.onConnection(this, false);
             }
