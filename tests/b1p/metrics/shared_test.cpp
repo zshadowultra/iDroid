@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "diagnostics/b1p_shared.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using namespace b1p;
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "gpu-attach") == 0)
+    return b1p_attach_from_env(0, 0) ? 0 : 1;
+
+  assert(!enabled() && add(guest_births) == 0);
+  char dir[] = "/tmp/b1p-transport-XXXXXX";
+  assert(mkdtemp(dir));
+  char path[128];
+  snprintf(path, sizeof(path), "%s/store", dir);
+  assert(b1p_create(path, 1, 2));
+  struct stat info{};
+  assert(stat(path, &info) == 0);
+  assert(info.st_size + b1p_snapshot_size() + b1p_inventory_size() <= native_storage_limit);
+  Snapshot snapshot{};
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == -2);
+  assert(!b1p_read(path, 2, 2, &snapshot, sizeof(snapshot)));
+  assert(!b1p_read(path, 1, 2, &snapshot, sizeof(snapshot) - 1));
+  assert(setenv("IDROID_B1P_PATH", path, 1) == 0);
+  assert(setenv("IDROID_B1P_SESSION", "00000000000000010000000000000003", 1) == 0);
+  assert(!b1p_attach_from_env(1, 2));
+  assert(setenv("IDROID_B1P_SESSION", "00000000000000010000000000000002", 1) == 0);
+  pid_t gpu = fork();
+  assert(gpu >= 0);
+  if (gpu == 0) {
+    execl(argv[0], argv[0], "gpu-attach", static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int gpu_status;
+  assert(waitpid(gpu, &gpu_status, 0) == gpu && WIFEXITED(gpu_status) && WEXITSTATUS(gpu_status) == 0);
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == -2);
+  assert(b1p_attach_from_env(1, 2));
+  assert(b1p_attach_from_env(1, 2));
+  begin_stage(native_runtime_init);
+  begin_stage(shared_arena_init);
+  finish_stage(shared_arena_init, 7, 7);
+  process_seen(0, getpid(), 1, 7);
+  const int iterations = 30000;
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    for (int i = 0; i < iterations; ++i) {
+      add(guest_births);
+      finish_stage(guest_bootstrap, 10, 13);
+    }
+    _exit(0);
+  }
+  for (int i = 0; i < 32; ++i) {
+    int result = b1p_read(path, 1, 2, &snapshot, sizeof(snapshot));
+    assert(result == 1 || result == -1);
+    if (result == 1) {
+      const auto& m = snapshot.metrics[guest_bootstrap];
+      assert(m.total_us == 3 * m.count && m.buckets[0] == m.count && m.observed == m.count);
+    }
+  }
+  int result;
+  assert(waitpid(pid, &result, 0) == pid && WIFEXITED(result) && WEXITSTATUS(result) == 0);
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
+  assert(snapshot.metrics[guest_runtime_attached].counter == 1);
+  assert(snapshot.metrics[gpu_host_attachments].counter == 1);
+  assert(snapshot.metrics[guest_births].counter == iterations);
+  assert(snapshot.metrics[guest_bootstrap].count == iterations);
+  assert(snapshot.metrics[native_runtime_init].state == State::incomplete);
+  assert(snapshot.metrics[native_runtime_init].eligible == 1 && snapshot.metrics[native_runtime_init].count == 0);
+  assert(snapshot.metrics[shared_arena_init].state == State::measured);
+  assert(snapshot.metrics[shared_arena_init].count == 1 && snapshot.metrics[shared_arena_init].min_us == 0);
+
+  ProcessIdentity inventory[process_slots];
+  process_seen(1, 77, 2, 10);
+  process_gone(1, 2, true);
+  process_seen(1, 77, 3, 12);  // Host PID and table-slot reuse must carry a new identity.
+  process_seen(1, 77, 3, 13);  // Parent and child can publish the same birth.
+  process_gone(1, 2, false);
+  assert(b1p_read_inventory(path, 1, 2, inventory, sizeof(inventory)) == 1);
+  assert(inventory[0].host_pid == static_cast<uint64_t>(getpid()));
+  assert(inventory[1].host_pid == 77 && inventory[1].guest_pid == 3 && inventory[1].observed_start_us == 12);
+  process_gone(1, 3, true);
+  assert(b1p_read_inventory(path, 1, 2, inventory, sizeof(inventory)) == 1);
+  assert(inventory[1].host_pid == 0);
+
+  auto clock = []() -> uint64_t { return 10; };
+  auto missing = []() -> uint64_t { return missing_time; };
+  declare(trap_duration, State::sampled, Reason::dispatcher_return_only);
+  for (unsigned i = 0; i < 1024; ++i) {
+    auto s = sample(trap_duration, 256, clock);
+    assert(s.chosen == (i % 256 == 0));
+    finish_sample(trap_duration, s, i == 256 ? +missing : +clock);
+  }
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
+  const auto& timing = snapshot.metrics[trap_duration];
+  assert(timing.eligible == 1024 && timing.counter == 4 && timing.count == 3 && timing.dropped == 1);
+  assert(timing.observed == 3 && timing.total_us == 0);
+  assert(snapshot.metrics[guest_live_observed].counter == 1);
+  assert(snapshot.metrics[guest_live_peak].counter == 2);
+  assert(snapshot.metrics[guest_exits].counter == 2);
+  int fd = open(path, O_RDWR);
+  assert(fd >= 0);
+  uint32_t bad = 42;
+  assert(pwrite(fd, &bad, sizeof(bad), offsetof(Header, schema_version)) == sizeof(bad));
+  assert(!b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)));
+  uint32_t schema = version;
+  assert(pwrite(fd, &schema, sizeof(schema), offsetof(Header, schema_version)) == sizeof(schema));
+  assert(pwrite(fd, &bad, sizeof(bad), offsetof(Header, magic_value)) == sizeof(bad));
+  assert(!b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)));
+  uint32_t signature = magic;
+  assert(pwrite(fd, &signature, sizeof(signature), offsetof(Header, magic_value)) == sizeof(signature));
+  assert(ftruncate(fd, info.st_size - 1) == 0);
+  assert(!b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)));
+  assert(close(fd) == 0);
+  assert(unlink(path) == 0 && rmdir(dir) == 0);
+  printf("B1-P transport passed (mapping %lld bytes, metrics copy %zu bytes, inventory copy %zu bytes)\n",
+         static_cast<long long>(info.st_size), b1p_snapshot_size(), b1p_inventory_size());
+}

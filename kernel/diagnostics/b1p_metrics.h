@@ -21,19 +21,32 @@ inline constexpr uint32_t correlation_capacity = 256;
 inline constexpr size_t native_storage_limit = 1024 * 1024;
 
 enum class State : uint32_t { unavailable, measured, sampled, estimated, not_exercised, incomplete };
-enum class Reason : uint32_t { uninstrumented, none, boundary_unobservable, no_observations, partial_snapshot };
+enum class Reason : uint32_t {
+  uninstrumented, none, boundary_unobservable, no_observations, partial_snapshot,
+  process_table_exit_observations, panel_transport_only, dispatcher_return_only,
+  unsupported_classification, home_ready_marker_proxy,
+};
 
 // Each family owns 16 stable slots. Unassigned slots stay unavailable.
 enum MetricId : size_t {
   launch_prepare = 0, guest_files_prepare, gpu_start, guest_prep_join, guest_process_start,
-  native_runtime_init, guest_bootstrap,
+  native_runtime_init, guest_bootstrap, native_launcher_enter, native_runtime_init_begin,
+  native_runtime_init_end, shared_arena_init_begin, shared_arena_init_end,
+  guest_initial_process_begin, guest_initial_process_started,
+  guest_bootstrap_begin, guest_bootstrap_end,
   icon_requests = 16, icon_completions, icon_decode, icon_cache_hits,
   frame_received = 32, frame_bridge, frame_submission, frame_completion, frame_presented,
   animation_ticks = 48, animation_active, animation_frames_displayed,
   input_events = 64, input_to_guest_queue, input_to_response,
+  hostlink_async_completion = 77, panel_ingress_service, panel_egress_service,
   guest_births = 80, guest_exits, trap_dispatch, trap_duration, hostlink_requests,
+  guest_birth_attempts, guest_birth_failures, guest_live_observed, guest_live_peak,
+  guest_process_slots_dropped, trap_dispatch_errors, trap_unknown_total,
+  hostlink_completions, hostlink_errors, hostlink_bytes_in, hostlink_bytes_out,
   gpu_requests = 96, gpu_command_duration, gpu_completion_delivery,
   memory_samples = 112, memory_rss, memory_pss,
+  attach_failures = 120, snapshot_failures, slot_exhausted, records_dropped,
+  guest_runtime_attached, gpu_host_attachments, shared_arena_init, guest_ui_ready,
   metric_slots = 128,
 };
 

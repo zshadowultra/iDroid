@@ -691,13 +691,14 @@ public final class MainActivity extends Activity {
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             int port = Kernel.panelPort;
+            B1Session session = state != Kernel.State.FAILED && port > 0
+                    ? B1Session.forBoot(current, port) : null;
             if (state != Kernel.State.FAILED && port > 0) {
-                B1Session session = B1Session.forBoot(current, port);
                 activityStart.observe(session);
                 startLink.start(port, session);
                 startSound.start(port + 1, DeviceProfile.load(app).nativeAaudio);
             }
-            if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
+            if (homeReady != null) homeReady.start(session);  // after the boot: a new one has removed what the last said
             if (state == Kernel.State.FAILED)
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
                         app.getString(R.string.status_failed_detail));

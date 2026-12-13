@@ -84,7 +84,7 @@ final class B1Session {
     static synchronized void launched(B1Session session, BootStats boot, Process child, int port, long childStartedUs) {
         if (active != null) {
             active.finish("superseded_by_guest_launch");
-            completed = active;
+            retainCompleted(active);
         }
         session.mark(Marker.GUEST_CHILD_STARTED, childStartedUs);
         session.boot = boot;
@@ -100,6 +100,7 @@ final class B1Session {
 
     static synchronized void launchFailed(B1Session session, String reason) {
         session.finish(reason);
+        session.nativeMetrics.discard();
         failedLaunch = session;
         pending = null;
     }
@@ -107,8 +108,13 @@ final class B1Session {
     static synchronized void exited(B1Session session) {
         if (active != session) return;
         session.finish("guest_child_exit_observed");
-        completed = session;
+        retainCompleted(session);
         active = null;
+    }
+
+    private static void retainCompleted(B1Session session) {
+        if (completed != null) completed.nativeMetrics.discard();
+        completed = session;
     }
 
     static synchronized Timeline[] snapshots() {
@@ -120,6 +126,7 @@ final class B1Session {
     }
 
     final UUID launchId = UUID.randomUUID();
+    final B1NativeMetrics nativeMetrics;
     private String setupProbeAttemptId;
     final long buildVersionCode;
     final String buildVersionName, buildRevision;
@@ -131,6 +138,7 @@ final class B1Session {
     private int port;
     private String endReason;
     private volatile boolean firstFrameReceived;
+    private boolean homeMarkerEligible;
 
     private B1Session(Context context, long requestedUs) {
         long versionCode = -1;
@@ -147,6 +155,7 @@ final class B1Session {
         java.util.Arrays.fill(markers, MISSING);
         mark(Marker.ANDROID_PROCESS_START_OBSERVED, appObservedUs);
         mark(Marker.GUEST_LAUNCH_REQUESTED, requestedUs);
+        nativeMetrics = B1NativeMetrics.open(context, launchId);
     }
 
     private synchronized void mark(Marker marker, long atUs) {
@@ -157,6 +166,23 @@ final class B1Session {
         if (firstFrameReceived || !child.isAlive()) return;
         mark(Marker.FIRST_GUEST_FRAME_RECEIVED, nowUs());
         firstFrameReceived = true;
+    }
+
+    synchronized void homeMarkerExpected(boolean ios, boolean cleared) {
+        homeMarkerEligible = ios && cleared;
+        stats.metric(B1Stats.Id.GUEST_UI_READY).coverage(
+                homeMarkerEligible ? B1Stats.State.INCOMPLETE : B1Stats.State.UNAVAILABLE,
+                homeMarkerEligible ? B1Stats.Reason.NO_OBSERVATIONS : B1Stats.Reason.BOUNDARY_UNOBSERVABLE);
+    }
+
+    synchronized void homeMarkerObserved() {
+        if (!homeMarkerEligible || endReason != null || child == null || !child.isAlive()) return;
+        B1Stats.Metric metric = stats.metric(B1Stats.Id.GUEST_UI_READY);
+        if (metric.observed() != 0) return;
+        metric.addCounter(nowUs());
+        metric.recordEligible();
+        metric.recordObserved();
+        metric.coverage(B1Stats.State.ESTIMATED, B1Stats.Reason.HOME_READY_MARKER_PROXY);
     }
 
     void calibrateClock() { clock = ClockCalibration.capture(); }
@@ -228,6 +254,7 @@ final class B1Session {
         final B1Stats.State osProcessStartState = B1Stats.State.UNAVAILABLE;
         final String osProcessStartReason = "os_process_creation_not_observed";
         final B1Stats stats;
+        final B1NativeMetrics nativeMetrics;
         private final long[] markers;
 
         private Timeline(B1Session session, long[] markers, String endReason, B1Stats stats) {
@@ -244,6 +271,7 @@ final class B1Session {
             clockState = clock == null ? B1Stats.State.UNAVAILABLE : B1Stats.State.MEASURED;
             clockReason = clock == null ? "native_clock_sample_unavailable" : "jni_monotonic_bracket";
             this.stats = stats;
+            this.nativeMetrics = started ? session.nativeMetrics : null;
             this.markers = markers;
         }
 

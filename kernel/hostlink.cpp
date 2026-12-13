@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "diagnostics/b1p_shared.h"
 #include "log.h"
 #include "pidfd.h"
 #include "shm.h"
@@ -72,12 +73,30 @@ struct PanelClient {
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
 
-bool write_all(int fd, const void* p, size_t n) {
+// Panel protocol operations only. A sink return marks the local handoff, and
+// send completion marks socket acceptance. Neither measures downstream delivery.
+struct PanelService {
+  b1p::MetricId id;
+  b1p::Sample timing;
+
+  explicit PanelService(b1p::MetricId metric)
+      : id(metric), timing(b1p::sample(metric, 1, b1p::monotonic_us)) {
+    b1p::add(b1p::hostlink_requests);
+  }
+
+  void finish(bool ok) {
+    b1p::add(ok ? b1p::hostlink_completions : b1p::hostlink_errors);
+    b1p::finish_sample(id, timing, b1p::monotonic_us);
+  }
+};
+
+bool write_all(int fd, const void* p, size_t n, bool panel = false) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
   while (n) {
     ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) continue;
     if (w <= 0) return false;
+    if (panel) b1p::add(b1p::hostlink_bytes_out, static_cast<uint64_t>(w));
     b += w;
     n -= static_cast<size_t>(w);
   }
@@ -90,6 +109,7 @@ bool read_all(int fd, void* p, size_t n) {
     ssize_t r = recv(fd, b, n, 0);
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) return false;
+    b1p::add(b1p::hostlink_bytes_in, static_cast<uint64_t>(r));
     b += r;
     n -= static_cast<size_t>(r);
   }
@@ -106,9 +126,17 @@ void* touch_main(void* arg) {
   while (true) {
     ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
     if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
+    if (r <= 0) {
+      if (r < 0 || have != 0) {
+        b1p::add(b1p::hostlink_requests);
+        b1p::add(b1p::hostlink_errors);
+      }
+      break;
+    }
+    b1p::add(b1p::hostlink_bytes_in, static_cast<uint64_t>(r));
     have += static_cast<size_t>(r);
     if (have < sizeof pkt) continue;
+    PanelService service(b1p::panel_ingress_service);
     have = 0;
     uint32_t magic, w[4];
     memcpy(&magic, pkt, 4);
@@ -124,6 +152,7 @@ void* touch_main(void* arg) {
       in.time_ns = at;
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
+      service.finish(true);
       continue;
     } else if (magic == kSensorMagic) {
       in.kind = Input::kSensor;
@@ -134,7 +163,10 @@ void* touch_main(void* arg) {
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
       uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
+      if (!read_all(fd, rest, sizeof rest)) {
+        service.finish(false);
+        break;
+      }
       in.kind = Input::kDeviceMotion;
       memcpy(in.motion, w, 16);
       memcpy(in.motion + 4, rest, 24);
@@ -150,11 +182,15 @@ void* touch_main(void* arg) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
+      service.finish(true);
       continue;
     } else {
+      service.finish(false);
       break;
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    InputSink sink = g_sink.load();
+    if (sink) sink(in);
+    service.finish(sink != nullptr);
   }
   Input ended{};
   ended.kind = Input::kDisconnected;
@@ -287,7 +323,10 @@ void* serve_client(void* arg) {
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
     if (power_changed || sensor) {
-      if (!write_all(fd, hdr, sizeof hdr)) break;
+      PanelService service(b1p::panel_egress_service);
+      bool sent = write_all(fd, hdr, sizeof hdr, true);
+      service.finish(sent);
+      if (!sent) break;
       continue;
     }
     // The picture changed. Not more often than the client can use.
@@ -310,7 +349,10 @@ void* serve_client(void* arg) {
     hdr[1] = w;
     hdr[2] = h;
     hdr[3] = seen;
-    if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
+    PanelService service(b1p::panel_egress_service);
+    bool sent = write_all(fd, hdr, sizeof hdr, true) && write_all(fd, out.data(), out.size(), true);
+    service.finish(sent);
+    if (!sent) break;
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
@@ -906,6 +948,11 @@ int volume_open(bool cloexec) {
 
 void start() {
   if (g_port <= 0 || g_started.exchange(true)) return;
+  for (b1p::MetricId id : {b1p::hostlink_requests, b1p::hostlink_completions, b1p::hostlink_errors,
+                           b1p::hostlink_bytes_in, b1p::hostlink_bytes_out,
+                           b1p::panel_ingress_service, b1p::panel_egress_service})
+    b1p::declare(id, b1p::State::measured, b1p::Reason::panel_transport_only);
+  b1p::declare(b1p::hostlink_async_completion, b1p::State::unavailable, b1p::Reason::boundary_unobservable);
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);

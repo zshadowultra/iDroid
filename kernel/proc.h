@@ -28,7 +28,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
 // execve.
-[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp,
+                             bool initial_image = false);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);

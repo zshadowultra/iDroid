@@ -11,6 +11,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "diagnostics/b1p_shared.h"
 #include "mig.h"
 #include "iokit.h"
 #include "ipc.h"
@@ -332,6 +333,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_macx_triggers: return KERN_SUCCESS;
     case M_iokit_user_client_trap: return iokit::user_client_trap(a);
     default:
+      b1p::add(b1p::trap_unknown_total);
       ILOG(kMissing, "mach %s (%d)", mach_name(n), n);
       return KERN_NOT_SUPPORTED;
   }

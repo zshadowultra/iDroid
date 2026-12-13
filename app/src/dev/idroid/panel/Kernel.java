@@ -74,7 +74,7 @@ final class Kernel {
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
-        HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        boolean homeMarkerCleared = HomeReady.forget(c);  // the new system says again when its Home Screen is up
         DeviceProfile.Config cfg = DeviceProfile.load(c);
         File rootDir = new File(home, "root");
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
@@ -114,6 +114,7 @@ final class Kernel {
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
         session.bindSetupProbe(device);
+        session.homeMarkerExpected(device.ios(), homeMarkerCleared);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
@@ -141,7 +142,7 @@ final class Kernel {
         }
         session.stageStarted(B1Stats.Id.GPU_START);
         long gpuStartUs = B1Session.nowUs();
-        java.util.List<String> gpu = Gpu.start(c, home, display);
+        java.util.List<String> gpu = Gpu.start(c, home, display, session.nativeMetrics);
         session.duration(B1Stats.Id.GPU_START, gpuStartUs, B1Session.nowUs());
         session.stageStarted(B1Stats.Id.GUEST_PREP_JOIN);
         long joinStartedUs = B1Session.nowUs();
@@ -180,11 +181,12 @@ final class Kernel {
         long childStartRequestUs = B1Session.nowUs();
         session.duration(B1Stats.Id.LAUNCH_PREPARE, launchRequestedUs, childStartRequestUs);
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder launcher = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            session.nativeMetrics.exportEnvironment(launcher.environment());
+            process = launcher.start();
             long childStartedUs = B1Session.nowUs();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();

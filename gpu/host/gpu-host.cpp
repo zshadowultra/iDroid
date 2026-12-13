@@ -95,6 +95,7 @@
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
+#include "diagnostics/b1p_shared.h"
 #include "gpu_link.h"
 
 #include "device_profile.h"
@@ -3898,6 +3899,7 @@ static bool use_driver(const char* dir) {
 int main(int argc, char** argv) {
   say("starting pid=%ld", (long)getpid());
   exit_on_sigterm();
+  b1p_attach_from_env(0, 0);
   int arg = 1;
   const char* relay = nullptr;
   const char* shaders_dir = nullptr;

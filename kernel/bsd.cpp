@@ -35,6 +35,7 @@
 #include "iokit.h"
 #include "torch.h"
 #include "darwin.h"
+#include "diagnostics/b1p_shared.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -2095,6 +2096,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (net_call(n, a, &r)) return r;
       if (fs_call(c, n, a, &r)) return r;
       if (misc_call(c, n, a, &r)) return r;
+      b1p::add(b1p::trap_unknown_total);
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);
       return Sys::fail(d::ENOSYS_);
     }
