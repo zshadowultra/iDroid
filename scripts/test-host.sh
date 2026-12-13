@@ -31,13 +31,18 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/darwin.cpp -o build/host/socktest
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/stattest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/stattest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/keventtest.cpp kernel/kevent.cpp -o build/host/keventtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,-z,separate-code \
+    tests/host/fileporttest.cpp kernel/fileport.cpp kernel/ipc.cpp kernel/shm.cpp kernel/log.cpp -o build/host/fileporttest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -Wl,-z,separate-code tests/host/torchtest.cpp kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp -o build/host/torchtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
   # proctest drives kernel/proc.cpp's process table; --gc-sections drops what it
@@ -85,7 +90,12 @@ fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/darwin.cpp -o build/host/socktest
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/fileporttest.cpp kernel/fileport.cpp kernel/ipc.cpp kernel/shm.cpp kernel/log.cpp -o build/host/fileporttest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -137,7 +147,7 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/scalertest build/host/framehinttest
+chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/scalertest build/host/framehinttest build/host/fileporttest
   build/host/machotest
   chmod 755 build/host/aiotest
   build/host/aiotest
@@ -152,6 +162,7 @@ if [ "$TARGET" = local ]; then
   build/host/torchtest
   build/host/signtest
   build/host/proctest
+  build/host/fileporttest
   build/host/msgtest
   build/host/memobjtest
   build/host/iokittest
@@ -161,7 +172,7 @@ if [ "$TARGET" = local ]; then
   build/host/framehinttest
   exec build/host/locktest
 fi
-adb push -q build/host/aiotest build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/scalertest build/host/framehinttest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/aiotest build/host/locktest build/host/pathtest build/host/fdtest build/host/iotest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/keventtest build/host/torchtest build/host/machotest build/host/signtest build/host/proctest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/exctest build/host/iosurfacetest build/host/scalertest build/host/framehinttest /data/local/tmp/idroid/ >/dev/null build/host/fileporttest
 adb shell /data/local/tmp/idroid/machotest
 adb shell chmod 755 /data/local/tmp/idroid/aiotest
 adb shell /data/local/tmp/idroid/aiotest
@@ -176,6 +187,7 @@ adb shell /data/local/tmp/idroid/keventtest
 adb shell /data/local/tmp/idroid/torchtest
 adb shell /data/local/tmp/idroid/signtest
 adb shell /data/local/tmp/idroid/proctest
+adb shell /data/local/tmp/idroid/fileporttest
 adb shell /data/local/tmp/idroid/msgtest
 adb shell /data/local/tmp/idroid/memobjtest
 adb shell /data/local/tmp/idroid/iokittest
