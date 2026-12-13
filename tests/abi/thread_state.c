@@ -41,13 +41,20 @@ static void* worker(void* arg) {
       "ld1 {v28.16b - v31.16b}, [%[p]]\n\t"
       "msr fpsr, %[fpsr]\n\t"
       "msr fpcr, %[fpcr]\n\t"
-      "str %w[one], [%[ready_p]]\n\t"
-      "1: ldr %w[go_flag], [%[go_p]]\n\t"
+      // Leave x0 and x1 deterministic: mach_thread_self() left the port name in
+      // x0, and the snapshot the suspend takes must match the kept record, which
+      // says 0 0, on every run and every kernel.
+      "mov x0, #0\n\t"
+      "mov x1, #0\n\t"
+      // Publish readiness with release ordering, so g_th is visible before the
+      // main thread sees ready and suspends a valid port.
+      "stlr %w[one], [%[ready_p]]\n\t"
+      "1: ldar %w[go_flag], [%[go_p]]\n\t"
       "cbz %w[go_flag], 1b\n\t"
       : [p] "+r"(p), [go_flag] "=&r"(go_flag)
       : [one] "r"(1), [fpsr] "r"(0x8000000ul), [fpcr] "r"(1ul << 24),
         [ready_p] "r"(&ready), [go_p] "r"(&go)
-      : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
+      : "memory", "x0", "x1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
         "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19",
         "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
         "v30", "v31");
