@@ -2091,7 +2091,6 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (done) *out = Sys::ok(done);
       return true;
     }
-    case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
     case B_listen:
       *out = listen_socket(fd, static_cast<int>(a[1]));
       if (!out->err) kevent::socket_ready(fd);
