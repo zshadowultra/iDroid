@@ -50,7 +50,7 @@ public final class SetupActivity extends Activity {
     private Button back, next;
 
     /** The GPU's answer, once asked (it takes a few seconds), and the device it was asked for: a watch's can differ. */
-    private static Gpu.Probe gpu;
+    private static Gpu.ProbeResult gpu;
     private static Device gpuFor;
     private static boolean probing;
 
@@ -154,6 +154,10 @@ public final class SetupActivity extends Activity {
     }
 
     private void render() {
+        render(false);
+    }
+
+    private void render(boolean freshGpuResult) {
         body.removeAllViews();
         progress = null;
         int n = step.ordinal(), of = Step.values().length - 1;
@@ -166,7 +170,7 @@ public final class SetupActivity extends Activity {
         switch (step) {
             case WELCOME: welcome(); break;
             case DEVICE: device(); break;
-            case GPU: gpu(); break;
+            case GPU: gpu(freshGpuResult); break;
             case BACKGROUND: background(); break;
             case FIRMWARE: firmware(); break;
             case FIRST_BOOT: firstBoot(); break;
@@ -330,7 +334,7 @@ public final class SetupActivity extends Activity {
                 v -> startActivity(new Intent(this, SettingsActivity.class)));
     }
 
-    private void gpu() {
+    private void gpu(boolean freshResult) {
         title.setText(words(getText(R.string.gpu_title)));
         text(body, getString(R.string.gpu_body), 16, WHITE);
         if (!Gpu.supportsHost()) {
@@ -349,21 +353,23 @@ public final class SetupActivity extends Activity {
                 final android.content.Context app = getApplicationContext();
                 final Device asked = Device.current(this);
                 new Thread(() -> {
-                    Gpu.Probe p = Gpu.probe(app);
+                    Gpu.ProbeResult p = Gpu.probe(app);
                     main.post(() -> {
                         gpu = p;
                         gpuFor = asked;
                         probing = false;
-                        if (step == Step.GPU && !isFinishing()) render();
+                        if (step == Step.GPU && !isFinishing()) render(true);
                     });
                 }, "gpu probe").start();
             }
             return;
         }
-        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
-                : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
-        item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN : AMBER);
-        if (gpu != Gpu.Probe.YES && gpu != Gpu.Probe.APPS) {
+        Gpu.Probe outcome = gpu.outcome;
+        if (!freshResult) gpu.evidence.cached(java.util.concurrent.ForkJoinPool.commonPool());
+        int what = outcome == Gpu.Probe.YES ? R.string.gpu_ok : outcome == Gpu.Probe.APPS ? R.string.gpu_apps
+                : outcome == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
+        item(R.string.gpu_title, getString(what), outcome == Gpu.Probe.YES || outcome == Gpu.Probe.APPS ? GREEN : AMBER);
+        if (outcome != Gpu.Probe.YES && outcome != Gpu.Probe.APPS) {
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
             Button copy = button(body, getString(R.string.gpu_copy), null);
