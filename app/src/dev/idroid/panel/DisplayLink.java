@@ -36,8 +36,14 @@ final class DisplayLink {
         try {
             // The canvas buffer can still be cropped to the cover screen after unfolding.
             // Parent the GPU layer to the view alongside the canvas, not inside that crop.
-            SurfaceControl parent = surface != null && Build.VERSION.SDK_INT >= 34 ? view.getSurfaceControl() : null;
-            setSurface(surface, parent != null && parent.isValid() ? parent : null);
+            SurfaceControl parent = null;
+            if (surface != null && view != null && Build.VERSION.SDK_INT >= 34) {
+                try {
+                    SurfaceControl sc = view.getSurfaceControl();
+                    if (sc != null && sc.isValid()) parent = sc;
+                } catch (RuntimeException ignored) { }
+            }
+            setSurface(surface, parent);
         } catch (UnsatisfiedLinkError ignored) { }
     }
 

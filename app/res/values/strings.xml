@@ -326,4 +326,14 @@
     <string name="running_channel">System running</string>
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
+
+    <!-- On-device crash report viewer (CrashReportActivity). -->
+    <string name="crash_badge">App crash captured</string>
+    <string name="crash_title">A droid stopped unexpectedly</string>
+    <string name="crash_subtitle">Copy or share the details below to diagnose the error, or tap Restart to reopen.</string>
+    <string name="crash_copy">Copy log</string>
+    <string name="crash_copied">Crash log copied to clipboard</string>
+    <string name="crash_share">Share</string>
+    <string name="crash_restart">Restart</string>
+    <string name="crash_empty">No crash details were recorded.</string>
 </resources>

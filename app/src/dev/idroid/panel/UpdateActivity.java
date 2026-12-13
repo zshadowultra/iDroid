@@ -32,7 +32,7 @@ import java.util.concurrent.Future;
 
 /** User-initiated self-update, shared by the launch offer and Settings. */
 public final class UpdateActivity extends Activity {
-    private static final String RESULT = "dev.idroid.panel.UPDATE_RESULT";
+    private static final String RESULT = "dev.adroid.UPDATE_RESULT";
     private static final String REOPEN = "reopen-after-update";
     private static final int ACCESS = 1, NOTICE = 217;
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
@@ -269,7 +269,8 @@ public final class UpdateActivity extends Activity {
     static void opened(Context c) {
         if (!c.getSharedPreferences("update", MODE_PRIVATE).contains(REOPEN)) return;
         c.getSharedPreferences("update", MODE_PRIVATE).edit().remove(REOPEN).apply();
-        c.getSystemService(NotificationManager.class).cancel(NOTICE);
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(NOTICE);
     }
 
     /** Android can discard the installing process or decline a background activity launch.
@@ -280,7 +281,7 @@ public final class UpdateActivity extends Activity {
             if (!UpdateCheck.currentVersion(c).equals(
                     c.getSharedPreferences("update", MODE_PRIVATE).getString(REOPEN, null))) return;
             NotificationManager nm = c.getSystemService(NotificationManager.class);
-            if (!nm.areNotificationsEnabled()) return;
+            if (nm == null || !nm.areNotificationsEnabled()) return;
             String channel = "updates";
             nm.createNotificationChannel(new NotificationChannel(channel, c.getString(R.string.settings_update),
                     NotificationManager.IMPORTANCE_DEFAULT));

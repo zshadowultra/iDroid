@@ -45,8 +45,10 @@ public final class BackgroundService extends Service {
         running = this;
         CharSequence title = Device.current(this).words(getString(R.string.running_title));
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
-                NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
+        if (nm != null) {
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
+                    NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
+        }
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE);
@@ -57,7 +59,13 @@ public final class BackgroundService extends Service {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();
-        startForeground(NOTIFICATION, n);
+        try {
+            startForeground(NOTIFICATION, n);
+        } catch (RuntimeException e) {
+            Log.w("iDroid", "cannot promote background service to foreground", e);
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
     }

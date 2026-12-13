@@ -323,4 +323,13 @@
     <string name="running_channel">系统运行中</string>
     <string name="running_title">iOS 正在运行</string>
     <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
+
+    <string name="crash_badge">已捕获应用崩溃</string>
+    <string name="crash_title">A droid 意外停止</string>
+    <string name="crash_subtitle">可复制或分享下方堆栈信息用于排查问题，或点击重启重新打开。</string>
+    <string name="crash_copy">复制日志</string>
+    <string name="crash_copied">崩溃日志已复制到剪贴板</string>
+    <string name="crash_share">分享</string>
+    <string name="crash_restart">重启</string>
+    <string name="crash_empty">未记录到崩溃详情。</string>
 </resources>

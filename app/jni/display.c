@@ -917,9 +917,11 @@ static ASurfaceControl* create_panel(JNIEnv* env, jobject surface, jobject paren
     ASurfaceControl* (*from_java)(JNIEnv*, jobject) = dlsym(RTLD_DEFAULT, "ASurfaceControl_fromJava");
     if (from_java) {
       ASurfaceControl* view = from_java(env, parent);
-      ASurfaceControl* panel = ASurfaceControl_create(view, "iDroid panel");
-      ASurfaceControl_release(view);
-      if (panel) return panel;
+      if (view) {
+        ASurfaceControl* panel = ASurfaceControl_create(view, "iDroid panel");
+        ASurfaceControl_release(view);
+        if (panel) return panel;
+      }
     }
   }
   ANativeWindow* window = ANativeWindow_fromSurface(env, surface);

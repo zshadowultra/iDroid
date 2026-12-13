@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.adroid"
+    namespace = "dev.idroid.panel"
     compileSdk = 36
 
     defaultConfig {
