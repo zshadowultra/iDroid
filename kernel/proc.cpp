@@ -4,6 +4,7 @@
 
 #include "battery.h"
 #include "aio.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -11,10 +12,13 @@
 #include "iosurface.h"
 #include "torch.h"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
-#include <sys/wait.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -64,9 +68,13 @@ pid_t fork_guest() {
   trap::net_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  fileport::before_fork();
+  trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   trap::net_after_fork(child == 0);
+  trap::necp_after_fork();
+  fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
 
@@ -102,6 +110,7 @@ struct Proc {
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
+  char pending_container[512];    // issued to this pid, not inherited on fork or spawn
 };
 
 struct Table {
@@ -264,7 +273,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -282,7 +291,6 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
-  shared_slot("fileports", 64 * 1024);
   shared_slot("audit", 16 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
@@ -318,6 +326,117 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+void pin_to_p_cores() {
+  setpriority(PRIO_PROCESS, 0, -4);
+  struct Pol {
+    cpu_set_t mask;
+    uint64_t max_khz = 0;
+    uint64_t capacity = 0;
+    int count = 0;
+  } pols[16];
+  int npol = 0;
+  uint64_t min_khz = 0, max_khz = 0;
+  uint64_t min_cap = 0, max_cap = 0;
+  bool have_all_caps = true;
+  if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
+    while (dirent* e = readdir(d)) {
+      if (strncmp(e->d_name, "policy", 6) != 0 || npol >= 16) continue;
+      char path[128], buf[128] = {};
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+      FILE* f = fopen(path, "r");
+      if (!f) continue;
+      uint64_t khz = 0;
+      if (fgets(buf, sizeof buf, f)) khz = strtoull(buf, nullptr, 10);
+      fclose(f);
+      if (khz == 0) continue;
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/affected_cpus", e->d_name);
+      f = fopen(path, "r");
+      if (!f) continue;
+      if (!fgets(buf, sizeof buf, f)) {
+        fclose(f);
+        continue;
+      }
+      fclose(f);
+      CPU_ZERO(&pols[npol].mask);
+      pols[npol].max_khz = khz;
+      pols[npol].capacity = 0;
+      pols[npol].count = 0;
+      long first_cpu = -1;
+      const char* p = buf;
+      while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long a = strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+        long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+        if (*p == '-' && end > p + 1) p = end;
+        for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
+          if (first_cpu < 0) first_cpu = c;
+          if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
+            CPU_SET(static_cast<int>(c), &pols[npol].mask);
+            ++pols[npol].count;
+          }
+        }
+      }
+      if (pols[npol].count > 0) {
+        uint64_t cap = 0;
+        if (first_cpu >= 0) {
+          snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpu_capacity", first_cpu);
+          if (FILE* cf = fopen(path, "r")) {
+            if (fgets(buf, sizeof buf, cf)) cap = strtoull(buf, nullptr, 10);
+            fclose(cf);
+          }
+        }
+        if (cap > 0) {
+          pols[npol].capacity = cap;
+          if (min_cap == 0 || cap < min_cap) min_cap = cap;
+          if (cap > max_cap) max_cap = cap;
+        } else {
+          have_all_caps = false;
+        }
+        if (min_khz == 0 || khz < min_khz) min_khz = khz;
+        if (khz > max_khz) max_khz = khz;
+        ++npol;
+      }
+    }
+    closedir(d);
+  }
+  if (npol < 2) return;
+  cpu_set_t p_mask;
+  CPU_ZERO(&p_mask);
+  int p_cpus = 0;
+  if (have_all_caps && max_cap > 0) {
+    // Skip affinity restriction on all-big-core SoCs (e.g., Dimensity 9300/9400,
+    // Snapdragon 8 Elite) where even the lowest cluster has >= 45% of max capacity.
+    if (min_cap * 20 >= max_cap * 9) return;
+    for (int i = 0; i < npol; ++i) {
+      if (pols[i].capacity * 20 < max_cap * 9) continue;
+      for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
+          CPU_SET(c, &p_mask);
+          ++p_cpus;
+        }
+      }
+    }
+  } else {
+    if (max_khz <= min_khz + min_khz / 10 || min_khz >= 2200000) return;
+    for (int i = 0; i < npol; ++i) {
+      if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
+      for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
+          CPU_SET(c, &p_mask);
+          ++p_cpus;
+        }
+      }
+    }
+  }
+  if (p_cpus >= 4) {
+    sched_setaffinity(0, sizeof p_mask, &p_mask);
+  }
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[1024];
@@ -336,8 +455,12 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* prog = base ? base + 1 : path_buf;
+    prctl(PR_SET_NAME, prog, 0, 0, 0);
+    log_program(prog);
+    if (strcmp(prog, "backboardd") == 0 || strcmp(prog, "SpringBoard") == 0) {
+      pin_to_p_cores();
+    }
   }
   profile::apply_for_path(path_buf);
 
@@ -633,10 +756,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     uint64_t attr = desc[1];
     fa = desc[3];
     pa = desc[5];
-    if (desc[6] >= 8 && desc[7]) {
+    if (desc[6] >= 8 && desc[7] && !identity::mac()) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
+      // On macOS, Seatbelt profiles live as .sb files compiled in user space (secinitd /
+      // libsandbox) rather than built-in kernel profiles applied at exec; skipping
+      // sandbox_spawnattrs_t lets secinitd + user containermanagerd assign the user's
+      // container and apply App Sandbox after exec.
       const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
       int32_t count;
       memcpy(&count, mx + 4, 4);
@@ -862,6 +989,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     profile::reset_launch_burst_after_fork();
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
+    trap::necp_reset(trap::NecpReset::Spawn);
   }
   // File actions.
   bool keep[1025] = {};
@@ -873,8 +1001,19 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
-      if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
-      else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      if (type >= 0 && type <= 3 && fileport::is_endpoint(fd)) continue;
+      if (type == 2) {
+        int nfd;
+        memcpy(&nfd, act + 8, 4);
+        if (fileport::is_endpoint(nfd)) continue;
+        if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
+      } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
+      // descriptor an action closes or replaces is no longer the socket it held back.
+      if (type == 1) {
+        if (setexec) kevent::socket_gone(fd);
+        trap::net_fd_closed(fd);
+      }
       switch (type) {
         case 0: {  // OPEN
           int oflag;
@@ -885,14 +1024,26 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
             int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
             if (nfd >= 0 && nfd != fd) {
-              dup2(nfd, fd);
+              if (dup2(nfd, fd) >= 0) {
+                if (setexec) kevent::socket_gone(fd);
+                trap::net_fd_closed(fd);
+              }
               close(nfd);
             }
           }
           break;
         }
         case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
+        case 2: {  // DUP2
+          int nfd;
+          memcpy(&nfd, act + 8, 4);
+          if (dup2(fd, nfd) >= 0 && fd != nfd) {
+            if (setexec) kevent::socket_duplicated(fd, nfd);
+            trap::net_fd_closed(nfd);
+            trap::necp_duplicated(fd, nfd);
+          }
+          break;
+        }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -901,7 +1052,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) close(fd);
+      if (!keep[fd] && fd != kLogFd) {
+        if (setexec) kevent::socket_gone(fd);
+        trap::net_fd_closed(fd);
+        close(fd);
+      }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -912,6 +1067,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_set_mask(current_thread(), sigmask);
   }
   if (setexec) note_exec();
+  trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
 }
 
@@ -982,6 +1138,7 @@ trap::Sys fork() {
     th->reply_port = 0;
     guest_signals_on_fork(th);
   }
+  trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
@@ -1009,6 +1166,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   profile::reset_launch_burst_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
+  trap::necp_reset(trap::NecpReset::Exec);
   exec_image(path_copy, argv, envp);
 }
 
@@ -1054,6 +1212,21 @@ void set_container(int32_t pid, const char* path) {
   if (!p) return;
   if (path && path[0]) snprintf(p->container, sizeof p->container, "%s", path);
   else p->container[0] = 0;
+}
+
+void issue_container(int32_t pid, const char* path) {
+  if (pid <= 0 || path[0] != '/' || strlen(path) >= sizeof(Proc::pending_container)) return;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (p) snprintf(p->pending_container, sizeof p->pending_container, "%s", path);
+}
+
+void consume_container(const char* path) {
+  shm::Hold h(g->lock);
+  Proc& p = self();
+  if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
+  snprintf(p.container, sizeof p.container, "%s", p.pending_container);
+  p.pending_container[0] = 0;
 }
 
 bool container_of_pid(int32_t pid, char* out, size_t cap) {

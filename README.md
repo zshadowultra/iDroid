@@ -57,6 +57,10 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
 - **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
   iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
   encrypted and will not run.)
+- **Draft a text message on Android.** Install iDroid Clip from **Settings → Clipboard**,
+  copy text in iOS, then choose **Draft SMS from iOS clipboard** in the same menu.
+  Review the text before opening your default Android SMS app to choose a recipient
+  and send it. iDroid does not read your messages or change the Android clipboard.
 
 ## How it works
 
@@ -85,10 +89,10 @@ The in-app setup guide checks your device automatically. See
 | --- | --- |
 | **Processor** | arm64 with LSE atomics |
 | **Android** | Android 12 or later |
-| **Kernel** | Linux 5.13 or later (5.4 where the processor has no pointer authentication, such as an Armv8.2 phone) |
+| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 8 GB RAM |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional — Vulkan hardware rendering on supported GPUs (Qualcomm Adreno); falls back to CPU rendering otherwise |
+| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
 | **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
 
 ## Getting started

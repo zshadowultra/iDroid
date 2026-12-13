@@ -51,7 +51,7 @@ final class Setup {
     /** The processor's features ikernel needs (README): LSE atomics. */
     private static final String[] CPU_REQUIRED = {"atomics"};
     /** Those it can do without: rewritten in the shared cache, the rest done in software. */
-    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg"};
+    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg", "sha3"};
 
     private Setup() { }
 
@@ -105,10 +105,7 @@ final class Setup {
         final String missingRequired;
         /** The features done without, or null. */
         final String emulated;
-        /**
-         * Pointer authentication: its keys need Linux 5.13, while a processor without it
-         * runs on 5.4. null where it cannot be read.
-         */
+        /** Whether key control is needed. Null if the CPU features could not be read. */
         final Boolean pauth;
 
         CpuCheck(String missingRequired, String emulated, Boolean pauth) {
@@ -149,18 +146,16 @@ final class Setup {
     }
 
     /**
-     * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
-     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.4 otherwise. What else
-     * ikernel uses is older or has a fallback: pidfd_getfd (5.6) is missing from 5.4, where
-     * ikernel takes the descriptor through /proc instead, and MADV_POPULATE_WRITE (5.14) is
-     * the best I can do. Unknown counts as 5.13: that is the version the probe below needs.
+     * Without PAuth, 4.19 has MAP_FIXED_NOREPLACE and ikernel can run without pidfds.
+     * Otherwise the kernel needs PAC key control. When CPU features are unknown, use
+     * the upstream version as the fallback if the probe fails.
      */
-    static int kernelMinor(Boolean pauth) {
-        return Boolean.FALSE.equals(pauth) ? 4 : 13;
+    static String kernelMinVersion(Boolean pauth) {
+        return Boolean.FALSE.equals(pauth) ? "4.19" : "5.13";
     }
 
     static boolean kernelOk(Boolean pauth) {
-        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
+        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelRelease(), 4, 19);
         // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
         // selected, so this process's key state does not change. A processor without PAuth
         // does not need the prctl at all as it was let through by the version check above.
@@ -171,18 +166,19 @@ final class Setup {
             // Where the features could not be read, a failed probe is not proof of a PAuth
             // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
             // version fallback there; a known-PAuth CPU with no prctl is a real failure.
-            return pauth == null && kernelVersionOk(kernelMinor(true));
+            return pauth == null && kernelVersionOk(kernelRelease(), 5, 13);
         } catch (Throwable e) {
             // Hidden-API / seccomp restriction on newer Android releases: fall back to kernel version.
-            return kernelVersionOk(kernelMinor(pauth));
+            return Boolean.FALSE.equals(pauth) ? kernelVersionOk(kernelRelease(), 4, 19)
+                    : kernelVersionOk(kernelRelease(), 5, 13);
         }
     }
 
-    private static boolean kernelVersionOk(int minor) {
-        String[] v = kernelRelease().split("[.-]");
+    static boolean kernelVersionOk(String release, int minMajor, int minMinor) {
+        String[] v = release.split("[.-]");
         try {
-            int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && vminor >= minor);
+            int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
+            return major > minMajor || (major == minMajor && minor >= minMinor);
         } catch (RuntimeException e) {
             return true;
         }

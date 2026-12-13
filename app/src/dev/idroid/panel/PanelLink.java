@@ -59,7 +59,9 @@ final class PanelLink {
     private int port = PORT;
     private volatile Socket socket;
     private long touchTime;  // the time the server has for the touches and samples that follow
+    private boolean firstTouch;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
+    private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -102,6 +104,12 @@ final class PanelLink {
      * 0: now, as the server gets it.
      */
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
+        // iOS can miss the first orientation during startup. Without a fresh sample,
+        // AssistiveTouch can wait for the phone to turn before opening its menu.
+        if (firstTouch && phase == DOWN) {
+            firstTouch = false;
+            sensors.refreshOrientation();
+        }
         if (nanos != touchTime) {
             touchTime = nanos;
             send(packet(TIME).putLong(nanos).putLong(0));
@@ -111,8 +119,8 @@ final class PanelLink {
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
-        // A stalled writer must not build a backlog of samples ahead of touches. The
-        // orientation is sent only when it changes: never left out.
+        // Drop frequent samples when the writer falls behind touches. Keep orientation
+        // events since the next one may not arrive until the phone turns.
         if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
         time(nanos);
         send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
@@ -145,7 +153,9 @@ final class PanelLink {
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
     void ringer(boolean ring) {
+        if (ringerSet && ringer == ring) return;
         ringer = ring;
+        ringerSet = true;
         sendRinger();
     }
 
@@ -178,6 +188,7 @@ final class PanelLink {
                     if (!running) break;
                     outgoing.clear();
                     touchTime = 0;
+                    firstTouch = true;
                     socket = s;
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
