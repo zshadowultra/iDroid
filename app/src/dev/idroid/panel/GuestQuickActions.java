@@ -58,7 +58,7 @@ final class GuestQuickActions {
     private void updateButton() {
         boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
         if (show && floating == null) {
-            floating = new QuickButton(activity, prefs, background(24, 0xbc586273, 0xcc19212d), this::show);
+            floating = new QuickButton(activity, prefs, LiquidGlass.orb(activity, false), this::show);
             floating.attach(activity.findViewById(android.R.id.content));
         }
         if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -99,8 +99,8 @@ final class GuestQuickActions {
         b.setTooltipText(activity.getString(label));
         b.setImageResource(icon);
         b.setScaleType(ImageView.ScaleType.CENTER);
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x66ffffff),
-                background(17, 0x558f99a8, 0x50293442), null));
+        b.setBackground(LiquidGlass.tile(activity, 17f, false));
+        SpringMotion.attachPressScale(b);
         b.setOnClickListener(v -> { close(); action.run(); });
         row.addView(b, cell());
         return b;
@@ -164,9 +164,10 @@ final class GuestQuickActions {
         dialog.setContentView(box);
         Window w = dialog.getWindow();
         w.setBackgroundDrawable(ui.sheet(dp(24)));
-        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
+        LiquidGlass.applyWindowBlur(w, activity, 24);
         w.setLayout(dp(206), android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         dialog.show();
+        SpringMotion.springPopIn(box);
         updateButton();
     }
 
@@ -199,7 +200,7 @@ final class GuestQuickActions {
             super(activity);
             setContentDescription(activity.getString(R.string.nav_restart));
             setScaleType(ScaleType.CENTER);
-            setBackground(background(17, 0x666f4248, 0x60382026));
+            setBackground(LiquidGlass.tile(activity, 17f, true));
             setImageResource(R.drawable.nav_restart);
             setColorFilter(0xffff827c);
             // Keyboard and accessibility users confirm in a dialog instead of holding the screen.

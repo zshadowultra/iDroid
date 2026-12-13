@@ -143,11 +143,12 @@ final class Gpu {
                     cfg = DeviceProfile.load(c);
                 }
                 boolean watch = Device.current(c) == Device.WATCH;
+                boolean twoPass = watch || device == Device.PHONE;
                 boolean stuck = false;
                 java.util.Map<String, String> gpuEnv = new java.util.HashMap<>();
                 gpuEnv.put("IDROID_NATIVE_LIB_DIR", libs);
                 applyGpuEnv(gpuEnv, cfg, cacheDir, shadersDir, roundDriver);
-                for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+                for (int pass = 0; pass < (twoPass ? 2 : 1) && !stuck; pass++)
                 for (boolean turnip : drivers(c, home)) {
                     boolean small = pass == 1;
                     // The frames go to this app's window through the relay the package carries for a
@@ -173,7 +174,7 @@ final class Gpu {
                         if (panel != null)
                             Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                     }
-                    Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+                    Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                     Collections.addAll(cmd,
                             "--profile", cfg.preset == DeviceProfile.Preset.AUTO ? "auto" : "off",
                             "--surface-ram", String.valueOf(cfg.surfaceRamMib),
@@ -186,6 +187,8 @@ final class Gpu {
                     if (roundDriver != null) {
                         Collections.addAll(cmd, "--vulkan-driver", roundDriver.soPath);
                     }
+                    // Positional SOCKET must be placed after all options.
+                    cmd.add(SOCKET);
                     long from = log.length();
                     Process p = launch(cmd, dir, log, small, gpuEnv);
                     // It listens once it has its device: a moment where there is one.
@@ -246,6 +249,10 @@ final class Gpu {
         }
         env.put("IDROID_THERMAL_POLICY", cfg.thermalPolicy);
         env.put("IDROID_FAST_LAUNCH", cfg.fastLaunchEnabled ? "1" : "0");
+        env.put("M2V_TIERED_FLOOR", "1");
+        env.put("IDROID_ASYNC_PRESENT", "1");
+        env.put("IDROID_ASYNC_RENDER_PSO", "1");
+        env.put("IDROID_ALLOW_NON_COHERENT_IMPORT", "1");
     }
 
     /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
@@ -270,26 +277,35 @@ final class Gpu {
         cacheDir.mkdirs();
         log.delete();
         try {
-            boolean watch = Device.current(c) == Device.WATCH;
+            Device probeDev = Device.current(c);
+            boolean watch = probeDev == Device.WATCH;
+            boolean twoPass = watch || probeDev == Device.PHONE;
             boolean stuck = false;
+            String libs = c.getApplicationInfo().nativeLibraryDir;
             java.util.Map<String, String> probeEnv = new java.util.HashMap<>();
+            probeEnv.put("IDROID_NATIVE_LIB_DIR", libs);
             applyGpuEnv(probeEnv, cfg, cacheDir, shadersDir);
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < (twoPass ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : drivers(c, null)) {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
-                Collections.addAll(cmd, "-v", SOCKET + "-probe");
-                Collections.addAll(cmd, "--profile", "auto", "--probe-bench",
-                        "--cache-dir", cacheDir.getPath());
+                Collections.addAll(cmd,
+                        "-v",
+                        "--profile", cfg.preset == DeviceProfile.Preset.AUTO ? "auto" : "off",
+                        "--probe-bench",
+                        "--cache-dir", cacheDir.getPath(),
+                        SOCKET + "-probe");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, pass == 1, probeEnv);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
+                int exitCode = !p.isAlive() ? p.exitValue() : -1;
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, turnip);
                     return pass == 1 ? Probe.APPS : Probe.YES;
                 }
+                appendProbeStatus(log, turnip, pass == 1, exitCode, ended);
                 if (!ended) { stuck = true; break; }
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
@@ -297,6 +313,18 @@ final class Gpu {
             Log.w(TAG, "the GPU's host did not start", e);
         }
         return Probe.REFUSED;
+    }
+
+    private static void appendProbeStatus(File log, boolean turnip, boolean small, int exitCode, boolean ended) {
+        String driverLabel = turnip ? "turnip" : "system";
+        String msg = "gpu-host: probe attempt failed (driver=" + driverLabel
+                + (small ? ", small-floor" : "")
+                + (exitCode >= 0 ? ", exit=" + exitCode : (ended ? ", timeout" : ", hung"))
+                + ")\n";
+        try (OutputStream out = new FileOutputStream(log, true)) {
+            out.write(msg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
+        }
     }
 
     /**
@@ -437,22 +465,45 @@ final class Gpu {
     /** The probe's own log, kept short enough to read and paste from the setup screen. */
     static String probeDetail(Context c, Probe outcome) {
         StringBuilder detail = new StringBuilder();
+        java.util.ArrayDeque<String> rawTail = new java.util.ArrayDeque<>(16);
         // NO_HOST did not run the host or replace a log left by an earlier probe.
         if (outcome != Probe.NO_HOST) {
             File log = new File(Kernel.home(c), "gpu-probe.log");
             try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
-                byte[] b = new byte[(int) Math.min(r.length(), 65536)];
+                long len = r.length();
+                if (len > 65536) r.seek(len - 65536);
+                byte[] b = new byte[(int) Math.min(len, 65536)];
                 r.readFully(b);
+                boolean hasRootCauseLine = false;
                 for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
                     line = line.trim();
-                    if (!line.contains("the device is below the runtime floor: it lacks")
-                            && !line.contains("the device is below the runtime's floor: it lacks")
-                            && !line.startsWith("gpu-host:")) continue;
-                    int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
-                    if (limit < 2) break;
-                    if (detail.length() > 0) detail.append('\n');
-                    detail.append(line.length() > limit ? line.substring(0, limit - 1) + "…" : line);
+                    if (line.isEmpty()) continue;
+                    if (rawTail.size() >= 24) rawTail.removeFirst();
+                    rawTail.addLast(line);
+                    boolean isRootCause = line.contains("the device is below the runtime floor: it lacks")
+                            || line.contains("the device is below the runtime's floor: it lacks")
+                            || line.startsWith("reims-vgpu:")
+                            || line.startsWith("metal2vulkan:")
+                            || line.contains("device-profile:")
+                            || line.contains("probe[")
+                            || line.contains("probe-start:")
+                            || line.contains("probe-failed:")
+                            || line.contains("CANNOT LINK EXECUTABLE")
+                            || line.contains("VK_ERROR");
+                    boolean isHostStatus = line.startsWith("gpu-host:") || line.startsWith("usage:");
+                    if (!isRootCause && !isHostStatus) continue;
+                    if (isRootCause) hasRootCauseLine = true;
+                    appendDetailLine(detail, line);
                     if (detail.length() >= 4096) break;
+                }
+                // Fallback: if only generic synthetic status lines matched (no driver/runtime line),
+                // append the unfiltered log tail so driver panics or missing symbols are visible.
+                if (!hasRootCauseLine && !rawTail.isEmpty()) {
+                    for (String line : rawTail) {
+                        if (detail.indexOf(line) >= 0) continue;
+                        appendDetailLine(detail, line);
+                        if (detail.length() >= 4096) break;
+                    }
                 }
             } catch (IOException e) {
                 // A missing or unreadable log is a finding too, not another probe.
@@ -460,6 +511,39 @@ final class Gpu {
         }
         return outcome.name() + "\n" + (detail.length() == 0
                 ? c.getString(R.string.gpu_detail_missing) : detail.toString());
+    }
+
+    /** Full step-by-step gpu-probe.log (up to 32 KiB) for Setup diagnostics & clipboard copy without ADB. */
+    static String probeFullLog(Context c, Probe outcome) {
+        StringBuilder out = new StringBuilder();
+        out.append("Outcome: ").append(outcome.name()).append('\n');
+        out.append("Device: ").append(android.os.Build.MANUFACTURER).append(' ')
+                .append(android.os.Build.MODEL).append(" (API ")
+                .append(android.os.Build.VERSION.SDK_INT).append(")\n");
+        File log = new File(Kernel.home(c), "gpu-probe.log");
+        if (log.isFile() && log.length() > 0) {
+            try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+                long len = r.length();
+                long start = Math.max(0, len - 32768);
+                r.seek(start);
+                byte[] b = new byte[(int) (len - start)];
+                r.readFully(b);
+                if (start > 0) out.append("... (truncated to last 32 KiB) ...\n");
+                out.append(new String(b, java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                out.append("Failed to read gpu-probe.log: ").append(e.getMessage()).append('\n');
+            }
+        } else {
+            out.append(c.getString(R.string.gpu_detail_missing)).append('\n');
+        }
+        return out.toString();
+    }
+
+    private static void appendDetailLine(StringBuilder detail, String line) {
+        int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
+        if (limit < 2) return;
+        if (detail.length() > 0) detail.append('\n');
+        detail.append(line.length() > limit ? line.substring(0, limit - 1) + "…" : line);
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
@@ -481,9 +565,14 @@ final class Gpu {
         // Our framebuffer presents a single Metal surface. Keep video in that
         // surface instead of detaching it to a separate hardware overlay.
         if (Device.current(c).ios()) Collections.addAll(o, "--guest-env", "CA_DISABLE_DETACHED=1");
-        Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
-                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
-                "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        // Enable real iOS 27 Liquid Glass GPU compute & RenderBox whenever Vulkan is active;
+        // resolution is dynamically scaled by IDROID_LIQUID_GLASS_SCALE + TBDR transient pools
+        // (0.5x Kawase on Tier 1 Mali-G610, up to 1.0x on Tier 3 flagships).
+        if (DeviceProfile.GPU_CPU.equals(cfg.gpuMode)) {
+            Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
+                    "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                    "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        }
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.

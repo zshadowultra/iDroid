@@ -18,6 +18,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -44,8 +45,10 @@ int g_port = kDefaultPort;
 int g_refresh_hz = 60;
 namespace {
 
-constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
-constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
+constexpr uint32_t kFrameMagic = 0x42464449;       // 'IDFB'
+constexpr uint32_t kDirtyFrameMagic = 0x44464449;  // 'IDFD'
+constexpr uint32_t kDirtyEnableMagic = 0x52444449; // 'IDDR'
+constexpr uint32_t kPowerMagic = 0x57504449;       // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
@@ -68,6 +71,7 @@ struct PanelClient {
   int fd;
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  bool dirty_frames = false;  // client opted into 'IDFD' dirty-strip frames via 'IDDR' (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -151,6 +155,11 @@ void* touch_main(void* arg) {
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
       continue;
+    } else if (magic == kDirtyEnableMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->dirty_frames = w[0] != 0;
+      pthread_mutex_unlock(&g_lock);
+      continue;
     } else {
       break;
     }
@@ -167,31 +176,34 @@ void* touch_main(void* arg) {
   return nullptr;
 }
 
-uint64_t now_ms() {
+uint64_t now_us() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000ull;
 }
 
-// Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
-uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+// Reads the picture into `out` as RGBA and records a 64-bit hash per row in `row_hashes`.
+// Returns a hash of the whole frame, or 0 if there is none.
+uint64_t scan(std::vector<uint8_t>* out, std::vector<uint64_t>* row_hashes, uint32_t* width, uint32_t* height) {
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
   Picture p;
   if (!lock || !unlock || !lock(&p)) return 0;
   out->resize(static_cast<size_t>(p.width) * p.height * 4);
+  row_hashes->resize(p.height);
   uint8_t* d = out->data();
   constexpr uint64_t kPrime = 0x100000001b3ull;
-  uint64_t h0 = 0xcbf29ce484222325ull ^ (static_cast<uint64_t>(p.width) << 32 | p.height);
-  uint64_t h1 = 0x9e3779b97f4a7c15ull ^ h0;
-  uint64_t h2 = 0xbf58476d1ce4e5b9ull ^ h1;
-  uint64_t h3 = 0x94d049bb133111ebull ^ h2;
+  uint64_t frame_hash = 0xcbf29ce484222325ull ^ (static_cast<uint64_t>(p.width) << 32 | p.height);
 #ifdef __aarch64__
   const uint8x16_t kSwiz = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
+    uint64_t h0 = 0xcbf29ce484222325ull ^ y;
+    uint64_t h1 = 0x9e3779b97f4a7c15ull ^ h0;
+    uint64_t h2 = 0xbf58476d1ce4e5b9ull ^ h1;
+    uint64_t h3 = 0x94d049bb133111ebull ^ h2;
     if (p.rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
         __fp16 ch[4];
@@ -205,42 +217,44 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
         memcpy(&px, d, 4);
         h0 = (h0 ^ px) * kPrime;
       }
-      continue;
-    }
-    uint32_t x = 0;
+    } else {
+      uint32_t x = 0;
 #ifdef __aarch64__
-    for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
-      uint8x16_t v0 = vld1q_u8(s);
-      uint8x16_t v1 = vld1q_u8(s + 16);
-      uint8x16_t v2 = vld1q_u8(s + 32);
-      uint8x16_t v3 = vld1q_u8(s + 48);
-      vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
-      vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
-      vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
-      vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
-      uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
-      uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
-      h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
-      h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
-      h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
-      h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
-    }
+      for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
+        uint8x16_t v0 = vld1q_u8(s);
+        uint8x16_t v1 = vld1q_u8(s + 16);
+        uint8x16_t v2 = vld1q_u8(s + 32);
+        uint8x16_t v3 = vld1q_u8(s + 48);
+        vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
+        vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
+        vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
+        vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
+        uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
+        uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
+        h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
+        h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
+        h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
+        h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
+      }
 #endif
-    for (; x < p.width; ++x, s += 4, d += 4) {
-      uint32_t px;
-      memcpy(&px, s, 4);
-      h0 = (h0 ^ px) * kPrime;
-      d[0] = s[2];
-      d[1] = s[1];
-      d[2] = s[0];
-      d[3] = 0xff;
+      for (; x < p.width; ++x, s += 4, d += 4) {
+        uint32_t px;
+        memcpy(&px, s, 4);
+        h0 = (h0 ^ px) * kPrime;
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 0xff;
+      }
     }
+    const uint64_t rh = h0 ^ (h1 * 0x9e3779b97f4a7c15ull) ^ (h2 * 0xbf58476d1ce4e5b9ull) ^ (h3 * 0x94d049bb133111ebull);
+    (*row_hashes)[y] = rh ? rh : 1;
+    frame_hash = (frame_hash ^ rh) * kPrime;
   }
   unlock();
   *width = p.width;
   *height = p.height;
-  uint64_t hash = h0 ^ (h1 * 0x9e3779b97f4a7c15ull) ^ (h2 * 0xbf58476d1ce4e5b9ull) ^ (h3 * 0x94d049bb133111ebull);
-  return hash ? hash : 1;
+  return frame_hash ? frame_hash : 1;
 }
 
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
@@ -250,6 +264,8 @@ void* serve_client(void* arg) {
   const int fd = client.fd;
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  int sndbuf = 4 * 1024 * 1024;
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
   pthread_mutex_lock(&g_lock);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
@@ -257,7 +273,9 @@ void* serve_client(void* arg) {
   pthread_t reader;
   create_host_thread(&reader, nullptr, touch_main, &client);
   std::vector<uint8_t> out;
-  uint64_t sent_hash = 0, scanned_at = 0;
+  std::vector<uint64_t> row_hashes, prev_row_hashes;
+  uint32_t prev_w = 0, prev_h = 0;
+  uint64_t sent_hash = 0, scanned_at_us = 0;
   int sent_power = -1;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   auto sensor_changed = [&]() {
@@ -290,27 +308,57 @@ void* serve_client(void* arg) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
-    // The picture changed. Not more often than the client can use.
-    uint64_t now = now_ms(), gap = 1000 / kMaxFps;
-    if (now - scanned_at < gap) usleep(static_cast<useconds_t>((gap - (now - scanned_at)) * 1000));
+    // The picture changed. Pace up to min(g_refresh_hz, kMaxFps) with microsecond precision.
+    const int target_fps = std::clamp(g_refresh_hz, 30, kMaxFps);
+    const uint64_t now = now_us(), gap_us = 1000000ull / static_cast<uint64_t>(target_fps);
+    if (scanned_at_us && now - scanned_at_us < gap_us)
+      usleep(static_cast<useconds_t>(gap_us - (now - scanned_at_us)));
     pthread_mutex_lock(&g_lock);
     // Nothing to read for a client that takes none of the host's pictures, where every change
     // since was one of those.
     const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
+    const bool allow_dirty = client.dirty_frames;
     seen = g_changes;  // changes from here on are another picture
     seen_host = g_host_changes;
     pthread_mutex_unlock(&g_lock);
     if (skip) continue;
-    scanned_at = now_ms();
+    scanned_at_us = now_us();
     uint32_t w = 0, h = 0;
-    uint64_t hash = scan(&out, &w, &h);
+    uint64_t hash = scan(&out, &row_hashes, &w, &h);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+    bool sent_dirty = false;
+    if (allow_dirty && w == prev_w && h == prev_h && h <= 65535 && prev_row_hashes.size() == h) {
+      uint32_t y0 = h, y1 = 0;
+      for (uint32_t y = 0; y < h; ++y) {
+        if (row_hashes[y] != prev_row_hashes[y]) {
+          if (y0 == h) y0 = y;
+          y1 = y + 1;
+        }
+      }
+      if (y0 >= y1) continue;  // row hashes match: no visual change
+      const uint32_t dirty_h = y1 - y0;
+      if (dirty_h < (h * 3) / 4) {
+        hdr[0] = kDirtyFrameMagic;
+        hdr[1] = w;
+        hdr[2] = h;
+        hdr[3] = (dirty_h << 16) | (y0 & 0xFFFFu);
+        const size_t byte_off = static_cast<size_t>(y0) * w * 4;
+        const size_t byte_len = static_cast<size_t>(dirty_h) * w * 4;
+        if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data() + byte_off, byte_len)) break;
+        sent_dirty = true;
+      }
+    }
     sent_hash = hash;
-    hdr[0] = kFrameMagic;
-    hdr[1] = w;
-    hdr[2] = h;
-    hdr[3] = seen;
-    if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
+    prev_w = w;
+    prev_h = h;
+    prev_row_hashes.swap(row_hashes);
+    if (!sent_dirty) {
+      hdr[0] = kFrameMagic;
+      hdr[1] = w;
+      hdr[2] = h;
+      hdr[3] = seen;
+      if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
+    }
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);

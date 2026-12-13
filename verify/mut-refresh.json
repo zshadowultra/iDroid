@@ -1,0 +1,20 @@
+[
+  {
+    "file": "app/src/dev/idroid/panel/PanelView.java",
+    "find": "noteAdaptiveTouchBoost();",
+    "replace": "// disabled touch boost",
+    "why": "Breaks ProMotion 120 Hz adaptive touch boost"
+  },
+  {
+    "file": "app/src/dev/idroid/panel/MainActivity.java",
+    "find": "if (panel != null) panel.refreshDisplayRate();",
+    "replace": "// skipped live refresh rate sync",
+    "why": "Stops Settings 60/90/120/Adaptive toggle from taking effect live on resume"
+  },
+  {
+    "file": "app/jni/display.c",
+    "find": "g_vsync_enabled = vsync ? 1 : 0;\n  update_vsync_active_locked();",
+    "replace": "g_vsync_enabled = vsync ? 1 : 0;",
+    "why": "Leaves atomic g_vsync_active stale when toggling hardware VSync"
+  }
+]

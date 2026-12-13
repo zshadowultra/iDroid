@@ -1,0 +1,14 @@
+[
+  {
+    "file": "kernel/stat_cache.cpp",
+    "find": "PaddedLock stat_locks[kStatShards];",
+    "replace": "shm::Lock single_lock;",
+    "why": "Collapses 16-way sharded stat cache locks back into a single lock"
+  },
+  {
+    "file": "kernel/gpu.cpp",
+    "find": "      g_busy[i] = g_busy.back();\n      g_busy.pop_back();",
+    "replace": "      g_busy.erase(g_busy.begin() + i);",
+    "why": "Reverts O(1) swap-and-pop back to O(N) erase"
+  }
+]

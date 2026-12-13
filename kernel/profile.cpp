@@ -31,7 +31,7 @@ std::atomic<bool> g_launch_burst_active{false};
 int64_t g_launch_burst_deadline_ns = 0;
 
 constexpr int kMaxTrackedCpus = 64;
-constexpr uint64_t kPrewarmCapLowRam = 128ull << 20;   // 128 MiB cap on <= 10 GiB phones
+constexpr uint64_t kPrewarmCapLowRam = 64ull << 20;    // 64 MiB cap on <= 10 GiB phones (avoids zRAM eviction)
 constexpr uint64_t kPrewarmCapStdRam = 256ull << 20;   // 256 MiB cap on 12-16+ GiB phones
 
 int64_t monotonic_ns() {
@@ -208,9 +208,19 @@ void apply_for_path(const char* guest_path) {
   if (!g_affinity_auto || !guest_path) return;
   if (g_topo.total_cpus <= 0) detect_topology();
 
+  // On 2+6 mid-range SoCs (e.g. Dimensity 7200-Pro: 2x A715 + 6x A510), pinning 8 multi-threaded
+  // system/icon/compositor processes onto only 2 big cores starves lsd/iconservicesagent and
+  // software/compositor worker threads during boot. Only hard-pin perf_mask when >=3 perf cores
+  // exist; otherwise keep all_mask with elevated nice priority so Android EAS places hot threads
+  // on the 2 big cores while scaling background icon/asset workers across all 8 cores.
+  const int perf_cores = __builtin_popcountll(g_topo.perf_mask);
+  const bool can_hard_pin_perf = g_topo.heterogeneous && !g_topo.is_all_big_soc && perf_cores >= 3;
+
   if (is_foreground_ui_process(guest_path)) {
-    if (g_topo.heterogeneous) {
+    if (can_hard_pin_perf) {
       set_mask(g_topo.perf_mask);
+    } else if (g_topo.heterogeneous) {
+      set_mask(g_topo.all_mask);
     }
     // Best-effort higher scheduling weight (may be ignored without CAP_SYS_NICE).
     setpriority(PRIO_PROCESS, 0, -4);
@@ -232,8 +242,10 @@ void apply_for_path(const char* guest_path) {
   // Newly launched user apps get a temporary 4-second launch-burst boost on performance
   // cores when Fast-Launch is enabled on heterogeneous big.LITTLE SoCs (respecting All-Big guard).
   if (g_fast_launch && is_user_app_process(guest_path)) {
-    if (g_topo.heterogeneous && !g_topo.is_all_big_soc) {
+    if (can_hard_pin_perf) {
       set_mask(g_topo.perf_mask);
+    } else if (g_topo.heterogeneous) {
+      set_mask(g_topo.all_mask);
     }
     setpriority(PRIO_PROCESS, 0, -4);
     g_launch_burst_deadline_ns = monotonic_ns() + kLaunchBurstNs;

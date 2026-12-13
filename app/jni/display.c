@@ -171,12 +171,18 @@ static int32_t g_trim_level = 0;
 static uint32_t g_vsync_period_ns = 16666666u;
 static uint32_t g_vsync_hz = 60u;
 static uint64_t g_vsync_count = 0;
+static int g_vsync_active = 0;  // atomic: 1 iff g_vsync_enabled && g_client >= 0 && g_layer != NULL
 static APerformanceHintManager* g_adpf_mgr = NULL;
 static APerformanceHintSession* g_adpf_session = NULL;
 static int32_t g_adpf_tids[kMaxAdpfTids];
 static size_t g_adpf_tid_count = 0;
-static int64_t g_adpf_target_ns = 16666666ll;
+static int64_t g_adpf_target_ns = 8333333ll;  // 120 Hz default until guest/display updates rate
 static AThermalManager* g_thermal_mgr = NULL;
+
+static void update_vsync_active_locked(void) {  // g_lock held
+  int active = (g_vsync_enabled && g_client >= 0 && g_layer != NULL) ? 1 : 0;
+  __atomic_store_n(&g_vsync_active, active, __ATOMIC_RELEASE);
+}
 
 static uint32_t compute_effective_glass_permille(void) {  // g_lock held
   int base = g_glass_base_permille;
@@ -274,6 +280,8 @@ static void on_refresh_rate(int64_t vsync_period_ns, void* data) {
 }
 
 static void emit_vsync_tick(int64_t frame_time_ns, int64_t deadline_ns) {
+  // Zero-lock skip when no guest client or panel layer is attached.
+  if (!__atomic_load_n(&g_vsync_active, __ATOMIC_ACQUIRE)) return;
   pthread_mutex_lock(&g_lock);
   ++g_vsync_count;
   if (g_vsync_enabled && g_client >= 0 && g_layer != NULL) {
@@ -364,45 +372,10 @@ static jclass g_display_link;
 static jmethodID g_on_frame_size;
 
 
-// Android ADPF (API 33+ / 35+): resolved dynamically so this library still loads on Android 10+.
-typedef struct APerformanceHintManager APerformanceHintManager;
-typedef struct APerformanceHintSession APerformanceHintSession;
-static APerformanceHintManager* (*g_hint_mgr)(void);
-static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
-static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
-static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
-static APerformanceHintSession* g_hint_session;
-static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
-static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
-
 static int64_t mono_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
-
-static void hint_init_for_tid(int32_t tid) {
-  static int looked;
-  if (!looked) {
-    looked = 1;
-    g_hint_mgr = (APerformanceHintManager* (*)(void))dlsym(RTLD_DEFAULT, "APerformanceHint_getManager");
-    g_hint_create = (APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t))
-        dlsym(RTLD_DEFAULT, "APerformanceHint_createSession");
-    g_hint_update_target = (int (*)(APerformanceHintSession*, int64_t))
-        dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
-    g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
-        dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
-  }
-  if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
-  APerformanceHintManager* mgr = g_hint_mgr();
-  if (!mgr) return;
-  int64_t target = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : g_hint_target_ns;
-  g_hint_target_ns = target;
-  g_hint_session = g_hint_create(mgr, &tid, 1, target);
-  if (g_hint_session) {
-    g_hint_applied_ns = target;
-    LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
-  }
 }
 
 // This revision uses the Android 13+ work-duration session API and omits the
@@ -540,6 +513,28 @@ static void* release_after_fence(void* context) {
   return NULL;
 }
 
+// Persistent deferred release worker: replaces per-frame pthread_create() when a release
+// fence needs polling or the socket momentarily returns EAGAIN.
+#define kReleaseQueueCap 32
+static pthread_mutex_t g_rel_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rel_cond = PTHREAD_COND_INITIALIZER;
+static struct FrameRelease* g_rel_queue[kReleaseQueueCap];
+static size_t g_rel_head = 0, g_rel_tail = 0, g_rel_count = 0;
+
+static void* release_worker_main(void* arg) {
+  (void)arg;
+  for (;;) {
+    pthread_mutex_lock(&g_rel_lock);
+    while (g_rel_count == 0) pthread_cond_wait(&g_rel_cond, &g_rel_lock);
+    struct FrameRelease* frame = g_rel_queue[g_rel_head];
+    g_rel_head = (g_rel_head + 1) % kReleaseQueueCap;
+    --g_rel_count;
+    pthread_mutex_unlock(&g_rel_lock);
+    release_after_fence(frame);
+  }
+  return NULL;
+}
+
 static void on_buffer_release(void* context, int fence) {
   struct FrameRelease* frame = context;
   if (!frame) {
@@ -554,12 +549,16 @@ static void on_buffer_release(void* context, int fence) {
       return;
     }
   }
-  // At most the image reader's in-flight frames can be waiting on this path.
-  pthread_t worker;
-  if (pthread_create(&worker, NULL, release_after_fence, frame) == 0) {
-    pthread_detach(worker);
+  pthread_mutex_lock(&g_rel_lock);
+  if (g_rel_count < kReleaseQueueCap) {
+    g_rel_queue[g_rel_tail] = frame;
+    g_rel_tail = (g_rel_tail + 1) % kReleaseQueueCap;
+    ++g_rel_count;
+    pthread_cond_signal(&g_rel_cond);
+    pthread_mutex_unlock(&g_rel_lock);
     return;
   }
+  pthread_mutex_unlock(&g_rel_lock);
   abort_release(frame);
   free_release(frame);
 }
@@ -671,6 +670,7 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_lock);
   pthread_mutex_lock(&g_client_lock);
   g_client = fd;
+  update_vsync_active_locked();
   ++g_generation;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
@@ -752,21 +752,13 @@ static void serve(int fd) {
         pthread_mutex_unlock(&g_lock);
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
       }
-      // ADPF, every call of it made here on the listener: it created the session, it retargets
-      // the panel's rate, and it reports the work this frame took (the copy's apply, or the
-      // release handed off). Android 13's updateTargetWorkDuration clears the same sample
-      // vectors that reportActualWorkDuration appends to (native/android/performance_hint.cpp),
-      // so a setter calling in from the panel's thread would race this one.
-      int64_t want;
-      pthread_mutex_lock(&g_lock);
-      want = g_hint_target_ns;
-      pthread_mutex_unlock(&g_lock);
-      if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
-          g_hint_update_target(g_hint_session, want) == 0)
-        g_hint_applied_ns = want;
-      if (g_hint_session && g_hint_report_work) {
-        int64_t dt = mono_ns() - t0;
-        if (dt > 0) g_hint_report_work(g_hint_session, dt);
+      // Report display-link frame work through the single unified TGID-1 ADPF session.
+      int64_t dt = mono_ns() - t0;
+      if (dt > 0) {
+        pthread_mutex_lock(&g_lock);
+        int64_t target_ns = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : (int64_t)g_vsync_period_ns;
+        adpf_report_display_locked(dt, target_ns);
+        pthread_mutex_unlock(&g_lock);
       }
       if (resized) tell_frame_size();
     } else if (p.magic == kDisplayFrameTiming) {
@@ -784,6 +776,7 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_lock);
   pthread_mutex_lock(&g_client_lock);
   g_client = -1;
+  update_vsync_active_locked();
   ++g_generation;
   // Wake workers holding a duplicate of this socket before we close the connection.
   shutdown(fd, SHUT_RDWR);
@@ -873,7 +866,7 @@ static void* listen_main(void* arg) {
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
-  if (g_adpf_enabled) hint_init_for_tid((int32_t)syscall(SYS_gettid));
+  adpf_register_self_tid_locked((int32_t)syscall(SYS_gettid));
   pthread_mutex_unlock(&g_lock);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
@@ -902,12 +895,13 @@ static void ensure_started_locked(void) {  // g_lock held
   if (g_started) return;
   g_started = 1;
   resolve_ndk_apis();
-  pthread_t t1, t2;
+  pthread_t t1, t2, t3;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_create(&t1, &attr, listen_main, NULL);
   pthread_create(&t2, &attr, vsync_main, NULL);
+  pthread_create(&t3, &attr, release_worker_main, NULL);
   pthread_attr_destroy(&attr);
 }
 
@@ -972,6 +966,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   g_rate_set = 0;  // a new layer has no rate yet
   g_on_screen = 0;
+  update_vsync_active_locked();
   send_showing();
   ensure_started_locked();
   pthread_mutex_unlock(&g_lock);
@@ -982,9 +977,15 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
-  // Only recorded here: the listener applies a changed target before the next frame it
-  // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
-  if (hz > 10.0f) g_hint_target_ns = (int64_t)(1000000000.0 / hz);
+  if (hz > 10.0f) {
+    int64_t target_ns = (int64_t)(1000000000.0 / hz);
+    if (target_ns >= 4000000ll && target_ns <= 50000000ll && target_ns != g_adpf_target_ns) {
+      g_adpf_target_ns = target_ns;
+      if (g_adpf_session && fn_adpf_update_target) {
+        fn_adpf_update_target(g_adpf_session, g_adpf_target_ns);
+      }
+    }
+  }
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
@@ -1052,6 +1053,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_nativeConfigureTuning(J
   g_adpf_enabled = adpf ? 1 : 0;
   if (!g_adpf_enabled) adpf_teardown_locked();
   g_vsync_enabled = vsync ? 1 : 0;
+  update_vsync_active_locked();
   g_glass_base_permille = glassPermille;
   g_glass_adaptive = adaptiveGlass ? 1 : 0;
   send_pressure_locked();

@@ -12,6 +12,9 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 #include "log.h"
 #include "signals.h"
@@ -359,10 +362,98 @@ struct PlaneCopy {
   const Csc* k;
   int plane;       // of the destination
   bool over;       // laid over the destination's pixels (RGB)
+  bool identity_csc;  // RGB -> RGB: CSC matrix is exact identity, skip 64-bit matrix multiplies
   int x0, x1, y0;  // its texels [x0, x1) of rows y0 + row
   Walk walk[2];    // in the source's planes (one for an RGB source)
   bool read[2];    // which source planes it reads
 };
+
+// Fast path for 1:1 pixel-aligned RGB32 -> RGB32 blits (copy, channel swizzle, or premultiplied SrcOver).
+struct FastRgbCopy {
+  const uint8_t* src;
+  uint8_t* dst;
+  uint64_t sstride;
+  uint64_t dstride;
+  int width;
+  bool over;
+  bool same_order;
+  uint8_t swiz[16];       // maps src pixel bytes into dst channel order (4 pixels per 16 bytes)
+  uint8_t alpha_bcast[16]; // broadcasts each aligned pixel's alpha byte across all 4 lanes
+  uint8_t s_from_d[4];    // for each dst byte lane 0..3, which src byte lane supplies it
+  int d_alpha;
+};
+
+void fast_rgb_rows(void* ctx, int first, int last) {
+  const FastRgbCopy& c = *static_cast<const FastRgbCopy*>(ctx);
+  const int w = c.width;
+  if (!c.over && c.same_order) {
+    const size_t bytes = size_t(w) * 4;
+    for (int row = first; row < last; ++row) {
+      memcpy(c.dst + uint64_t(row) * c.dstride, c.src + uint64_t(row) * c.sstride, bytes);
+    }
+    return;
+  }
+#ifdef __aarch64__
+  const uint8x16_t kSwiz = vld1q_u8(c.swiz);
+  const uint8x16_t kAlphaBcast = vld1q_u8(c.alpha_bcast);
+  const uint8x16_t k255 = vdupq_n_u8(255);
+  const uint16x8_t k128 = vdupq_n_u16(128);
+#endif
+  if (!c.over) {
+    for (int row = first; row < last; ++row) {
+      const uint8_t* s = c.src + uint64_t(row) * c.sstride;
+      uint8_t* d = c.dst + uint64_t(row) * c.dstride;
+      int x = 0;
+#ifdef __aarch64__
+      for (; x + 16 <= w; x += 16, s += 64, d += 64) {
+        vst1q_u8(d, vqtbl1q_u8(vld1q_u8(s), kSwiz));
+        vst1q_u8(d + 16, vqtbl1q_u8(vld1q_u8(s + 16), kSwiz));
+        vst1q_u8(d + 32, vqtbl1q_u8(vld1q_u8(s + 32), kSwiz));
+        vst1q_u8(d + 48, vqtbl1q_u8(vld1q_u8(s + 48), kSwiz));
+      }
+      for (; x + 4 <= w; x += 4, s += 16, d += 16) {
+        vst1q_u8(d, vqtbl1q_u8(vld1q_u8(s), kSwiz));
+      }
+#endif
+      for (; x < w; ++x, s += 4, d += 4) {
+        d[0] = s[c.s_from_d[0]];
+        d[1] = s[c.s_from_d[1]];
+        d[2] = s[c.s_from_d[2]];
+        d[3] = s[c.s_from_d[3]];
+      }
+    }
+    return;
+  }
+  // Premultiplied SrcOver: out = sat_add(src_aligned, (dst * (255 - src_alpha) + 127) / 255).
+  for (int row = first; row < last; ++row) {
+    const uint8_t* s = c.src + uint64_t(row) * c.sstride;
+    uint8_t* d = c.dst + uint64_t(row) * c.dstride;
+    int x = 0;
+#ifdef __aarch64__
+    for (; x + 4 <= w; x += 4, s += 16, d += 16) {
+      uint8x16_t sv = vld1q_u8(s);
+      if (!c.same_order) sv = vqtbl1q_u8(sv, kSwiz);
+      const uint8x16_t dv = vld1q_u8(d);
+      const uint8x16_t inv_a = vsubq_u8(k255, vqtbl1q_u8(sv, kAlphaBcast));
+      uint16x8_t lo = vaddq_u16(vmull_u8(vget_low_u8(dv), vget_low_u8(inv_a)), k128);
+      uint16x8_t hi = vaddq_u16(vmull_u8(vget_high_u8(dv), vget_high_u8(inv_a)), k128);
+      lo = vshrq_n_u16(vaddq_u16(lo, vshrq_n_u16(lo, 8)), 8);
+      hi = vshrq_n_u16(vaddq_u16(hi, vshrq_n_u16(hi, 8)), 8);
+      const uint8x16_t scaled_dst = vcombine_u8(vmovn_u16(lo), vmovn_u16(hi));
+      vst1q_u8(d, vqaddq_u8(sv, scaled_dst));
+    }
+#endif
+    for (; x < w; ++x, s += 4, d += 4) {
+      const uint32_t sa = s[c.s_from_d[c.d_alpha]];
+      const uint32_t inv = 255u - sa;
+      for (int lane = 0; lane < 4; ++lane) {
+        const uint32_t t = uint32_t(d[lane]) * inv + 128u;
+        const uint32_t blended = uint32_t(s[c.s_from_d[lane]]) + ((t + (t >> 8)) >> 8);
+        d[lane] = uint8_t(blended > 255u ? 255u : blended);
+      }
+    }
+  }
+}
 
 void copy_rows(void* ctx, int first, int last) {
   const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
@@ -389,14 +480,23 @@ void copy_rows(void* ctx, int first, int last) {
       uint8_t* q = line + uint64_t(x) * out.bpe;
       if (!d.yuv() && c.over) {
         const uint32_t keep = 65535 - in[3];
-        for (int i = 0; i < 3; ++i)
-          q[d_at[i]] = code8(std::min<uint32_t>(65535, apply(k, i, in) + (unit8(q[d_at[i]]) * keep + 32767) / 65535));
+        for (int i = 0; i < 3; ++i) {
+          const uint32_t src_c = c.identity_csc ? in[i] : apply(k, i, in);
+          q[d_at[i]] = code8(std::min<uint32_t>(65535, src_c + (unit8(q[d_at[i]]) * keep + 32767) / 65535));
+        }
         q[d_at[3]] = code8(std::min<uint32_t>(65535, in[3] + (unit8(q[d_at[3]]) * keep + 32767) / 65535));
       } else if (!d.yuv()) {
-        q[d_at[0]] = code8(apply(k, 0, in));
-        q[d_at[1]] = code8(apply(k, 1, in));
-        q[d_at[2]] = code8(apply(k, 2, in));
-        q[d_at[3]] = code8(in[3]);
+        if (c.identity_csc) {
+          q[d_at[0]] = code8(in[0]);
+          q[d_at[1]] = code8(in[1]);
+          q[d_at[2]] = code8(in[2]);
+          q[d_at[3]] = code8(in[3]);
+        } else {
+          q[d_at[0]] = code8(apply(k, 0, in));
+          q[d_at[1]] = code8(apply(k, 1, in));
+          q[d_at[2]] = code8(apply(k, 2, in));
+          q[d_at[3]] = code8(in[3]);
+        }
       } else if (c.plane == 0) {
         const uint32_t v = apply(k, 0, in);
         if (d.ten()) {
@@ -424,6 +524,38 @@ void copy_rows(void* ctx, int first, int last) {
 void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const iosurface::Props& dp, uint8_t* dbase,
           Box to, uint32_t transform, bool over) {
   const Image s = image_of(sp, sbase), d = image_of(dp, dbase);
+  // 1:1 non-rotated RGB32 fast path: memcpy / NEON swizzle / NEON premultiplied SrcOver.
+  if (!s.yuv() && !d.yuv() && transform == 0 &&
+      from.w == float(to.w) && from.h == float(to.h) &&
+      std::floor(from.x) == from.x && std::floor(from.y) == from.y) {
+    const int sx0 = int(from.x), sy0 = int(from.y);
+    const int dx0 = int(to.x), dy0 = int(to.y);
+    const int w = int(to.w), h = int(to.h);
+    if (w > 0 && h > 0 && sx0 >= 0 && sy0 >= 0 && sx0 + w <= s.w && sy0 + h <= s.h &&
+        dx0 >= 0 && dy0 >= 0 && dx0 + w <= d.w && dy0 + h <= d.h) {
+      FastRgbCopy fc{};
+      fc.src = s.pl[0].p + uint64_t(sy0) * s.pl[0].stride + uint64_t(sx0) * 4;
+      fc.dst = d.pl[0].p + uint64_t(dy0) * d.pl[0].stride + uint64_t(dx0) * 4;
+      fc.sstride = s.pl[0].stride;
+      fc.dstride = d.pl[0].stride;
+      fc.width = w;
+      fc.over = over;
+      fc.same_order = (s.f.r == d.f.r && s.f.g == d.f.g && s.f.b == d.f.b && s.f.a == d.f.a);
+      fc.d_alpha = d.f.a;
+      fc.s_from_d[d.f.r] = uint8_t(s.f.r);
+      fc.s_from_d[d.f.g] = uint8_t(s.f.g);
+      fc.s_from_d[d.f.b] = uint8_t(s.f.b);
+      fc.s_from_d[d.f.a] = uint8_t(s.f.a);
+      for (int p = 0; p < 4; ++p) {
+        for (int lane = 0; lane < 4; ++lane) {
+          fc.swiz[p * 4 + lane] = uint8_t(p * 4 + fc.s_from_d[lane]);
+          fc.alpha_bcast[p * 4 + lane] = uint8_t(p * 4 + d.f.a);
+        }
+      }
+      Pool::run(h, fast_rgb_rows, &fc);
+      return;
+    }
+  }
   const Csc k = csc_for(s, d);
   // The source point (in the source's luma or only plane's pixels) under the destination's
   // point (X, Y): its place in the destination rectangle (0..1 each way), the transform undone,
@@ -448,7 +580,7 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
     const Plane& out = d.pl[dpl];
     // The destination's luma pixels one texel of this plane stands for, each way.
     const double ex = double(d.w) / out.w, ey = double(d.h) / out.h;
-    PlaneCopy c{&s, &d, &k, dpl, over && !d.yuv(), 0, 0, 0, {}, {false, false}};
+    PlaneCopy c{&s, &d, &k, dpl, over && !d.yuv(), !s.yuv() && !d.yuv(), 0, 0, 0, {}, {false, false}};
     c.x0 = int(to.x / ex), c.y0 = int(to.y / ey);
     c.x1 = std::min(out.w, int(std::ceil((to.x + to.w) / ex)));
     const int y1 = std::min(out.h, int(std::ceil((to.y + to.h) / ey)));

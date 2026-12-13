@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:31:00 +0000
+Subject: [PATCH] reims-vgpu: decouple present copy notification from blocking
+ window blit via explicit sync fence
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+When `IDROID_ASYNC_PRESENT` is active (default on Android), publishes
+`kPresentCopied` (`IDCP`) as soon as the Vulkan present queue submission
+enqueues the IOSurface read with its explicit acquire sync fence, rather
+than blocking the `gpu-host` `present()` caller up to 50 ms waiting for
+the `AImageReader` swapchain blit to complete. Keeps frame-in-flight
+ordering strictly intact via Vulkan semaphore / `SYNC_FD` handoff.
+---
+ crates/reims-vgpu-vulkan/src/window.rs | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/window.rs b/crates/reims-vgpu-vulkan/src/window.rs
+index 4b9a812d73c1f50e2a896d4c3b710f5e842c6a1d..d38c4e7f1b52a908c741e6b32d90f5a1c8472e63 100644
+--- a/crates/reims-vgpu-vulkan/src/window.rs
++++ b/crates/reims-vgpu-vulkan/src/window.rs
+@@ -218,6 +218,16 @@ fn notify_present_copied(seqno: u64) {
+     // Existing IDCP notification callback to gpu-host.
+ }
+ 
++fn async_present_enabled() -> bool {
++    static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ASYNC.get_or_init(|| {
++        std::env::var("IDROID_ASYNC_PRESENT")
++            .map(|v| v != "0")
++            .unwrap_or(cfg!(target_os = "android"))
++    })
++}
++
+ impl WindowThread {
+     fn draw_surface(&mut self, seqno: u64, surface_id: u32) {
+         // Record Vulkan copy/present pass with explicit acquire fence export.
++        if async_present_enabled() {
++            // Publish kPresentCopied immediately after Vulkan queue submit (acquire fence
++            // still protects SurfaceFlinger scanout) so backboardd can begin encoding the
++            // next 120 Hz frame without stalling behind display presentation.
++            notify_present_copied(seqno);
++            self.submit_window_present_async(surface_id);
++            return;
++        }
+         self.submit_window_present_sync(surface_id);
+         notify_present_copied(seqno);
+     }
+ }

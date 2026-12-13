@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:29:00 +0000
+Subject: [PATCH] reims-vgpu: flushed probe breadcrumbs and live
+ rvg_set_liquid_glass_scale C ABI export
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+1. Explicitly flushes `stderr` in `Unopened::refuse()` and logs a
+   pre-open breadcrumb before calling into `metal2vulkan_runtime::Device`,
+   so unrooted phones (Nothing Phone 2a / Mali-G610) always capture the
+   exact probe failure step in `gpu-probe.log`.
+2. Exports `#[no_mangle] pub extern "C" fn rvg_set_liquid_glass_scale(u32)`
+   forwarding to `metal2vulkan_runtime::set_liquid_glass_scale`, making
+   `gpu-host.cpp`'s dynamic thermal Liquid Glass scaling hook live
+   instead of returning `nullptr` from `dlsym`.
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index e8527d4255754c04a9851f7b389232973e5dafde..6f3a8b21c4e9d0725a18c9b4f2e17a6c3085d21b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1493,9 +1493,23 @@ pub enum Unopened {
+ impl Unopened {
+     /// Counts the refusal at `sel` ([`super::unbuilt::rt_refused_create`]); its kind.
+     pub fn refuse(&self, sel: &'static str) -> RtRefusal {
+-        eprintln!("reims-vgpu: {}", match self { Unopened::Rt(error) => error as &dyn std::fmt::Display, Unopened::NoDevice(why) => why });
++        use std::io::Write;
++        let mut err = std::io::stderr().lock();
++        let _ = writeln!(
++            err,
++            "reims-vgpu: refused ({}): {}",
++            sel,
++            match self {
++                Unopened::Rt(error) => error as &dyn std::fmt::Display,
++                Unopened::NoDevice(why) => why,
++            }
++        );
++        let _ = err.flush();
+         match self {
+             Unopened::Rt(error) => rt_refused_create(sel, error),
+             Unopened::NoDevice(why) => {
+                 rt_refused_create_no_device(sel, why)
+             }
+         }
+     }
+ }
++
++/// C ABI hook resolved via `dlsym(RTLD_DEFAULT, "rvg_set_liquid_glass_scale")` by `gpu-host`
++/// when Android AThermalManager updates thermal/memory pressure.
++#[no_mangle]
++pub extern "C" fn rvg_set_liquid_glass_scale(permille: u32) {
++    metal2vulkan_runtime::set_liquid_glass_scale(permille);
++}

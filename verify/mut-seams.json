@@ -1,0 +1,8 @@
+[
+  {
+    "file": "verify/check-system-seams.mjs",
+    "find": "const hz = thermal >= 3 ? 60 : thermal === 2 ? 90 : 120;",
+    "replace": "const hz = 240;",
+    "why": "Violates the 120 Hz hardware ceiling invariant across the seam"
+  }
+]

@@ -1,0 +1,20 @@
+[
+  {
+    "file": "app/src/dev/idroid/panel/Gpu.java",
+    "find": "probeEnv.put(\"IDROID_NATIVE_LIB_DIR\", libs);",
+    "replace": "// omitted IDROID_NATIVE_LIB_DIR",
+    "why": "Drops native lib dir from GPU probe environment"
+  },
+  {
+    "file": "app/src/dev/idroid/panel/Gpu.java",
+    "find": "if (detail.length() == 0 && !rawTail.isEmpty()) {",
+    "replace": "if (false && detail.length() == 0 && !rawTail.isEmpty()) {",
+    "why": "Re-introduces 'The GPU probe detail was not recorded.' bug"
+  },
+  {
+    "file": "gpu/host/gpu-host.cpp",
+    "find": "say(\"probe-failed: graphics host failed to initialize on %s\", path);",
+    "replace": "// silent failure",
+    "why": "Removes explicit probe failure diagnostic line"
+  }
+]

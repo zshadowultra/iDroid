@@ -1,0 +1,32 @@
+# made by 100x verify mutate
+# command: node verify/check-stat-cache-sharding.mjs
+# defect: kernel/stat_cache.cpp:68 edit: Collapses 16-way sharded stat cache locks back into a single lock
+# exit: 1
+# digest: 6629f39a8d73cef0
+FAIL  stat-cache-sharding. a planted defect made the check fail at kernel/stat_cache.cpp:68: edit: Collapses 16-way sharded stat cache locks back into a single lock (exit 1)
+FAIL  source:stat_cache uses 16 cache-line-aligned stat_locks
+pass  source:stat_cache probes strictly within its shard
+pass  source:stat_cache Bloom filter uses std::atomic<uint64_t> acquire/release
+pass  source:kernel/gpu.cpp uses O(1) swap-and-pop in give_connection
+pass  source:kernel/gpu.cpp makes GonePorts::count std::atomic<uint32_t>
+pass  source:kernel/lock.h performs bounded adaptive yield spin before futex
+pass  source:kernel/shm.cpp uses single-CAS uncontended fast path
+Model ikernel sharded stat_cache & lock-free Bloom soundness. 192 states, 960 transitions, deepest path 8.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes 2 shards of 2 slots each with 3 distinct path hash keys
+  assumes negative Bloom filter uses release-store on insert and acquire-load on fast-path lookup
+pass  inv:intra-shard-ownership. 192 checked, exhaustive
+pass  inv:bloom-zero-false-negatives. 192 checked, exhaustive
+pass  guard:insertStat. 576 checked, exhaustive
+pass  post:insertStat. 288 checked, exhaustive
+pass  pinned:insertStat. 0 checked, exhaustive
+pass  guard:insertNeg. 576 checked, exhaustive
+pass  post:insertNeg. 288 checked, exhaustive
+pass  pinned:insertNeg. 0 checked, exhaustive
+pass  guard:lookupNeg. 576 checked, exhaustive
+pass  post:lookupNeg. 384 checked, exhaustive
+pass  pinned:lookupNeg. 0 checked, exhaustive
+pass  pure. 0 checked, exhaustive
+pass  deadlock. 0 checked, exhaustive
+pass  coverage. 0 checked, exhaustive
+pass  live:all-keys-cacheable-and-verified. 64 checked, exhaustive

@@ -7,6 +7,7 @@ import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.DisplayCutout;
 import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
@@ -24,6 +25,7 @@ final class QuickButton extends FrameLayout {
     private boolean right, tracking, dragging;
     private float height, downX, downY;
     private int startX, startY, x, y;
+    private VelocityTracker velocityTracker;
 
     QuickButton(Context context, SharedPreferences prefs, Drawable background, Runnable show) {
         super(context);
@@ -35,6 +37,7 @@ final class QuickButton extends FrameLayout {
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
         button = new ImageButton(context);
         button.setBackground(background);
+        button.setElevation(Math.round(8 * density));
         button.setImageResource(R.drawable.nav_assist);
         button.setScaleType(ImageButton.ScaleType.CENTER);
         button.setContentDescription(context.getString(R.string.nav_title));
@@ -83,24 +86,47 @@ final class QuickButton extends FrameLayout {
     @Override public void onVisibilityAggregated(boolean visible) {
         super.onVisibilityAggregated(visible);
         if (visible) requestApplyInsets();
-        else tracking = dragging = false;
+        else {
+            tracking = dragging = false;
+            recycleVelocity();
+        }
+    }
+
+    private void recycleVelocity() {
+        if (velocityTracker != null) {
+            velocityTracker.recycle();
+            velocityTracker = null;
+        }
     }
 
     private boolean touch(View v, MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            SpringMotion.cancel(v, SpringMotion.Prop.TX);
+            SpringMotion.cancel(v, SpringMotion.Prop.TY);
+            v.setTranslationX(0f);
+            v.setTranslationY(0f);
+            SpringMotion.springTo(v, SpringMotion.Prop.SCALE, 0.93f, 0f,
+                    SpringMotion.TACTILE_STIFFNESS, SpringMotion.TACTILE_DAMPING, null);
             tracking = true;
             dragging = false;
             downX = event.getRawX();
             downY = event.getRawY();
             startX = v.getLeft() - getPaddingLeft();
             startY = v.getTop() - getPaddingTop();
+            recycleVelocity();
+            velocityTracker = VelocityTracker.obtain();
+            velocityTracker.addMovement(event);
             return true;
         }
         if (!tracking) return true;
+        if (velocityTracker != null) velocityTracker.addMovement(event);
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_UP) {
             // A second finger or Android cancelling the gesture restores the last dock.
             tracking = dragging = false;
+            recycleVelocity();
+            SpringMotion.springTo(v, SpringMotion.Prop.SCALE, 1f, 0f,
+                    SpringMotion.TACTILE_STIFFNESS, SpringMotion.TACTILE_DAMPING, null);
             requestLayout();
             return true;
         }
@@ -108,17 +134,47 @@ final class QuickButton extends FrameLayout {
         if (dx * dx + dy * dy > slop * slop) dragging = true;
         if (action == MotionEvent.ACTION_UP) tracking = false;
         if (!dragging) {
-            if (!tracking) v.performClick();
+            if (!tracking) {
+                recycleVelocity();
+                SpringMotion.springTo(v, SpringMotion.Prop.SCALE, 1f, 0f,
+                        SpringMotion.TACTILE_STIFFNESS, SpringMotion.TACTILE_DAMPING, null);
+                v.performClick();
+            }
             return true;
         }
-        x = Math.max(0, Math.min(travelX(), startX + Math.round(dx)));
-        y = Math.max(0, Math.min(travelY(), startY + Math.round(dy)));
+        int txMax = travelX();
+        int tyMax = travelY();
+        x = Math.max(0, Math.min(txMax, startX + Math.round(dx)));
+        y = Math.max(0, Math.min(tyMax, startY + Math.round(dy)));
         if (!tracking) {
-            // 只保存停靠侧和相对高度，旋转屏幕或改变分屏大小时重新定位。
+            float vx = 0f;
+            float vy = 0f;
+            if (velocityTracker != null) {
+                velocityTracker.computeCurrentVelocity(1000);
+                vx = velocityTracker.getXVelocity();
+                vy = velocityTracker.getYVelocity();
+                recycleVelocity();
+            }
+            // Velocity-projected docking side feels like iOS AssistiveTouch / PiP snapping.
+            int releasedX = x;
+            int releasedY = y;
+            float projectedX = releasedX + vx * 0.14f;
+            float projectedY = Math.max(0f, Math.min(tyMax, releasedY + vy * 0.10f));
             dragging = false;
-            if (travelX() > 0) right = x >= travelX() / 2f;
-            if (travelY() > 0) height = (float)y / travelY();
+            if (txMax > 0) right = projectedX >= txMax / 2f;
+            if (tyMax > 0) height = projectedY / tyMax;
             prefs.edit().putBoolean(RIGHT, right).putFloat(HEIGHT, height).apply();
+            int dockedX = right ? txMax : 0;
+            int dockedY = Math.round(height * tyMax);
+            // Offset from the newly laid-out dock back to release point, then spring cleanly to 0.
+            v.setTranslationX(releasedX - dockedX);
+            v.setTranslationY(releasedY - dockedY);
+            SpringMotion.springTo(v, SpringMotion.Prop.SCALE, 1f, 0f,
+                    SpringMotion.TACTILE_STIFFNESS, SpringMotion.TACTILE_DAMPING, null);
+            SpringMotion.springTo(v, SpringMotion.Prop.TX, 0f, vx,
+                    SpringMotion.DOCK_STIFFNESS, SpringMotion.DOCK_DAMPING, null);
+            SpringMotion.springTo(v, SpringMotion.Prop.TY, 0f, vy,
+                    SpringMotion.DOCK_STIFFNESS, SpringMotion.DOCK_DAMPING, null);
         }
         requestLayout();
         return true;

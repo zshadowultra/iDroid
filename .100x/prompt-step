@@ -1,0 +1,1 @@
+This run starts with the prompt step, so `100x prompt check` and `100x finish` hold .100x/project.md to it. Delete this file to turn that off. `100x init` writes it again until the run has begun.

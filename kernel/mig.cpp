@@ -18,6 +18,7 @@
 #include "threads.h"
 #include "ipc.h"
 #include "proc.h"
+#include "profile.h"
 #include "memobj.h"
 #include "iokit.h"
 #include "signals.h"
@@ -172,7 +173,13 @@ int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
 uint64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
-  return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  uint64_t total = static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  // Match bsd_sysctl.cpp: advertise a 4 GiB iPhone memory envelope under --low-ram.
+  constexpr uint64_t kLowRamGuestCap = 4ull << 30;
+  if (idroid::profile::low_ram_enabled() && total > kLowRamGuestCap) {
+    return kLowRamGuestCap;
+  }
+  return total;
 }
 
 // host_info / host_statistics flavors, as integer_t arrays.

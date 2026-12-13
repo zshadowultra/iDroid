@@ -14,6 +14,7 @@ import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -137,9 +138,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long QUIET_MS = 300, MOVING_MS = 1500, NO_FRAMES_MS = 3000;
 
     private final Object lock = new Object();
-    private Bitmap frame;              // guarded by lock
+    private final Object bitmapLock = new Object();  // guards frame bitmap pixels & dirtyPixels; never nested inside lock
+    private Bitmap frame;              // guarded by bitmapLock
+    private int[] dirtyPixels;         // guarded by bitmapLock: reusable ARGB row-strip scratch buffer
+    private int frameWidth, frameHeight; // guarded by lock: frame dimensions without touching bitmapLock
     private boolean surfaceReady;      // guarded by lock
     private volatile boolean panelOn = true;
+    private final Object drawThreadLock = new Object();
+    private HandlerThread drawThread;
+    private Handler drawHandler;
+    private final AtomicBoolean drawQueued = new AtomicBoolean();
+    private final Runnable drawTask = () -> {
+        drawQueued.set(false);
+        draw();
+    };
     private BootStats stats;
     private long linkBaseline;
 
@@ -249,6 +261,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onDetachedFromWindow() {
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
+        stopDrawThread();
         super.onDetachedFromWindow();
     }
 
@@ -379,6 +392,38 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             surfaceReady = false;
         }
+        // Drain any in-flight hardware canvas draw before returning the Surface to SurfaceFlinger.
+        synchronized (drawLock) {
+            // Wait barrier only.
+        }
+        stopDrawThread();
+    }
+
+    private void scheduleDraw() {
+        if (!drawQueued.compareAndSet(false, true)) return;
+        Handler h;
+        synchronized (drawThreadLock) {
+            if (drawHandler == null) {
+                drawThread = new HandlerThread("panel-draw", android.os.Process.THREAD_PRIORITY_DISPLAY);
+                drawThread.start();
+                drawHandler = new Handler(drawThread.getLooper());
+            }
+            h = drawHandler;
+        }
+        if (!h.post(drawTask)) {
+            drawQueued.set(false);
+        }
+    }
+
+    private void stopDrawThread() {
+        HandlerThread t;
+        synchronized (drawThreadLock) {
+            t = drawThread;
+            drawThread = null;
+            drawHandler = null;
+            drawQueued.set(false);
+        }
+        if (t != null) t.quitSafely();
     }
 
     /**
@@ -390,10 +435,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int panelWidth = 0, panelHeight = 0;
         long hostSize = 0;  // the host's, where the layout is made for it
         synchronized (lock) {
-            if (frame != null) {
-                aspect = (float) frame.getWidth() / frame.getHeight();
-                panelWidth = frame.getWidth();
-                panelHeight = frame.getHeight();
+            if (frameWidth > 0 && frameHeight > 0) {
+                aspect = (float) frameWidth / frameHeight;
+                panelWidth = frameWidth;
+                panelHeight = frameHeight;
             }
         }
         if (panelWidth == 0 && !watch) {
@@ -538,52 +583,71 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void draw() {
-        synchronized (drawLock) {  // the link's thread, the main one and a boot's all draw
+        synchronized (drawLock) {  // one hardware canvas draw at a time; never holds `lock` across SurfaceFlinger IPC
             float alpha;
             boolean byFrame;
             synchronized (lock) {
                 if (!surfaceReady) return;
-                byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
+                byFrame = frameWidth == 0;  // the link's pictures, not the GPU's, are the panel here
             }
             // The link's frames give the shape once they come; under hardware rendering none do,
             // so the shape is the size its pictures carry, and a size that is not the one the
             // rectangle was made for makes it again (the first picture comes after the surface's
             // first layout; the app coming back to the front makes one too).
             if (byFrame) layoutByFrameSize();
+            RectF snapScreen;
+            boolean snapPosed, snapAway, snapHasFrame, snapShowSplash;
+            android.graphics.Matrix snapPose = null;
+            android.graphics.Path snapOutline = null;
+            float shown, snapSplashTime = 0f;
             synchronized (lock) {
                 if (!surfaceReady) return;
-                SurfaceHolder holder = getHolder();
-                Canvas c = null;
-                try {
-                    c = holder.lockHardwareCanvas();
-                } catch (RuntimeException ignored) {
-                    try { c = holder.lockCanvas(); } catch (RuntimeException ignored2) { return; }
-                }
-                if (c == null) return;
-                try {
-                    c.drawColor(Color.BLACK);
-                    c.save();
-                    boolean turned = canPose();  // under the GPU's layer the panel lies flat
-                    if (posed && turned) c.concat(pose);
-                    if (away && turned) c.clipRect(0, 0, 0, 0);
-                    else if (watch) c.clipPath(outline); else c.clipRect(screen);
-                    long now = SystemClock.uptimeMillis();
-                    float shown = iosShown(now);
-                    if (failed) {
-                        // The boot ended and the Home Screen never came: the reason is the screen,
-                        // whatever the link still sends from a panel that answers but went nowhere.
-                        drawFailure(c);
-                    } else {
-                        // The frames the link brings are under the animation, which fades off them;
-                        // the GPU's layer is over it and fades in instead (placeLayer), the animation
-                        // whole under it.
-                        if (frame != null && panelOn && shown > 0) c.drawBitmap(frame, null, screen, bitmapPaint);
-                        if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
+                snapScreen = new RectF(screen);
+                snapPosed = posed;
+                snapAway = away;
+                snapHasFrame = frameWidth > 0 && frameHeight > 0;
+                if (snapPosed) snapPose = new android.graphics.Matrix(pose);
+                if (watch) snapOutline = new android.graphics.Path(outline);
+                long now = SystemClock.uptimeMillis();
+                shown = iosShown(now);
+                snapShowSplash = splashStart != 0;
+                if (snapShowSplash) snapSplashTime = splashTime(now);
+            }
+            SurfaceHolder holder = getHolder();
+            Canvas c = null;
+            try {
+                c = holder.lockHardwareCanvas();
+            } catch (RuntimeException ignored) {
+                try { c = holder.lockCanvas(); } catch (RuntimeException ignored2) { return; }
+            }
+            if (c == null) return;
+            try {
+                c.drawColor(Color.BLACK);
+                c.save();
+                boolean turned = canPose();  // under the GPU's layer the panel lies flat
+                if (snapPosed && turned && snapPose != null) c.concat(snapPose);
+                if (snapAway && turned) c.clipRect(0, 0, 0, 0);
+                else if (watch && snapOutline != null) c.clipPath(snapOutline); else c.clipRect(snapScreen);
+                if (failed) {
+                    // The boot ended and the Home Screen never came: the reason is the screen,
+                    // whatever the link still sends from a panel that answers but went nowhere.
+                    drawFailure(c, snapScreen);
+                } else {
+                    // The frames the link brings are under the animation, which fades off them;
+                    // the GPU's layer is over it and fades in instead (placeLayer), the animation
+                    // whole under it.
+                    if (snapHasFrame && panelOn && shown > 0) {
+                        synchronized (bitmapLock) {
+                            if (frame != null) c.drawBitmap(frame, null, snapScreen, bitmapPaint);
+                        }
                     }
-                    c.restore();
-                } finally {
-                    try { holder.unlockCanvasAndPost(c); } catch (RuntimeException ignored) { }
+                    if (snapShowSplash) drawSplash(c, snapScreen, snapSplashTime, snapHasFrame ? 1 - shown : 1);
                 }
+                c.restore();
+            } finally {
+                try { holder.unlockCanvasAndPost(c); } catch (RuntimeException ignored) { }
+            }
+            synchronized (lock) {
                 alpha = shown(SystemClock.uptimeMillis());
             }
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
@@ -699,13 +763,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * picture would be. The link can still answer (a panel that never reached SpringBoard):
      * frames do not take this away.
      */
-    private void drawFailure(Canvas c) {
+    private void drawFailure(Canvas c, RectF bounds) {
         textPaint.setAlpha(230);
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(screen.width() * 0.045f);
-        c.drawText(status, screen.centerX(), screen.centerY() - screen.width() * 0.03f, textPaint);
-        textPaint.setTextSize(screen.width() * 0.03f);
-        float room = screen.width() * 0.92f;
+        textPaint.setTextSize(bounds.width() * 0.045f);
+        c.drawText(status, bounds.centerX(), bounds.centerY() - bounds.width() * 0.03f, textPaint);
+        textPaint.setTextSize(bounds.width() * 0.03f);
+        float room = bounds.width() * 0.92f;
         String said = statusDetail;  // one read: a boot's word can land meanwhile
         android.text.TextPaint line = new android.text.TextPaint(textPaint);
         line.setTextAlign(Paint.Align.LEFT);
@@ -716,7 +780,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 .setEllipsize(android.text.TextUtils.TruncateAt.END)
                 .build();
         c.save();
-        c.translate(screen.centerX() - room / 2, screen.centerY());
+        c.translate(bounds.centerX() - room / 2, bounds.centerY());
         detail.draw(c);
         c.restore();
     }
@@ -795,23 +859,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /** The animation `t` seconds in, over the panel; under it, once its story is told, the status. */
-    private void drawSplash(Canvas c, float t, float opacity) {
-        int saved = opacity < 1 ? c.saveLayerAlpha(screen, (int) (255 * opacity)) : c.save();
+    private void drawSplash(Canvas c, RectF bounds, float t, float opacity) {
+        int saved = opacity < 1 ? c.saveLayerAlpha(bounds, (int) (255 * opacity)) : c.save();
         c.drawColor(Color.BLACK);
-        float unit = screen.width() * SPLASH_WIDTH / BootAnimation.WIDTH;
-        float cy = screen.centerY() - (BootAnimation.TOP + BootAnimation.BOTTOM) / 2 * unit;
-        animation.draw(c, screen.centerX(), cy, unit, t);
+        float unit = bounds.width() * SPLASH_WIDTH / BootAnimation.WIDTH;
+        float cy = bounds.centerY() - (BootAnimation.TOP + BootAnimation.BOTTOM) / 2 * unit;
+        animation.draw(c, bounds.centerX(), cy, unit, t);
         float told = Math.max(0, Math.min(1, (t - BootAnimation.INTRO + 0.6f) / 0.6f));
         if (told > 0) {
-            float y = cy + BootAnimation.BOTTOM * unit + screen.width() * 0.14f;
+            float y = cy + BootAnimation.BOTTOM * unit + bounds.width() * 0.14f;
             textPaint.setAlpha((int) (200 * told));
-            textPaint.setTextSize(screen.width() * 0.045f);
-            c.drawText(status, screen.centerX(), y, textPaint);
-            textPaint.setTextSize(screen.width() * 0.03f);
+            textPaint.setTextSize(bounds.width() * 0.045f);
+            c.drawText(status, bounds.centerX(), y, textPaint);
+            textPaint.setTextSize(bounds.width() * 0.03f);
             // The detail is a line of the log: a boot's failure can be longer than the panel is
             // wide, and its start - the process and its signal - is what is looked for. Two
             // lines, the second cut short, rather than one that loses both ends.
-            float room = screen.width() * 0.92f;
+            float room = bounds.width() * 0.92f;
             String said = statusDetail;  // one read: a boot's word can land meanwhile
             android.text.TextPaint line = new android.text.TextPaint(textPaint);
             line.setTextAlign(Paint.Align.LEFT);
@@ -822,7 +886,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     .setEllipsize(android.text.TextUtils.TruncateAt.END)
                     .build();
             c.save();
-            c.translate(screen.centerX() - room / 2, y + screen.width() * 0.07f - line.getTextSize());
+            c.translate(bounds.centerX() - room / 2, y + bounds.width() * 0.07f - line.getTextSize());
             detail.draw(c);
             c.restore();
         }
@@ -834,16 +898,53 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
         boolean resized = false;
-        synchronized (lock) {
+        synchronized (bitmapLock) {
             if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
                 frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 resized = true;
             }
             frame.copyPixelsFromBuffer(pixels);
+        }
+        synchronized (lock) {
+            frameWidth = width;
+            frameHeight = height;
             ++linkFrames;
         }
         if (resized) layoutScreen(getWidth(), getHeight());
-        draw();
+        scheduleDraw();
+    }
+
+    @Override
+    public void onDirtyFrame(int width, int height, int y0, int dirtyHeight, ByteBuffer pixels) {
+        boolean resized = false;
+        int pixelCount = width * dirtyHeight;
+        byte[] src = pixels.array();
+        int base = pixels.arrayOffset();
+        synchronized (bitmapLock) {
+            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+                frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                resized = true;
+            }
+            if (dirtyPixels == null || dirtyPixels.length < pixelCount) {
+                dirtyPixels = new int[pixelCount];
+            }
+            int[] dst = dirtyPixels;
+            for (int i = 0, off = base; i < pixelCount; i++, off += 4) {
+                int r = src[off] & 0xFF;
+                int g = src[off + 1] & 0xFF;
+                int b = src[off + 2] & 0xFF;
+                int a = src[off + 3] & 0xFF;
+                dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            frame.setPixels(dst, 0, width, 0, y0, width, dirtyHeight);
+        }
+        synchronized (lock) {
+            frameWidth = width;
+            frameHeight = height;
+            ++linkFrames;
+        }
+        if (resized) layoutScreen(getWidth(), getHeight());
+        scheduleDraw();
     }
 
     @Override
@@ -896,12 +997,81 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return pm != null && pm.isPowerSaveMode();
     }
 
-    /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
+    /** ProMotion-style adaptive boost duration after a finger touches the screen so spring flings settle at peak Hz. */
+    private static final long ADAPTIVE_TOUCH_BOOST_MS = 1800L;
+    private volatile long adaptiveBoostUntilMs;
+    private volatile int cachedRefreshCapHz = -1;
+    private final Runnable adaptiveStepDown = () -> applyRateNow();
+
+    /** Reloads the user's Refresh Rate Cap (0=Adaptive, 60, 90, 120) and applies it immediately. */
+    void refreshDisplayRate() {
+        cachedRefreshCapHz = DeviceProfile.load(getContext()).refreshCapHz;
+        applyRateNow();
+    }
+
+    /** Extends the ProMotion 120 Hz touch-boost window on interaction and schedules an idle step-down. */
+    private void noteAdaptiveTouchBoost() {
+        int cap = cachedRefreshCapHz;
+        if (cap < 0) {
+            cap = DeviceProfile.load(getContext()).refreshCapHz;
+            cachedRefreshCapHz = cap;
+        }
+        if (cap != 0) return;  // fixed 60/90/120 Hz cap: no adaptive step-down needed
+        long now = SystemClock.uptimeMillis();
+        boolean wasBoosted = now < adaptiveBoostUntilMs;
+        adaptiveBoostUntilMs = now + ADAPTIVE_TOUCH_BOOST_MS;
+        removeCallbacks(adaptiveStepDown);
+        postDelayed(adaptiveStepDown, ADAPTIVE_TOUCH_BOOST_MS + 40L);
+        if (!wasBoosted) applyRateNow();
+    }
+
+    /**
+     * Pure deterministic refresh-rate policy shared across all Android displays:
+     * - refreshCapHz == 0 (Adaptive): boosts up to device/guest peak during touch & animation
+     *   windows, steps down to 90 Hz under moderate thermal load (status == 2), and drops to
+     *   60 Hz when idle, severe thermal (status >= 3), or battery saver is active.
+     * - refreshCapHz > 0 (60 / 90 / 120): honors the explicit user cap (still respecting
+     *   battery saver 60 Hz cap and device peak).
+     */
+    static int computeTargetHz(int guestRequestedHz, int devicePeakHz, int refreshCapHz,
+                               boolean saver, int thermalStatus, boolean touchBoostActive) {
+        int peak = devicePeakHz >= 10 ? devicePeakHz : 60;
+        int base = guestRequestedHz > 0 ? Math.min(guestRequestedHz, peak) : peak;
+        if (saver) {
+            return Math.min(base, 60);
+        }
+        if (refreshCapHz > 0) {
+            return Math.max(10, Math.min(base, refreshCapHz));
+        }
+        // Adaptive ProMotion mode (refreshCapHz == 0):
+        int adaptiveCeiling = base;
+        if (thermalStatus >= 3) {
+            adaptiveCeiling = Math.min(adaptiveCeiling, 60);
+        } else if (thermalStatus == 2) {
+            adaptiveCeiling = Math.min(adaptiveCeiling, 90);
+        }
+        if (!touchBoostActive) {
+            adaptiveCeiling = Math.min(adaptiveCeiling, 60);
+        }
+        return Math.max(10, adaptiveCeiling);
+    }
+
+    /** The rate to ask for now, combining guest request, Settings 60/90/120/Adaptive toggle, saver, and thermals. */
     private int effectiveHz(boolean saver) {
-        if (!saver) return requestedHz;
-        int hz = Math.round(Gpu.allowedRate(getContext(), true));
-        if (hz < 10) hz = 60;
-        return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
+        int cap = cachedRefreshCapHz;
+        if (cap < 0) {
+            cap = DeviceProfile.load(getContext()).refreshCapHz;
+            cachedRefreshCapHz = cap;
+        }
+        int peak = Math.round(Gpu.allowedRate(getContext(), saver));
+        if (peak < 10) peak = 60;
+        int thermal = 0;
+        try {
+            thermal = DisplayLink.thermalStatus();
+        } catch (Throwable ignored) {
+        }
+        boolean boosted = SystemClock.uptimeMillis() < adaptiveBoostUntilMs;
+        return computeTargetHz(requestedHz, peak, cap, saver, thermal, boosted);
     }
 
     /** Asks for the rate the display allows now. Any thread. */
@@ -1175,6 +1345,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        noteAdaptiveTouchBoost();
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
@@ -1236,11 +1407,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
                 break;
             }
-            case MotionEvent.ACTION_MOVE:
-                // Every sample the system batched, so fast swipes keep their shape, each with
-                // its own time and in the order of those: they all arrive in one moment.
-                for (int h = 0; h <= e.getHistorySize(); ++h) {
-                    boolean last = h == e.getHistorySize();
+            case MotionEvent.ACTION_MOVE: {
+                // Every sample the system batched so fast swipes keep their shape; if the panel
+                // link is backlogged during heavy frames, skip intermediate historical points and
+                // deliver only the freshest coordinate so touch never lags behind the finger.
+                int hist = e.getHistorySize();
+                int start = (hist > 0 && link.isMoveBacklogged()) ? hist : 0;
+                for (int h = start; h <= hist; ++h) {
+                    boolean last = h == hist;
                     long at = last ? timeOf(e) : timeOf(e, h);
                     for (int i = 0; i < e.getPointerCount(); ++i) {
                         int f = fingerOf(e.getPointerId(i), false);
@@ -1250,6 +1424,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     }
                 }
                 break;
+            }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex();

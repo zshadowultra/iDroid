@@ -63,7 +63,15 @@ int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
-  return static_cast<int64_t>(si.totalram) * si.mem_unit;
+  int64_t total = static_cast<int64_t>(si.totalram) * si.mem_unit;
+  // On 8 GB Android hosts (--low-ram), advertise a 4 GiB iPhone memory envelope (matching
+  // iPhone 11 / 12 / 13 / SE 3rd gen, the lowest-RAM iPhones supporting iOS 27) so iOS Jetsam,
+  // CoreAnimation, RenderBox, and iconservicesagent do not balloon caches into Android LMK/zRAM.
+  constexpr int64_t kLowRamGuestCap = 4ll << 30;
+  if (idroid::profile::low_ram_enabled() && total > kLowRamGuestCap) {
+    return kLowRamGuestCap;
+  }
+  return total;
 }
 
 struct LiveMemSnapshot {

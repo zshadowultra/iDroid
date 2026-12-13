@@ -1,0 +1,43 @@
+# made by 100x verify mutate
+# command: node verify/check-refresh-pacing.mjs
+# defect: app/src/dev/idroid/panel/PanelView.java:1247 edit: Breaks ProMotion 120 Hz adaptive touch boost
+# exit: 1
+# digest: c98aa12ec69fb7d3
+FAIL  refresh-pacing. a planted defect made the check fail at app/src/dev/idroid/panel/PanelView.java:1247: edit: Breaks ProMotion 120 Hz adaptive touch boost (exit 1)
+pass  source:PanelView defines pure computeTargetHz policy
+FAIL  source:PanelView triggers adaptive touch boost in onTouchEvent
+pass  source:DeviceProfile loads refresh_cap_hz even under Preset.AUTO
+pass  source:MainActivity calls panel.refreshDisplayRate() onResume
+pass  source:SettingsActivity exposes top-level 60/90/120/Adaptive toggle
+pass  source:display.c uses persistent release_worker_main instead of per-frame pthread_create
+pass  source:display.c removes duplicate legacy g_hint_session
+pass  source:display.c updates atomic g_vsync_active in nativeConfigureTuning
+Model 60 / 90 / 120 / Adaptive ProMotion refresh pacing. 48 states, 336 transitions, deepest path 4.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes hardware panel peak is 120 Hz (Nothing Phone 2a / flagship) and guest requests 120 Hz
+  assumes user toggles among Adaptive (0), 60, 90, and 120 Hz; thermal status ranges 0..3
+pass  inv:never-exceeds-120hz-or-device-peak. 48 checked, exhaustive
+pass  inv:battery-saver-caps-at-60hz. 48 checked, exhaustive
+pass  inv:fixed-cap-honored. 48 checked, exhaustive
+pass  inv:adaptive-idle-drops-to-60hz. 48 checked, exhaustive
+pass  inv:adaptive-thermal-stepdown. 48 checked, exhaustive
+pass  inv:adaptive-boost-hits-120hz-when-cool. 48 checked, exhaustive
+pass  guard:setCap. 192 checked, exhaustive
+pass  post:setCap. 144 checked, exhaustive
+pass  pinned:setCap. 0 checked, exhaustive
+pass  guard:touchBoost. 48 checked, exhaustive
+pass  post:touchBoost. 24 checked, exhaustive
+pass  pinned:touchBoost. 0 checked, exhaustive
+pass  guard:idleStepDown. 48 checked, exhaustive
+pass  post:idleStepDown. 24 checked, exhaustive
+pass  pinned:idleStepDown. 0 checked, exhaustive
+pass  guard:setThermal. 144 checked, exhaustive
+pass  post:setThermal. 96 checked, exhaustive
+pass  pinned:setThermal. 0 checked, exhaustive
+pass  guard:toggleSaver. 48 checked, exhaustive
+pass  post:toggleSaver. 48 checked, exhaustive
+pass  pinned:toggleSaver. 0 checked, exhaustive
+pass  pure. 0 checked, exhaustive
+pass  deadlock. 0 checked, exhaustive
+pass  coverage. 0 checked, exhaustive
+pass  live:boosted-eventually-steps-down-when-idle. 24 checked, exhaustive

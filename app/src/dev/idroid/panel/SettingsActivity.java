@@ -201,16 +201,21 @@ public final class SettingsActivity extends Activity {
     private void goBack() {
         switch (page) {
             case MAIN: finish(); return;
-            case TEXT: go(Page.LICENSES); return;
-            default: go(Page.MAIN);
+            case TEXT: go(Page.LICENSES, false); return;
+            default: go(Page.MAIN, false);
         }
     }
 
     private void go(Page p) {
+        go(p, true);
+    }
+
+    private void go(Page p, boolean forward) {
         page = p;
         hint = null;  // a choice's note belongs to the page it was made on
         render();
         scroll.scrollTo(0, 0);
+        SpringMotion.animatePageTransition(body, forward);
     }
 
     private void render() {
@@ -308,9 +313,35 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+
+        // Top-level Display Refresh Rate card (60 / 90 / 120 / Adaptive ProMotion)
+        cfg = DeviceProfile.load(this);
+        LinearLayout refreshCard = heroCard(getString(R.string.setting_refresh_cap));
+        TextView refreshDesc = new TextView(this);
+        refreshDesc.setText(cfg.refreshCapHz == 0
+                ? getString(R.string.setting_refresh_desc_adaptive)
+                : getString(R.string.setting_refresh_desc_fixed, cfg.refreshCapHz));
+        refreshDesc.setTextColor(GREY);
+        refreshDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        refreshDesc.setPadding(0, 0, 0, dp(10));
+        refreshCard.addView(refreshDesc);
+        addSegmentedRow(refreshCard, null,
+                new String[] {getString(R.string.setting_refresh_adaptive), "60 Hz", "90 Hz", "120 Hz"},
+                new String[] {"0", "60", "90", "120"},
+                String.valueOf(cfg.refreshCapHz), val -> {
+                    cfg.refreshCapHz = Integer.parseInt(val);
+                    DeviceProfile.save(this, cfg);
+                    applyLiveNativeTuning();
+                    render();
+                });
+        body.addView(refreshCard);
+
         g = group(null);
         row(g, getString(R.string.settings_profiles_header),
-                DeviceProfile.load(this).preset.name(), v -> go(Page.PROFILES));
+                cfg.preset.name() + " · " + (cfg.refreshCapHz == 0
+                        ? getString(R.string.setting_refresh_adaptive)
+                        : cfg.refreshCapHz + " Hz"),
+                v -> go(Page.PROFILES));
         g = group(null);
         float allowed = Gpu.allowedRate(this, false);
         if (allowed > Gpu.CAP_HZ + 1) {
@@ -682,7 +713,7 @@ public final class SettingsActivity extends Activity {
         if (hw == null) hw = DeviceProfile.probeHardware(this);
         if (cfg == null) cfg = DeviceProfile.load(this);
         // 1. Live 4-Axis Hardware Summary Banner
-        LinearLayout hwCard = card(getString(R.string.settings_hw_header));
+        LinearLayout hwCard = heroCard(getString(R.string.settings_hw_header));
         addInfoRow(hwCard, "Device", hw.deviceName);
         addInfoRow(hwCard, "GPU", hw.gpuRenderer + " (" + hw.gpuTier.label + ")");
         addInfoRow(hwCard, "Memory", hw.ramMb + " MB · " + hw.ramTier.label);
@@ -818,8 +849,8 @@ public final class SettingsActivity extends Activity {
                 cfg.attachmentMode, val -> { cfg.attachmentMode = val; markCustom(); });
 
         addSegmentedRow(gpuCard, getString(R.string.setting_surface_ram),
-                new String[] {"256 MiB", "512 MiB", "1024 MiB"},
-                new String[] {"256", "512", "1024"},
+                new String[] {"256 MiB", "384 MiB", "512 MiB", "1024 MiB"},
+                new String[] {"256", "384", "512", "1024"},
                 String.valueOf(cfg.surfaceRamMib), val -> {
                     cfg.surfaceRamMib = Integer.parseInt(val);
                     markCustom();
@@ -982,11 +1013,13 @@ public final class SettingsActivity extends Activity {
         // 4. Display, VSync & Native Android APIs
         LinearLayout dispCard = card(getString(R.string.settings_display_header));
         addSegmentedRow(dispCard, getString(R.string.setting_refresh_cap),
-                new String[] {"Auto", "60 Hz", "90 Hz", "120 Hz"},
+                new String[] {getString(R.string.setting_refresh_adaptive), "60 Hz", "90 Hz", "120 Hz"},
                 new String[] {"0", "60", "90", "120"},
                 String.valueOf(cfg.refreshCapHz), val -> {
                     cfg.refreshCapHz = Integer.parseInt(val);
-                    markCustom();
+                    DeviceProfile.save(this, cfg);
+                    applyLiveNativeTuning();
+                    rebuildProfiles();
                 });
 
         addSwitchRow(dispCard, getString(R.string.setting_vsync),
@@ -1266,17 +1299,22 @@ public final class SettingsActivity extends Activity {
     }
 
     private LinearLayout card(String header) {
+        return styledCard(header, false);
+    }
+
+    private LinearLayout heroCard(String header) {
+        return styledCard(header, true);
+    }
+
+    private LinearLayout styledCard(String header, boolean hero) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(PCARD);
-        bg.setCornerRadius(dp(16));
-        bg.setStroke(dp(1), PCARD_STROKE);
-        c.setBackground(bg);
+        c.setBackground(hero ? LiquidGlass.heroCard(this, 18f) : LiquidGlass.card(this, 18f));
         c.setPadding(dp(16), dp(14), dp(16), dp(14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(14);
+        lp.topMargin = dp(12);
+        lp.bottomMargin = dp(4);
         c.setLayoutParams(lp);
 
         TextView h = new TextView(this);
@@ -1284,7 +1322,7 @@ public final class SettingsActivity extends Activity {
         h.setTextColor(GREEN);
         h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         h.setTypeface(Typeface.DEFAULT_BOLD);
-        h.setPadding(0, 0, 0, dp(10));
+        h.setPadding(0, 0, 0, dp(8));
         c.addView(h);
         return c;
     }
@@ -1346,13 +1384,15 @@ public final class SettingsActivity extends Activity {
 
     private void addSegmentedRow(LinearLayout parent, String label, String[] labels, String[] values,
                                  String current, StringConsumer onChange) {
-        TextView title = new TextView(this);
-        title.setText(label);
-        title.setTextColor(WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(0, dp(8), 0, dp(6));
-        parent.addView(title);
+        if (label != null) {
+            TextView title = new TextView(this);
+            title.setText(label);
+            title.setTextColor(WHITE);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            title.setPadding(0, dp(8), 0, dp(6));
+            parent.addView(title);
+        }
 
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
@@ -1365,8 +1405,8 @@ public final class SettingsActivity extends Activity {
                 if (!val.equals(current)) onChange.accept(val);
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(42));
-            lp.rightMargin = dp(6);
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(48));
+            lp.rightMargin = dp(8);
             row.addView(b, lp);
         }
         hs.addView(row);
@@ -1414,15 +1454,13 @@ public final class SettingsActivity extends Activity {
         b.setText(text);
         b.setAllCaps(false);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         b.setTextColor(active ? Color.BLACK : WHITE);
-        b.setPadding(dp(14), 0, dp(14), 0);
-        b.setMinHeight(dp(42));
-        b.setMinimumHeight(dp(42));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(active ? GREEN : PILL_OFF);
-        bg.setCornerRadius(dp(22));
-        if (!active) bg.setStroke(dp(1), PCARD_STROKE);
-        b.setBackground(bg);
+        b.setPadding(dp(16), 0, dp(16), 0);
+        b.setMinHeight(dp(48));
+        b.setMinimumHeight(dp(48));
+        b.setBackground(LiquidGlass.pill(this, active));
+        SpringMotion.attachPressScale(b);
         b.setOnClickListener(click);
         return b;
     }

@@ -19,7 +19,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 final class PanelLink {
     /** The port a system serves the link on unless another program has it (Kernel.panelPort). */
     static final int PORT = 27042;
-    private static final int FRAME = 0x42464449;  // 'IDFB'
+    private static final int FRAME = 0x42464449;         // 'IDFB'
+    private static final int DIRTY_FRAME = 0x44464449;   // 'IDFD'
+    private static final int DIRTY_ENABLE = 0x52444449;  // 'IDDR'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int KEY = 0x594B4449;    // 'IDKY'
@@ -44,6 +46,10 @@ final class PanelLink {
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
         void onFrame(int width, int height, ByteBuffer pixels);
+        /** A dirty row band [y0, y0 + dirtyHeight) of RGBA pixels (valid until the call returns). */
+        default void onDirtyFrame(int width, int height, int y0, int dirtyHeight, ByteBuffer pixels) {
+            if (y0 == 0 && dirtyHeight == height) onFrame(width, height, pixels);
+        }
         void onPower(boolean on);
         /** How often iOS draws at most, a second: what this screen should refresh at. */
         void onRefreshRate(int hz);
@@ -117,6 +123,11 @@ final class PanelLink {
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
+    /** True when outgoing input packets are backed up; callers may drop intermediate historical MOVE samples. */
+    boolean isMoveBacklogged() {
+        return outgoing.size() > 4;
+    }
+
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
         // Drop frequent samples when the writer falls behind touches. Keep orientation
@@ -182,6 +193,7 @@ final class PanelLink {
         while (running) {
             boolean notified = false;
             try (Socket s = new Socket()) {
+                s.setReceiveBufferSize(4 * 1024 * 1024);
                 s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
                 s.setTcpNoDelay(true);
                 synchronized (this) {  // a new server has no time for the touches yet
@@ -193,6 +205,8 @@ final class PanelLink {
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                // Opt into dirty-strip frame updates ('IDFD') so partial UI updates skip unchanged rows.
+                send(packet(DIRTY_ENABLE).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
                 listener.onConnection(this, true);
                 notified = true;
@@ -200,18 +214,35 @@ final class PanelLink {
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
-                    int magic = h.getInt(), a = h.getInt(), b = h.getInt();
+                    int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
                         if (b > 0) listener.onRefreshRate(b);
                         listener.onPower(a != 0);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
-                        int size = a * b * 4;
-                        if (pixels == null || pixels.capacity() != size) pixels = ByteBuffer.allocate(size);
+                        long byteSize = (long) a * b * 4L;
+                        if (byteSize > 268_435_456L) throw new IOException("frame too large");
+                        int size = (int) byteSize;
+                        if (pixels == null || pixels.capacity() < size) pixels = ByteBuffer.allocate(size);
                         in.readFully(pixels.array(), 0, size);
-                        pixels.rewind();
+                        pixels.clear();
+                        pixels.limit(size);
                         listener.onFrame(a, b, pixels);
+                    } else if (magic == DIRTY_FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
+                        int y0 = c & 0xFFFF;
+                        int dirtyH = (c >>> 16) & 0xFFFF;
+                        if (dirtyH <= 0 || y0 + dirtyH > b) {
+                            throw new IOException("invalid dirty strip y0=" + y0 + " h=" + dirtyH + " total=" + b);
+                        }
+                        long byteSize = (long) a * dirtyH * 4L;
+                        if (byteSize > 268_435_456L) throw new IOException("dirty frame too large");
+                        int size = (int) byteSize;
+                        if (pixels == null || pixels.capacity() < size) pixels = ByteBuffer.allocate(size);
+                        in.readFully(pixels.array(), 0, size);
+                        pixels.clear();
+                        pixels.limit(size);
+                        listener.onDirtyFrame(a, b, y0, dirtyH, pixels);
                     } else {
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
@@ -234,13 +265,32 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        byte[] batch = new byte[4096];
         while (running) {
             try {
-                byte[] packet = outgoing.take();
+                byte[] first = outgoing.take();
                 Socket s = socket;
                 if (s == null) continue;
                 OutputStream out = s.getOutputStream();
-                out.write(packet);
+                int len = 0;
+                byte[] next = first;
+                while (next != null) {
+                    if (len + next.length > batch.length) {
+                        if (len > 0) {
+                            out.write(batch, 0, len);
+                            len = 0;
+                        }
+                        if (next.length > batch.length) {
+                            out.write(next);
+                            next = outgoing.poll();
+                            continue;
+                        }
+                    }
+                    System.arraycopy(next, 0, batch, len, next.length);
+                    len += next.length;
+                    next = outgoing.poll();
+                }
+                if (len > 0) out.write(batch, 0, len);
                 out.flush();
             } catch (InterruptedException e) {
                 return;

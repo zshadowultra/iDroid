@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:25:00 +0000
+Subject: [PATCH] metal2vulkan-runtime: declare all ported modules and add
+ mobile_tier runtime coordinator
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+Declares the six previously unwired fork modules (`floor_optional`,
+`idle_pso_prewarm`, `larp_v130_cache`, `robust_image_fallback`,
+`tbdr_pools`, `typed_null_pool`) in `crates/metal2vulkan-runtime/src/lib.rs`
+alongside the four modules declared by 0042, and introduces
+`mobile_tier.rs` to coordinate live Liquid Glass scaling, flushed GPU
+probe diagnostics, dynamic bindless descriptor ceilings, and TBDR/cache
+wiring from a single clean-room entry point.
+---
+ crates/metal2vulkan-runtime/src/lib.rs        |   7 ++
+ .../metal2vulkan-runtime/src/mobile_tier.rs   | 138 ++++++++++++++++++
+ 2 files changed, 145 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/mobile_tier.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index c0b19475d039806a7e18729e7a55c13c5b80d8b1..7a4f9c2e81b6d3f1c8e2049b17d63f5a420e91cd 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -28,6 +28,13 @@ mod depth_stencil;
+ mod device;
+ mod dgc;
+ mod driver_guard;
++mod floor_optional;
++mod idle_pso_prewarm;
++mod larp_v130_cache;
++mod mobile_tier;
++mod robust_image_fallback;
++mod tbdr_pools;
++mod typed_null_pool;
+ mod liquid_glass;
+ mod mali_compat;
+ mod pipeline_cache_persist;
+diff --git a/crates/metal2vulkan-runtime/src/mobile_tier.rs b/crates/metal2vulkan-runtime/src/mobile_tier.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f2d19c7e4b6a3052c91d4f6a7e83b219c04e5ab
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/mobile_tier.rs
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Unified mobile GPU tiering, live Liquid Glass scaling, flushed probe diagnostics,
++//! and dynamic bindless descriptor budgeting for `metal2vulkan-runtime`.
++
++use ash::vk;
++use std::io::Write;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicU32, Ordering};
++
++use crate::floor_optional::OptionalFloorGroups;
++use crate::idle_pso_prewarm::IdlePsoPrewarmer;
++use crate::liquid_glass::{self, BlurAttachmentPolicy, LiquidGlassConfig};
++use crate::tbdr_pools::{self, TbdrAllocationSpec};
++
++/// Live Liquid Glass backdrop downsample scale in permille (`250`..=`1000`).
++/// Updated dynamically from `gpu-host` thermal pressure callbacks via
++/// `rvg_set_liquid_glass_scale` -> `set_liquid_glass_scale`.
++static LIVE_GLASS_SCALE_PERMILLE: AtomicU32 = AtomicU32::new(1000);
++
++/// Compact mobile descriptor ceilings negotiated when a Vulkan 1.3 mobile GPU
++/// (e.g., PowerVR B-Series, Adreno 6xx, older Mali) exposes fewer than the
++/// desktop 393,225 / 417,217 update-after-bind descriptors.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct DescriptorBudget {
++    pub sampled_images: u32,
++    pub storage_images: u32,
++    pub samplers: u32,
++    pub per_stage_uab_resources: u32,
++    pub all_pools_uab_descriptors: u32,
++    pub compact: bool,
++}
++
++impl DescriptorBudget {
++    pub(crate) const DESKTOP_SAMPLED: u32 = 196_608;
++    pub(crate) const DESKTOP_STORAGE: u32 = 196_608;
++    pub(crate) const DESKTOP_SAMPLERS: u32 = 24_000;
++    pub(crate) const COMPACT_MIN_IMAGES: u32 = 65_536;
++    pub(crate) const COMPACT_MIN_SAMPLERS: u32 = 4_096;
++    pub(crate) const COMPACT_MIN_UAB_RESOURCES: u32 = 131_072;
++
++    /// Negotiates the largest safe descriptor array budget supported by `limits`.
++    pub(crate) fn negotiate(
++        limits: &vk::PhysicalDeviceVulkan12Properties<'_>,
++        max_color_attachments: u32,
++        has_null_descriptor: bool,
++    ) -> Self {
++        let occ = u32::from(!has_null_descriptor);
++        let sampled_images = limits
++            .max_per_stage_descriptor_update_after_bind_sampled_images
++            .min(limits.max_descriptor_set_update_after_bind_sampled_images)
++            .min(Self::DESKTOP_SAMPLED);
++        let storage_images = limits
++            .max_per_stage_descriptor_update_after_bind_storage_images
++            .min(limits.max_descriptor_set_update_after_bind_storage_images)
++            .min(Self::DESKTOP_STORAGE);
++        let samplers = limits
++            .max_per_stage_descriptor_update_after_bind_samplers
++            .min(limits.max_descriptor_set_update_after_bind_samplers)
++            .min(Self::DESKTOP_SAMPLERS);
++        let desktop_stage = 393_216 + occ + max_color_attachments;
++        let desktop_all = 417_216 + occ;
++        let compact = sampled_images < Self::DESKTOP_SAMPLED
++            || storage_images < Self::DESKTOP_STORAGE
++            || samplers < Self::DESKTOP_SAMPLERS
++            || limits.max_per_stage_update_after_bind_resources < desktop_stage
++            || limits.max_update_after_bind_descriptors_in_all_pools < desktop_all;
++        Self {
++            sampled_images,
++            storage_images,
++            samplers,
++            per_stage_uab_resources: limits
++                .max_per_stage_update_after_bind_resources
++                .min(desktop_stage),
++            all_pools_uab_descriptors: limits
++                .max_update_after_bind_descriptors_in_all_pools
++                .min(desktop_all),
++            compact,
++        }
++    }
++}
++
++/// Writes a single flushed diagnostic breadcrumb to `stderr` so probe logs on
++/// unrooted phones (without ADB) never lose the last step before a driver fault.
++pub(crate) fn probe_trace(step: &str, detail: &str) {
++    let mut err = std::io::stderr().lock();
++    let _ = writeln!(err, "reims-vgpu: probe[{step}] {detail}");
++    let _ = err.flush();
++}
++
++/// Updates the live Liquid Glass downsample scale (`250`..=`1000` permille).
++pub fn set_liquid_glass_scale(permille: u32) {
++    LIVE_GLASS_SCALE_PERMILLE.store(permille.clamp(250, 1000), Ordering::Release);
++}
++
++/// Reads the current live Liquid Glass downsample scale in permille.
++pub(crate) fn liquid_glass_scale_permille() -> u32 {
++    LIVE_GLASS_SCALE_PERMILLE.load(Ordering::Acquire)
++}
++
++/// Runtime state attached to `device::Core` wiring TBDR pools, Liquid Glass,
++/// typed dummy descriptors, scoped caching, and idle PSO pre-warming.
++pub(crate) struct MobileRuntimeState {
++    pub driver_id: vk::DriverId,
++    pub optional_groups: OptionalFloorGroups,
++    pub descriptor_budget: DescriptorBudget,
++    pub glass_config: LiquidGlassConfig,
++    pub cache_dir: Option<PathBuf>,
++}
++
++impl MobileRuntimeState {
++    pub(crate) fn new(
++        driver_id: vk::DriverId,
++        optional_groups: OptionalFloorGroups,
++        descriptor_budget: DescriptorBudget,
++    ) -> Self {
++        let glass_config = LiquidGlassConfig::from_env();
++        set_liquid_glass_scale(glass_config.scale_permille);
++        let cache_dir = std::env::var_os("IDROID_CACHE_DIR").map(PathBuf::from);
++        Self {
++            driver_id,
++            optional_groups,
++            descriptor_budget,
++            glass_config,
++            cache_dir,
++        }
++    }
++
++    pub(crate) fn tbdr_spec(
++        &self,
++        is_memoryless_or_depth: bool,
++        needs_compute_storage_write: bool,
++        overwritten_each_pass: bool,
++    ) -> TbdrAllocationSpec {
++        tbdr_pools::resolve_tbdr_allocation(
++            is_memoryless_or_depth,
++            needs_compute_storage_write,
++            overwritten_each_pass,
++            self.driver_id,
++        )
++    }
++
++    pub(crate) fn blur_policy(&self, is_intermediate_blur: bool) -> BlurAttachmentPolicy {
++        liquid_glass::blur_attachment_policy(
++            is_intermediate_blur,
++            self.glass_config.transient_tile_attachments,
++            self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
++        )
++    }
++
++    pub(crate) fn scale_glass_extent(&self, width: u32, height: u32) -> (u32, u32) {
++        let live = liquid_glass_scale_permille();
++        tbdr_pools::scale_liquid_glass_extent(width, height, live)
++    }
++
++    pub(crate) fn prewarmer(&self) -> Option<IdlePsoPrewarmer> {
++        self.cache_dir.as_ref().map(IdlePsoPrewarmer::new)
++    }
++}

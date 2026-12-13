@@ -12,10 +12,10 @@
 namespace idroid::stat_cache {
 namespace {
 
-constexpr size_t kSlots = 4096;      // power of two
-constexpr size_t kNegSlots = 1024;   // power of two
-constexpr size_t kPathSlots = 2048;  // power of two
-constexpr size_t kSigSlots = 128;    // power of two
+constexpr size_t kSlots = 8192;      // power of two
+constexpr size_t kNegSlots = 2048;   // power of two
+constexpr size_t kPathSlots = 4096;  // power of two
+constexpr size_t kSigSlots = 256;    // power of two
 constexpr size_t kBloomWords = 64;   // 64 * 64 = 4096 bits
 constexpr size_t kMaxKeyLen = 384;
 
@@ -52,13 +52,27 @@ struct SigSlot {
   SharedCodeSig sig;
 };
 
-// Fixed-size cross-process shared metadata arena (zero heap pointers, -fno-exceptions -fno-rtti).
-struct SharedArena {
+constexpr size_t kStatShards = 16;
+constexpr size_t kStatPerShard = kSlots / kStatShards;        // 256 (power of two)
+constexpr size_t kPathShards = 8;
+constexpr size_t kPathPerShard = kPathSlots / kPathShards;    // 256 (power of two)
+
+struct alignas(64) PaddedLock {
   shm::Lock lock;
-  std::atomic<uint64_t> bundle_gen{1};
+};
+
+// Fixed-size cross-process shared metadata arena (zero heap pointers, -fno-exceptions -fno-rtti).
+// Locks are cache-line-aligned and sharded per table/partition so 100+ iOS processes do not
+// serialize on one global lock during stat/path/codesig bursts.
+struct SharedArena {
+  PaddedLock stat_locks[kStatShards];
+  PaddedLock path_locks[kPathShards];
+  PaddedLock neg_lock;
+  PaddedLock sig_lock;
+  alignas(64) std::atomic<uint64_t> bundle_gen{1};
   Slot slots[kSlots];
   NegSlot neg_slots[kNegSlots];
-  uint64_t neg_bloom[kBloomWords];
+  std::atomic<uint64_t> neg_bloom[kBloomWords];
   PathSlot path_slots[kPathSlots];
   SigSlot sig_slots[kSigSlots];
 };
@@ -115,7 +129,8 @@ bool is_immutable_system_library(const char* host_path) {
   if (!is_cacheable_immutable_path(host_path)) return false;
   const size_t rl = path::root_len();
   const char* rel = host_path + rl;
-  return strncmp(rel, "/System/Library/", 16) == 0;
+  return strncmp(rel, "/System/Library/", 16) == 0 ||
+         strncmp(rel, "/Applications/", 14) == 0;
 }
 
 bool bloom_may_contain(const uint64_t* bloom, uint64_t h) {
@@ -125,11 +140,25 @@ bool bloom_may_contain(const uint64_t* bloom, uint64_t h) {
          ((bloom[b2 >> 6] & (1ull << (b2 & 63u))) != 0);
 }
 
+bool bloom_may_contain_atomic(const std::atomic<uint64_t>* bloom, uint64_t h) {
+  const uint32_t b1 = static_cast<uint32_t>(h & 4095u);
+  const uint32_t b2 = static_cast<uint32_t>((h >> 16) & 4095u);
+  return ((bloom[b1 >> 6].load(std::memory_order_acquire) & (1ull << (b1 & 63u))) != 0) &&
+         ((bloom[b2 >> 6].load(std::memory_order_acquire) & (1ull << (b2 & 63u))) != 0);
+}
+
 void bloom_set(uint64_t* bloom, uint64_t h) {
   const uint32_t b1 = static_cast<uint32_t>(h & 4095u);
   const uint32_t b2 = static_cast<uint32_t>((h >> 16) & 4095u);
   bloom[b1 >> 6] |= (1ull << (b1 & 63u));
   bloom[b2 >> 6] |= (1ull << (b2 & 63u));
+}
+
+void bloom_set_atomic(std::atomic<uint64_t>* bloom, uint64_t h) {
+  const uint32_t b1 = static_cast<uint32_t>(h & 4095u);
+  const uint32_t b2 = static_cast<uint32_t>((h >> 16) & 4095u);
+  bloom[b1 >> 6].fetch_or(1ull << (b1 & 63u), std::memory_order_release);
+  bloom[b2 >> 6].fetch_or(1ull << (b2 & 63u), std::memory_order_release);
 }
 
 bool cacheable_kind(const char* host_path, bool* is_bundle) {
@@ -216,10 +245,12 @@ bool lookup(const char* host_path, bool follow, darwin::stat64_* out) {
   const uint64_t want_gen = is_bundle ? current_bundle_gen() : 0ull;
 
   if (g_shared) {
-    const size_t idx = static_cast<size_t>(h & (kSlots - 1));
-    shm::Hold hold(g_shared->lock);
+    const size_t shard = static_cast<size_t>((h >> 12) & (kStatShards - 1));
+    const size_t base = shard * kStatPerShard;
+    const size_t idx = static_cast<size_t>(h & (kStatPerShard - 1));
+    shm::Hold hold(g_shared->stat_locks[shard].lock);
     for (size_t probe = 0; probe < 4; ++probe) {
-      const Slot& sl = g_shared->slots[(idx + probe) & (kSlots - 1)];
+      const Slot& sl = g_shared->slots[base + ((idx + probe) & (kStatPerShard - 1))];
       if (!sl.used) break;
       if (sl.hash == h && sl.follow == follow && sl.gen == want_gen &&
           strcmp(sl.key, host_path) == 0) {
@@ -256,11 +287,13 @@ void store(const char* host_path, bool follow, const darwin::stat64_& st) {
   const uint64_t gen = is_bundle ? current_bundle_gen() : 0ull;
 
   if (g_shared) {
-    const size_t idx = static_cast<size_t>(h & (kSlots - 1));
-    shm::Hold hold(g_shared->lock);
-    size_t target = idx;
+    const size_t shard = static_cast<size_t>((h >> 12) & (kStatShards - 1));
+    const size_t base = shard * kStatPerShard;
+    const size_t idx = static_cast<size_t>(h & (kStatPerShard - 1));
+    shm::Hold hold(g_shared->stat_locks[shard].lock);
+    size_t target = base + idx;
     for (size_t probe = 0; probe < 4; ++probe) {
-      const size_t pos = (idx + probe) & (kSlots - 1);
+      const size_t pos = base + ((idx + probe) & (kStatPerShard - 1));
       Slot& sl = g_shared->slots[pos];
       if (!sl.used ||
           (sl.hash == h && sl.follow == follow && strcmp(sl.key, host_path) == 0) ||
@@ -306,8 +339,9 @@ bool lookup_missing(const char* host_path, bool follow) {
   const uint64_t h = fnv1a_path(host_path, follow);
 
   if (g_shared) {
-    shm::Hold hold(g_shared->lock);
-    if (!bloom_may_contain(g_shared->neg_bloom, h)) return false;
+    // Lock-free Bloom reject: bits are monotonically set-only, so 0 is a guaranteed miss.
+    if (!bloom_may_contain_atomic(g_shared->neg_bloom, h)) return false;
+    shm::Hold hold(g_shared->neg_lock.lock);
     const size_t idx = static_cast<size_t>(h & (kNegSlots - 1));
     for (size_t probe = 0; probe < 4; ++probe) {
       const NegSlot& sl = g_shared->neg_slots[(idx + probe) & (kNegSlots - 1)];
@@ -344,7 +378,7 @@ void store_missing(const char* host_path, bool follow) {
 
   if (g_shared) {
     const size_t idx = static_cast<size_t>(h & (kNegSlots - 1));
-    shm::Hold hold(g_shared->lock);
+    shm::Hold hold(g_shared->neg_lock.lock);
     size_t target = idx;
     for (size_t probe = 0; probe < 4; ++probe) {
       const size_t pos = (idx + probe) & (kNegSlots - 1);
@@ -359,7 +393,7 @@ void store_missing(const char* host_path, bool follow) {
     dst.used = true;
     dst.follow = follow;
     memcpy(dst.key, host_path, len + 1);
-    bloom_set(g_shared->neg_bloom, h);
+    bloom_set_atomic(g_shared->neg_bloom, h);
     return;
   }
 
@@ -391,12 +425,14 @@ bool lookup_resolved_path(const char* guest_in, bool follow_last, char* guest_ou
   if (len == 0 || len >= kMaxKeyLen) return false;
 
   const uint64_t h = fnv1a_path(guest_in, follow_last);
-  const size_t idx = static_cast<size_t>(h & (kPathSlots - 1));
+  const size_t shard = static_cast<size_t>((h >> 11) & (kPathShards - 1));
+  const size_t base = shard * kPathPerShard;
+  const size_t idx = static_cast<size_t>(h & (kPathPerShard - 1));
   const uint64_t bgen = g_shared->bundle_gen.load(std::memory_order_acquire);
 
-  shm::Hold hold(g_shared->lock);
+  shm::Hold hold(g_shared->path_locks[shard].lock);
   for (size_t probe = 0; probe < 4; ++probe) {
-    const PathSlot& sl = g_shared->path_slots[(idx + probe) & (kPathSlots - 1)];
+    const PathSlot& sl = g_shared->path_slots[base + ((idx + probe) & (kPathPerShard - 1))];
     if (!sl.used) break;
     if (sl.hash == h && sl.follow_last == follow_last &&
         (sl.gen == 0 || sl.gen == bgen) &&
@@ -422,13 +458,15 @@ void store_resolved_path(const char* guest_in, bool follow_last, const char* gue
   if (in_len == 0 || in_len >= kMaxKeyLen || out_len == 0 || out_len >= kMaxKeyLen) return;
 
   const uint64_t h = fnv1a_path(guest_in, follow_last);
-  const size_t idx = static_cast<size_t>(h & (kPathSlots - 1));
+  const size_t shard = static_cast<size_t>((h >> 11) & (kPathShards - 1));
+  const size_t base = shard * kPathPerShard;
+  const size_t idx = static_cast<size_t>(h & (kPathPerShard - 1));
   const uint64_t gen = is_bundle ? g_shared->bundle_gen.load(std::memory_order_acquire) : 0ull;
 
-  shm::Hold hold(g_shared->lock);
-  size_t target = idx;
+  shm::Hold hold(g_shared->path_locks[shard].lock);
+  size_t target = base + idx;
   for (size_t probe = 0; probe < 4; ++probe) {
-    const size_t pos = (idx + probe) & (kPathSlots - 1);
+    const size_t pos = base + ((idx + probe) & (kPathPerShard - 1));
     PathSlot& sl = g_shared->path_slots[pos];
     if (!sl.used ||
         (sl.hash == h && sl.follow_last == follow_last && strcmp(sl.guest_in, guest_in) == 0) ||
@@ -456,7 +494,7 @@ bool lookup_codesig(const char* guest_path, SharedCodeSig* out) {
   const size_t idx = static_cast<size_t>(h & (kSigSlots - 1));
   const uint64_t bgen = g_shared->bundle_gen.load(std::memory_order_acquire);
 
-  shm::Hold hold(g_shared->lock);
+  shm::Hold hold(g_shared->sig_lock.lock);
   for (size_t probe = 0; probe < 4; ++probe) {
     const SigSlot& sl = g_shared->sig_slots[(idx + probe) & (kSigSlots - 1)];
     if (!sl.used) break;
@@ -482,7 +520,7 @@ void store_codesig(const char* guest_path, const char* host_path, const SharedCo
   const size_t idx = static_cast<size_t>(h & (kSigSlots - 1));
   const uint64_t gen = is_bundle ? g_shared->bundle_gen.load(std::memory_order_acquire) : 0ull;
 
-  shm::Hold hold(g_shared->lock);
+  shm::Hold hold(g_shared->sig_lock.lock);
   size_t target = idx;
   for (size_t probe = 0; probe < 4; ++probe) {
     const size_t pos = (idx + probe) & (kSigSlots - 1);

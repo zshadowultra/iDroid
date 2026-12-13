@@ -189,15 +189,12 @@ public final class MainActivity extends Activity {
         btn.setContentDescription(getString(R.string.settings_title));
         btn.setScaleType(ImageButton.ScaleType.CENTER_INSIDE);
         btn.setPadding(dp(11), dp(11), dp(11), dp(11));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0xCC141715);
-        bg.setStroke(dp(1), 0x883DDC84);
-        btn.setBackground(bg);
-        btn.setElevation(dp(8));
+        btn.setBackground(LiquidGlass.orb(this, true));
+        btn.setElevation(dp(10));
         btn.setAlpha(0f);
-        btn.setScaleX(0.85f);
-        btn.setScaleY(0.85f);
+        btn.setScaleX(0.84f);
+        btn.setScaleY(0.84f);
+        SpringMotion.attachPressScale(btn);
         btn.setOnClickListener(v -> openSettings());
         return btn;
     }
@@ -210,36 +207,8 @@ public final class MainActivity extends Activity {
         if (bootSettingsBtn == null) return;
         DeviceProfile.Config cfg = DeviceProfile.load(this);
         boolean shouldShow = (!iosCurrentlyVisible && cfg.bootSettingsIcon) || cfg.pinnedCornerPill;
-        bootSettingsBtn.animate().cancel();
-        if (shouldShow) {
-            float targetAlpha = (iosCurrentlyVisible && cfg.pinnedCornerPill) ? 0.55f : 0.96f;
-            bootSettingsBtn.setVisibility(View.VISIBLE);
-            if (animate) {
-                bootSettingsBtn.animate()
-                        .alpha(targetAlpha)
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(220)
-                        .start();
-            } else {
-                bootSettingsBtn.setAlpha(targetAlpha);
-                bootSettingsBtn.setScaleX(1f);
-                bootSettingsBtn.setScaleY(1f);
-            }
-        } else {
-            if (animate && bootSettingsBtn.getVisibility() == View.VISIBLE) {
-                bootSettingsBtn.animate()
-                        .alpha(0f)
-                        .scaleX(0.85f)
-                        .scaleY(0.85f)
-                        .setDuration(250)
-                        .withEndAction(() -> bootSettingsBtn.setVisibility(View.GONE))
-                        .start();
-            } else {
-                bootSettingsBtn.setAlpha(0f);
-                bootSettingsBtn.setVisibility(View.GONE);
-            }
-        }
+        float targetAlpha = (iosCurrentlyVisible && cfg.pinnedCornerPill) ? 0.58f : 0.96f;
+        SpringMotion.springOverlayVisibility(bootSettingsBtn, shouldShow, targetAlpha, animate);
     }
 
     private int dp(float v) {
@@ -606,6 +575,7 @@ public final class MainActivity extends Activity {
         int glassPermille = Math.round(cfg.glassScale * 1000f);
         boolean adaptive = cfg.glassAdaptive && !DeviceProfile.THERMAL_OFF.equals(cfg.thermalPolicy);
         DisplayLink.configureTuning(cfg.adpfEnabled, cfg.vsyncEnabled, glassPermille, adaptive);
+        if (panel != null) panel.refreshDisplayRate();
         updateSettingsOverlay(true);
         WindowBrightness.apply(this);
         applyImmersiveMode();

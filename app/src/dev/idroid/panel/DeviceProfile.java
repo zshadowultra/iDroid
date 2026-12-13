@@ -284,20 +284,21 @@ final class DeviceProfile {
             cfg.glassAdaptive = true;
             cfg.attachmentMode = ATTACH_AUTO;
             cfg.surfaceRamMib = hw.ramTier == RamTier.HEADROOM_16GB ? 1024 : 512;
-            cfg.refreshCapHz = 120;
+            cfg.refreshCapHz = 0;  // Adaptive ProMotion (boosts to 120 Hz on motion, steps down on idle/thermal)
         } else if (hw.gpuTier == GpuTier.TIER_2_MID) {
             cfg.glassScale = hw.ramTier == RamTier.TIGHT_8GB ? 0.50f : 0.75f;
             cfg.glassAdaptive = true;
             cfg.attachmentMode = ATTACH_AUTO;
             cfg.surfaceRamMib = hw.ramTier == RamTier.TIGHT_8GB ? 512 : 1024;
-            cfg.refreshCapHz = hw.ramTier == RamTier.TIGHT_8GB ? 60 : 90;
+            cfg.refreshCapHz = 0;  // Adaptive ProMotion
         } else {
-            // Tier 1 (e.g. Arm Mali-G610 MC4, 8 GB RAM): confirmed defaults
+            // Tier 1 (e.g. Arm Mali-G610 MC4, 8 GB RAM): auto-select tile-image/ROAA/feedback-loop,
+            // 384 MiB surface RAM ceiling to prevent Android LMK/zRAM thrashing, adaptive 120 Hz on touch.
             cfg.glassScale = 0.50f;
             cfg.glassAdaptive = true;
-            cfg.attachmentMode = ATTACH_COPY;
-            cfg.surfaceRamMib = hw.ramTier == RamTier.TIGHT_8GB ? 512 : 1024;
-            cfg.refreshCapHz = 60;
+            cfg.attachmentMode = ATTACH_AUTO;
+            cfg.surfaceRamMib = hw.ramTier == RamTier.TIGHT_8GB ? 384 : 768;
+            cfg.refreshCapHz = 0;  // Adaptive ProMotion
         }
         return cfg;
     }
@@ -312,10 +313,10 @@ final class DeviceProfile {
                 cfg.gpuMode = GPU_VULKAN;
                 cfg.glassScale = 0.50f;
                 cfg.glassAdaptive = true;
-                cfg.attachmentMode = ATTACH_COPY;
+                cfg.attachmentMode = ATTACH_AUTO;
                 cfg.shaderReplace = true;
-                cfg.surfaceRamMib = 512;
-                cfg.refreshCapHz = 60;
+                cfg.surfaceRamMib = 384;
+                cfg.refreshCapHz = 0;  // Adaptive ProMotion (boosts on touch, 60 Hz idle/warm)
                 cfg.adpfEnabled = true;
                 cfg.vsyncEnabled = true;
                 cfg.afbcEnabled = true;
@@ -410,7 +411,9 @@ final class DeviceProfile {
         Config cfg = def.copy();
         cfg.preset = preset;
         if (preset == Preset.AUTO) {
-            // Auto always derives hardware-tuned performance knobs dynamically, while preserving UI/driver/cache preferences.
+            // Auto always derives hardware-tuned performance knobs dynamically, while preserving
+            // user refresh-rate preference (60 / 90 / 120 / Adaptive) and UI/driver/cache preferences.
+            cfg.refreshCapHz = sp.getInt("refresh_cap_hz", def.refreshCapHz);
             cfg.activeDriverId = sp.getString("active_driver_id", DriverManager.STOCK_ID);
             cfg.hwVideoDecode = sp.getBoolean("hw_video_decode", true);
             cfg.waitSpinUsOverride = sp.getInt("wait_spin_us_override", -1);

@@ -24,6 +24,16 @@ class Lock {
   void lock() {
     int c = 0;
     if (__builtin_expect(s_.compare_exchange_strong(c, 1, std::memory_order_acquire), 1)) return;
+    // Brief bounded spin for short table lookups before paying a futex syscall.
+    for (int spin = 0; spin < 16; ++spin) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
+      if (s_.load(std::memory_order_relaxed) == 0) {
+        c = 0;
+        if (s_.compare_exchange_weak(c, 1, std::memory_order_acquire)) return;
+      }
+    }
     if (c != 2) c = s_.exchange(2, std::memory_order_acquire);
     int waits = 0;
     while (c != 0) {

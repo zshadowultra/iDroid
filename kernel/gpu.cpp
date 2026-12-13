@@ -315,8 +315,14 @@ int take_connection(uint32_t* generation) {
 
 void give_connection(int fd, uint32_t generation, bool good) {
   std::lock_guard<std::mutex> hold(g_lock);
-  auto it = std::find(g_busy.begin(), g_busy.end(), fd);
-  if (it != g_busy.end()) g_busy.erase(it);
+  for (size_t i = 0; i < g_busy.size(); ++i) {
+    if (g_busy[i] == fd) {
+      // O(1) swap-and-pop avoids shifting active connection descriptors.
+      g_busy[i] = g_busy.back();
+      g_busy.pop_back();
+      break;
+    }
+  }
   // One of a client that has ended since, or that failed, is not used again. A failed one
   // ends the client at the host, as any of its connections' ends does.
   if (good && generation == g_generation) g_idle.push_back(fd);
@@ -341,7 +347,7 @@ void end_client() {
 // (in the arena: the process that let go of the last right may be one that is ending).
 struct GonePorts {
   shm::Lock lock;
-  uint32_t count;
+  std::atomic<uint32_t> count;
   uint64_t names[512];
 };
 GonePorts* g_gone = nullptr;
@@ -362,12 +368,13 @@ int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, u
 
 // Tells the host of the ports that went since the last call.
 void tell_gone_ports() {
-  if (!g_gone || !g_gone->count) return;
+  if (!g_gone || g_gone->count.load(std::memory_order_acquire) == 0) return;
   std::vector<uint64_t> names;
   {
     shm::Hold hold(g_gone->lock);
-    names.assign(g_gone->names, g_gone->names + g_gone->count);
-    g_gone->count = 0;
+    const uint32_t n = g_gone->count.load(std::memory_order_relaxed);
+    names.assign(g_gone->names, g_gone->names + n);
+    g_gone->count.store(0, std::memory_order_release);
   }
   if (names.empty()) return;
   int fd = dial();
@@ -742,7 +749,11 @@ int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_
 void event_port_gone(uint64_t name) {
   if (!g_gone) return;
   shm::Hold hold(g_gone->lock);
-  if (g_gone->count < sizeof g_gone->names / sizeof g_gone->names[0]) g_gone->names[g_gone->count++] = name;
+  const uint32_t n = g_gone->count.load(std::memory_order_relaxed);
+  if (n < sizeof g_gone->names / sizeof g_gone->names[0]) {
+    g_gone->names[n] = name;
+    g_gone->count.store(n + 1, std::memory_order_release);
+  }
 }
 
 namespace {

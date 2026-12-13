@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: node verify/check-system-seams.mjs
+# defect: verify/check-system-seams.mjs:20 edit: Violates the 120 Hz hardware ceiling invariant across the seam
+# exit: 1
+# digest: 7e9213337a52cb82
+FAIL  system-seams. a planted defect made the check fail at verify/check-system-seams.mjs:20: edit: Violates the 120 Hz hardware ceiling invariant across the seam (exit 1)
+Model iDroid end-to-end seams (probe -> completion -> adaptive 120 Hz present). 7 states, 10 transitions, deepest path 5.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes wires probe verdict, decoupled GPU completion wakeup, and adaptive thermal refresh pacing
+  assumes bounded to 2 rendered frames after Vulkan boot
+pass  inv:present-never-precedes-completion. 7 checked, exhaustive
+pass  inv:refused-always-has-detail. 7 checked, exhaustive
+FAIL  inv:refresh-within-120hz-cap. presented refresh rate violated 60..120 Hz envelope Steps: bootGpu("vulkan_ok"), submitAndComplete, observeAndPresent(0)
+pass  guard:bootGpu. 14 checked, exhaustive
+pass  post:bootGpu. 2 checked, exhaustive
+pass  pinned:bootGpu. 0 checked, exhaustive
+pass  guard:submitAndComplete. 7 checked, exhaustive
+pass  post:submitAndComplete. 2 checked, exhaustive
+pass  pinned:submitAndComplete. 0 checked, exhaustive
+pass  guard:observeAndPresent. 21 checked, exhaustive
+pass  post:observeAndPresent. 6 checked, exhaustive
+pass  pinned:observeAndPresent. 0 checked, exhaustive
+pass  pure. 0 checked, exhaustive
+pass  deadlock. 0 checked, exhaustive
+pass  coverage. 0 checked, exhaustive
+pass  live:system-always-reaches-settled-state. 1 checked, exhaustive

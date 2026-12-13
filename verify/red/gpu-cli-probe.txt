@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: node verify/check-gpu-cli.mjs
+# defect: app/src/dev/idroid/panel/Gpu.java:270 edit: Drops native lib dir from GPU probe environment
+# exit: 1
+# digest: 14e7e59b0770f2b0
+FAIL  gpu-cli-probe. a planted defect made the check fail at app/src/dev/idroid/panel/Gpu.java:270: edit: Drops native lib dir from GPU probe environment (exit 1)
+FAIL  source:Gpu.java passes IDROID_NATIVE_LIB_DIR in probe()
+pass  source:Gpu.java appends probe failure status line to gpu-probe.log
+pass  source:Gpu.java puts SOCKET last in start()
+pass  source:Gpu.java puts SOCKET + "-probe" last in probe()
+pass  source:Gpu.java keeps rawTail fallback in probeDetail()
+pass  source:gpu-host.cpp uses order-independent CLI parser
+pass  source:gpu-host.cpp prints explicit probe-failed diagnostic on start failure
+pass  source:gpu-host.cpp unifies SIGTERM handling in one start_signal_thread()
+Model GPU host CLI parser & probe detail recording. 21 states, 28 transitions, deepest path 5.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes bounded to at most 2 option flags before/after the positional SOCKET argument
+  assumes probe attempt failure always appends status or captures raw tail into gpu-probe.log
+pass  inv:failed-probe-always-has-recorded-detail. 21 checked, exhaustive
+pass  inv:running-requires-socket. 21 checked, exhaustive
+pass  guard:parseToken. 77 checked, exhaustive
+pass  post:parseToken. 22 checked, exhaustive
+pass  pinned:parseToken. 0 checked, exhaustive
+pass  guard:probeOutcome. 42 checked, exhaustive
+pass  post:probeOutcome. 6 checked, exhaustive
+pass  pinned:probeOutcome. 0 checked, exhaustive
+pass  pure. 0 checked, exhaustive
+pass  deadlock. 0 checked, exhaustive
+pass  coverage. 0 checked, exhaustive
+pass  live:every-parse-reaches-terminal-verdict. 9 checked, exhaustive

@@ -583,8 +583,23 @@ DeviceProfile DeviceProfile::resolve(const VulkanCapsProbe& vk, uint64_t total_r
     p.use_dummy_null_descriptors = true;
     p.use_kawase_glass_replacement = false;
     p.use_transient_blur_attachments = false;
-    p.reason = vk.probed ? "missing mandatory Vulkan 1.1+/timeline/sync2/BDA/int64 floor -> Tier 0 CPU"
-                         : "Vulkan unavailable -> Tier 0 CPU";
+    if (!vk.probed) {
+      p.reason = "Vulkan unavailable -> Tier 0 CPU";
+    } else {
+      std::string miss;
+      auto add_miss = [&](bool ok, const char* name) {
+        if (!ok) {
+          if (!miss.empty()) miss += ", ";
+          miss += name;
+        }
+      };
+      add_miss(vk.vulkan_1_1, "vulkan>=1.1");
+      add_miss(vk.timeline_semaphore, "timelineSemaphore");
+      add_miss(vk.synchronization2, "synchronization2");
+      add_miss(vk.buffer_device_address, "bufferDeviceAddress");
+      add_miss(vk.shader_int64, "shaderInt64");
+      p.reason = "missing mandatory Vulkan floor (" + miss + ") -> Tier 0 CPU";
+    }
     return p;
   }
 
@@ -621,8 +636,10 @@ DeviceProfile DeviceProfile::resolve(const VulkanCapsProbe& vk, uint64_t total_r
     p.wait_spin_us = 0;  // Zero-spin futex on Tier 1 to preserve thermal/power envelope.
     p.use_kawase_glass_replacement = true;
     p.use_transient_blur_attachments = true;
-    p.recommended_surface_ram_mib = (p.ram_tier == RamTier::kLowRam) ? 512 : 768;
-    p.recommended_upload_ring_mib = 128;
+    // 8 GB phones share RAM with Android SystemUI/SurfaceFlinger/Vulkan driver; keeping pinned
+    // surface RAM at 384 MiB and upload ring at 64 MiB prevents zRAM/LMK thrashing on boot.
+    p.recommended_surface_ram_mib = (p.ram_tier == RamTier::kLowRam) ? 384 : 768;
+    p.recommended_upload_ring_mib = (p.ram_tier == RamTier::kLowRam) ? 64 : 128;
     p.reason = "Constrained mobile Vulkan (missing nullDescriptor/logicOp/dualSrcBlend or <=4 cores) -> Tier 1";
   } else if (is_adreno_740 || !vk.attachment_feedback_loop_layout || is_xclipse) {
     p.gpu_tier = GpuTier::kTier2MidHighOrTurnip;
@@ -632,8 +649,8 @@ DeviceProfile DeviceProfile::resolve(const VulkanCapsProbe& vk, uint64_t total_r
     p.wait_spin_us = 25;  // Bounded 25 us spin-before-futex on Tier 2.
     p.use_kawase_glass_replacement = false;
     p.use_transient_blur_attachments = true;
-    p.recommended_surface_ram_mib = (p.ram_tier == RamTier::kLowRam) ? 512 : 1024;
-    p.recommended_upload_ring_mib = is_xclipse ? 256 : 128;
+    p.recommended_surface_ram_mib = (p.ram_tier == RamTier::kLowRam) ? 384 : 1024;
+    p.recommended_upload_ring_mib = is_xclipse ? 256 : ((p.ram_tier == RamTier::kLowRam) ? 64 : 128);
     p.reason = is_adreno_740 ? "Adreno 740 (prefer bundled Mesa Turnip) -> Tier 2"
                              : "Mid-high mobile Vulkan without feedback-loop layout -> Tier 2";
   } else {
@@ -681,6 +698,10 @@ void DeviceProfile::export_env() const {
   set_default("IDROID_CANONICAL_SAMPLERS", "1");
   set_default("IDROID_DUMMY_NULL_DESC", use_dummy_null_descriptors ? "1" : "0");
   set_default("IDROID_ROBUST_IMAGE_FALLBACK", use_robust_image_access_fallback ? "1" : "0");
+  set_default("M2V_TIERED_FLOOR", "1");
+  set_default("IDROID_ASYNC_PRESENT", "1");
+  set_default("IDROID_ASYNC_RENDER_PSO", "1");
+  set_default("IDROID_ALLOW_NON_COHERENT_IMPORT", "1");
   snprintf(buf, sizeof buf, "%u", wait_spin_us);
   set_default("IDROID_WAIT_SPIN_US", buf);
   snprintf(buf, sizeof buf, "%u", recommended_upload_ring_mib);

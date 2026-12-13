@@ -1,0 +1,47 @@
+# made by 100x verify mutate
+# command: node verify/check-completion-delivery.mjs
+# defect: gpu/host/gpu-host.cpp:1342 edit: Weakens release ordering on wakes_atomic publish
+# exit: 1
+# digest: 0a96fc2a811297d6
+FAIL  completion-delivery. a planted defect made the check fail at gpu/host/gpu-host.cpp:1342: edit: Weakens release ordering on wakes_atomic publish (exit 1)
+pass  source:per-client cache-line wake mutex & atomic
+pass  source:shared_ptr client table for safe wake outside Host::lock_
+FAIL  source:wakes_atomic published with memory_order_release
+pass  source:wait fast-path reads wakes_atomic with memory_order_acquire
+pass  source:clients woken outside Host::lock_ using shared_ptr vector
+pass  source:verbose note_posted deferred to g_trace after wakeups
+pass  source:5-stage CLOCK_MONOTONIC completion-stages histogram logged
+pass  source:ADPF report_frame runs after present_lock_ unlock
+pass  source:display_out uses fixed zero-alloc inline arrays
+pass  source:display_out invokes on_pressure_ callback outside lock_
+Model decoupled GPU completion delivery (3 buffers). 112 states, 182 transitions, deepest path 14.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes bounded to 3 sequential command buffers on one client queue
+  assumes GPU fence completes buffers in submission order and commits output writes before signaling
+  assumes strong fairness: enabled host publish, guest wake, and present steps are eventually taken
+pass  inv:no-early-completion. 112 checked, exhaustive
+pass  inv:monotonic-ordering-no-reorder. 112 checked, exhaustive
+pass  inv:release-acquire-memory-visibility. 112 checked, exhaustive
+pass  guard:submit. 112 checked, exhaustive
+pass  post:submit. 21 checked, exhaustive
+pass  pinned:submit. 0 checked, exhaustive
+pass  guard:gpuFenceDone. 112 checked, exhaustive
+pass  post:gpuFenceDone. 42 checked, exhaustive
+pass  pinned:gpuFenceDone. 0 checked, exhaustive
+pass  guard:hostPublishAndWake. 112 checked, exhaustive
+pass  post:hostPublishAndWake. 21 checked, exhaustive
+pass  pinned:hostPublishAndWake. 0 checked, exhaustive
+pass  guard:guestObserve. 112 checked, exhaustive
+pass  post:guestObserve. 21 checked, exhaustive
+pass  pinned:guestObserve. 0 checked, exhaustive
+pass  guard:presentFrame. 112 checked, exhaustive
+pass  post:presentFrame. 21 checked, exhaustive
+pass  pinned:presentFrame. 0 checked, exhaustive
+pass  guard:detachClient. 112 checked, exhaustive
+pass  post:detachClient. 56 checked, exhaustive
+pass  pinned:detachClient. 0 checked, exhaustive
+pass  pure. 0 checked, exhaustive
+pass  deadlock. 0 checked, exhaustive
+pass  coverage. 0 checked, exhaustive
+pass  live:gpu-done-eventually-observed-or-closed. 36 checked, exhaustive
+pass  live:no-lost-wakeup-before-settlement. 55 checked, exhaustive

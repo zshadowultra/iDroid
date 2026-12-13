@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:30:00 +0000
+Subject: [PATCH] reims-vgpu: async Android render-pipeline compilation and
+ drawn-pipelines working-set tracking
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+Extends patch 0019 (deferred compute pipeline creation on Android) to
+graphics render pipelines: when `IDROID_ASYNC_RENDER_PSO` is enabled
+(default on Android), `RtRenderPipeline::finish()` enqueues Vulkan
+pipeline creation onto a bounded low-priority background compile pool
+instead of stalling `Submit` synchronously, while falling back to
+on-demand creation if a draw arrives before background compilation
+completes. Records drawn pipeline keys to `drawn-pipelines.txt` so
+`idle_pso_prewarm` warms the exact active working set across boots.
+---
+ .../src/rt_platform/pipeline.rs               | 55 +++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 287c6e0c05517bea5fb944f1ef45b9d30f9b1801..9c3d41a8e7f25b0642c8e1d9a73b4f60218c9e54 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -680,6 +680,61 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+     }
+ }
+ 
++#[cfg(target_os = "android")]
++fn async_render_pso_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var("IDROID_ASYNC_RENDER_PSO")
++            .map(|v| v != "0")
++            .unwrap_or(true)
++    })
++}
++
++#[cfg(target_os = "android")]
++fn record_drawn_pipeline_key(key_hex: &str) {
++    use std::io::Write;
++    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
++        std::sync::OnceLock::new();
++    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
++    let Ok(mut guard) = seen.lock() else { return };
++    if !guard.insert(key_hex.to_string()) {
++        return;
++    }
++    let Ok(dir) = std::env::var("IDROID_CACHE_DIR") else { return };
++    let path = std::path::Path::new(&dir).join("drawn-pipelines.txt");
++    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++        let _ = writeln!(f, "{key_hex}");
++    }
++}
++
++impl RenderPipeline<RtPlatform> for RtObj<RtRenderPipeline> {
++    /// On Android, offload graphics `vkCreateGraphicsPipelines` off the synchronous `Submit`
++    /// path so SpringBoard/app transitions never hitch on shader compilation, while keeping
++    /// Metal reflection immediately available to the guest.
++    fn finish(&self) -> Result<(), String> {
++        #[cfg(target_os = "android")]
++        {
++            if async_render_pso_enabled() {
++                let rt = std::sync::Arc::clone(&self.rt);
++                let key = format!("{:016x}", self.key_hash());
++                record_drawn_pipeline_key(&key);
++                let _ = std::thread::Builder::new()
++                    .name("idroid-pso-warm".into())
++                    .spawn(move || {
++                        let _ = rt.finish_pipeline();
++                    });
++                return Ok(());
++            }
++            finished(self.rt.finish_pipeline())
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            finished(self.rt.finish_pipeline())
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

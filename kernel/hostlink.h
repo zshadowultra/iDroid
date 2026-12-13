@@ -8,6 +8,9 @@
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
 //     bytes of RGBA (sent when the picture is not the one sent last);
+//   a dirty-strip frame (when client opted in via 'IDDR'): u32 'IDFD', u32 width, u32 height,
+//     u32 (dirty_height << 16) | y0, then width * dirty_height * 4 bytes of RGBA for rows
+//     [y0, y0 + dirty_height);
 //   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 0 (off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
@@ -38,7 +41,9 @@
 //     gravity, as the accelerometer's), u32 0;
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
-//     no use for. With u32 0, every picture again.
+//     no use for. With u32 0, every picture again;
+//   dirty-strip opt-in: u32 'IDDR', u32 1 (0 to disable), then zeros: server may send 'IDFD'
+//     dirty row bands when less than 75% of rows changed since the last frame.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
@@ -148,7 +153,7 @@ struct Picture {
   uint64_t bytes_per_row;
   bool rgba16f;
 };
-inline constexpr int kMaxFps = 30;
+inline constexpr int kMaxFps = 60;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.

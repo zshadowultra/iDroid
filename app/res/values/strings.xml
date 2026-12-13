@@ -288,7 +288,10 @@
     <string name="setting_shader_pack_reset">Restored %1$d bundled core SPIR-V shaders</string>
 
     <string name="settings_display_header">Display, Video &amp; Frame Pacing</string>
-    <string name="setting_refresh_cap">Refresh Rate Cap</string>
+    <string name="setting_refresh_cap">Refresh Rate</string>
+    <string name="setting_refresh_desc_adaptive">Adaptive ProMotion: boosts up to 120 Hz during touch &amp; motion, steps down to 60 Hz when idle or warm.</string>
+    <string name="setting_refresh_desc_fixed">Locked up to %1$d Hz cap (respects display hardware &amp; battery saver).</string>
+    <string name="setting_refresh_adaptive">Adaptive</string>
     <string name="setting_vsync">Hardware VSync (AChoreographer)</string>
     <string name="setting_vsync_desc">Drive iOS CADisplayLink from hardware display VSync timestamps.</string>
     <string name="setting_adpf">ADPF Performance Hints</string>
@@ -333,6 +336,8 @@
     <string name="setting_launch_caches_cleared">Cleared %1$s of launch &amp; Mach-O patch caches</string>
 
     <string name="settings_diag_header">Diagnostics, Calibration &amp; Logs</string>
+    <string name="gpu_full_log_label">Full GPU probe log (files/gpu-probe.log):</string>
+    <string name="gpu_retry">Retry GPU Probe</string>
     <string name="setting_log_viewer">View %1$s</string>
     <string name="setting_log_empty">No log found at files/%1$s yet.</string>
     <string name="setting_import_calibration">Import Perfetto Calibration (.json)</string>

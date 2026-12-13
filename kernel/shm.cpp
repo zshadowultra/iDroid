@@ -93,6 +93,12 @@ bool thread_alive(uint32_t tid) {
 
 void Lock::lock() {
   uint32_t tid = static_cast<uint32_t>(gettid());
+  uint32_t expected = 0;
+  if (__builtin_expect(
+          s_.compare_exchange_strong(expected, tid, std::memory_order_acquire, std::memory_order_relaxed),
+          1)) {
+    return;
+  }
   bool waited = false, looked = false;
   while (true) {
     uint32_t v = s_.load(std::memory_order_relaxed);

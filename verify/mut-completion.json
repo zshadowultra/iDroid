@@ -1,0 +1,20 @@
+[
+  {
+    "file": "gpu/host/gpu-host.cpp",
+    "find": "c->wakes_atomic.store(c->wakes, std::memory_order_release);",
+    "replace": "c->wakes_atomic.store(c->wakes, std::memory_order_relaxed);",
+    "why": "Weakens release ordering on wakes_atomic publish"
+  },
+  {
+    "file": "gpu/host/gpu-host.cpp",
+    "find": "        // Trace-only command buffer inspection runs AFTER completions are published and woken.\n        if (g_trace) {",
+    "replace": "        // Trace-only command buffer inspection runs AFTER completions are published and woken.\n        if (g_verbose) {",
+    "why": "Re-introduces heavy -v command buffer parsing on completion path"
+  },
+  {
+    "file": "gpu/host/display_out.hpp",
+    "find": "if (cb) cb(p.a, p.b, p.c, p.d);",
+    "replace": "// omitted pressure callback outside lock_",
+    "why": "Breaks pressure callback delivery outside lock_"
+  }
+]

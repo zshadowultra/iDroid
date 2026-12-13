@@ -18,4 +18,15 @@
     <color name="glass_top">#F0434A57</color>
     <color name="glass_bottom">#F51C1E27</color>
     <color name="glass_line">#77FFFFFF</color>
+
+    <!-- Liquid Glass surfaces for Settings, Profiles, and floating host overlays. -->
+    <color name="liquid_card_top">#E6242730</color>
+    <color name="liquid_card_bottom">#EE14161D</color>
+    <color name="liquid_hero_top">#EB1E2A25</color>
+    <color name="liquid_hero_bottom">#F212161B</color>
+    <color name="liquid_hero_rim_top">#6B3DDC84</color>
+    <color name="liquid_pill_top">#E0282C36</color>
+    <color name="liquid_pill_bottom">#EA191C24</color>
+    <color name="liquid_rim_top">#44FFFFFF</color>
+    <color name="liquid_rim_bottom">#14FFFFFF</color>
 </resources>

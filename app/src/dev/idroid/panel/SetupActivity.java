@@ -365,15 +365,24 @@ public final class SetupActivity extends Activity {
         item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN : AMBER);
         if (gpu != Gpu.Probe.YES && gpu != Gpu.Probe.APPS) {
             String detail = Gpu.probeDetail(this, gpu);
-            text(body, detail, 14, GREY);
-            Button copy = button(body, getString(R.string.gpu_copy), null);
+            String fullLog = Gpu.probeFullLog(this, gpu);
+            text(body, detail, 14, WHITE);
+            text(body, getString(R.string.gpu_full_log_label), 13, GREY);
+            code(fullLog);
+            LinearLayout row = new LinearLayout(this);
+            Button copy = button(row, getString(R.string.gpu_copy), null);
             copy.setOnClickListener(v -> {
                 ClipboardManager cm = getSystemService(ClipboardManager.class);
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.gpu_title), detail));
+                    cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.gpu_title), fullLog));
                     copy.setText(R.string.phantom_copied);
                 }
             });
+            button(row, getString(R.string.gpu_retry), v -> {
+                gpu = null;
+                render();
+            });
+            body.addView(row);
         }
     }
 
