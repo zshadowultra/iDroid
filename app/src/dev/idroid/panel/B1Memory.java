@@ -404,7 +404,7 @@ final class B1Memory {
         final Totals totals, startup, sustained;
         final Distribution sustainedPss, sustainedRss, sustainedFullPss, steadyFullPss;
         final long overwritten, failedCollections, interruptedCollections;
-        final int steadyExpectedSamples;
+        final int steadyExpectedSamples, steadyCoveredPeriods;
         final B1Stats.State steadyState;
         final String steadyReason;
         final boolean sustainedCompleted;
@@ -423,13 +423,29 @@ final class B1Memory {
             sustainedRss = distribution(samples, true, false, 0, Long.MAX_VALUE);
             sustainedFullPss = distribution(samples, false, true, 0, Long.MAX_VALUE);
             steadyExpectedSamples = sustainedCompleted ? (int) (STEADY_US / PERIOD_US) : 0;
+            long steadyStart = completedUs - STEADY_US;
             steadyFullPss = sustainedCompleted
-                    ? distribution(samples, false, true, completedUs - STEADY_US, completedUs)
+                    ? distribution(samples, false, true, steadyStart, completedUs)
                     : new Distribution(new long[0], 0);
+            boolean[] covered = new boolean[steadyExpectedSamples];
+            int periods = 0;
+            if (sustainedCompleted) for (Sample sample : samples) {
+                long elapsed = sample.sustainedActiveUs - steadyStart;
+                if (!sample.sustained || elapsed <= 0 || elapsed > STEADY_US
+                        || !sample.fullPss() || sample.pssKiB < 0) continue;
+                int period = (int) ((elapsed - 1) / PERIOD_US);
+                if (!covered[period]) {
+                    covered[period] = true;
+                    periods++;
+                }
+            }
+            steadyCoveredPeriods = periods;
             steadyState = !sustainedCompleted ? B1Stats.State.INCOMPLETE
-                    : steadyFullPss.count == 0 ? B1Stats.State.UNAVAILABLE : B1Stats.State.SAMPLED;
+                    : steadyFullPss.count == 0 ? B1Stats.State.UNAVAILABLE
+                    : steadyCoveredPeriods < steadyExpectedSamples ? B1Stats.State.INCOMPLETE : B1Stats.State.SAMPLED;
             steadyReason = !sustainedCompleted ? "sustained_foreground_window_incomplete"
                     : steadyFullPss.count == 0 ? "no_stable_full_group_pss_sample_in_final_window"
+                    : steadyCoveredPeriods < steadyExpectedSamples ? "sampling_periods_missing_in_final_window"
                     : "stable_full_group_pss_samples_in_final_window";
         }
     }

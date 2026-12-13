@@ -123,6 +123,9 @@ jobs:
       - name: B1-P metrics schema and fixtures
         run: sh tests/b1p/metrics/run.sh
 
+      - name: B1-P Share logs integration fixtures
+        run: sh tests/b1p/integration/run.sh
+
       - name: ikernel
         run: scripts/build.sh
       - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)

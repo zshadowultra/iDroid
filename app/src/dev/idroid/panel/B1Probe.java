@@ -25,6 +25,46 @@ import java.util.regex.Pattern;
 /** Parent evidence for one fresh Setup probe, including its driver retries. */
 final class B1Probe {
     private static final int MAX_RECORD_BYTES = 16 * 1024;
+    static final String PARENT_ENTRY = "gpu-probe-parent.log";
+
+    /** Atomic parent record, read once for both ZIP entries, independent of the child log. */
+    static Snapshot snapshot(File home) {
+        File file = new File(home, PARENT_ENTRY);
+        try (FileInputStream input = new FileInputStream(file)) {
+            byte[] bytes = new byte[MAX_RECORD_BYTES];
+            int used = 0;
+            while (used < bytes.length) {
+                int n = input.read(bytes, used, bytes.length - used);
+                if (n < 0) break;
+                used += n;
+            }
+            if (input.read() != -1) return new Snapshot(null, "parent_record_oversized");
+            String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, 0, used)).toString();
+            if (!text.startsWith("gpu-probe: attempt id=") || !text.endsWith("\n"))
+                return new Snapshot(null, "parent_record_invalid");
+            return new Snapshot(text, null);
+        } catch (java.io.FileNotFoundException ignored) {
+            return new Snapshot(null, "parent_record_missing_or_inaccessible");
+        } catch (IOException | RuntimeException ignored) {
+            return new Snapshot(null, "parent_record_read_failed");
+        }
+    }
+
+    static final class Snapshot {
+        final String text, reason;
+
+        private Snapshot(String text, String reason) {
+            this.text = text;
+            this.reason = reason;
+        }
+
+        // Keep the report on the same immutable attempt record as the archive entry.
+        String[] lines() { return text == null ? new String[0] : text.split("\n"); }
+
+        String archiveText() {
+            return text == null ? "b1p_version=1\nstate=unavailable\nreason=" + reason + '\n' : text;
+        }
+    }
     private static final Pattern REVISION = Pattern.compile("-[0-9]+-g([0-9a-f]+)(?:-dirty)?$");
     private static final Object FILE_LOCK = new Object();
     private static final int WINDOW = 32 * 1024;

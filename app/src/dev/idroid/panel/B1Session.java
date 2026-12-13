@@ -38,6 +38,11 @@ final class B1Session {
 
     static long nowUs() { return System.nanoTime() / 1000; }
 
+    static String revisionOf(String versionName) {
+        Matcher revision = versionName == null ? null : REVISION.matcher(versionName);
+        return revision != null && revision.find() ? revision.group(1) : null;
+    }
+
     static void appObserved(long atUs) { appObservedUs = atUs; }
 
     /** MainActivity and its PanelView share these observations across their UI and boot threads. */
@@ -185,7 +190,9 @@ final class B1Session {
             return null;
         }
 
-        Timeline[] capture() { return snapshots(this); }
+        Timeline capture(int slot) {
+            return sessions[slot] == null ? null : sessions[slot].snapshot(this);
+        }
     }
 
     final UUID launchId = UUID.randomUUID();
@@ -204,7 +211,7 @@ final class B1Session {
     private B1Phases.Interval lastExport;
     final long buildVersionCode;
     final String buildVersionName, buildRevision;
-    private ClockCalibration clock;
+    private volatile ClockCalibration clock;
     private final B1Stats stats = B1Stats.create(launchId);
     final B1Input input;
     private final long[] markers = new long[Marker.values().length];
@@ -227,8 +234,7 @@ final class B1Session {
         } catch (PackageManager.NameNotFoundException | RuntimeException ignored) { }
         buildVersionCode = versionCode;
         buildVersionName = versionName;
-        Matcher revision = versionName == null ? null : REVISION.matcher(versionName);
-        buildRevision = revision != null && revision.find() ? revision.group(1) : null;
+        buildRevision = revisionOf(versionName);
         java.util.Arrays.fill(markers, MISSING);
         mark(Marker.ANDROID_PROCESS_START_OBSERVED, appObservedUs);
         mark(Marker.GUEST_LAUNCH_REQUESTED, requestedUs);
@@ -474,7 +480,10 @@ final class B1Session {
         }
         phases.advance(atUs, counters);
         if (animationStartMs != MISSING) recordAnimationDuration(copy, android.os.SystemClock.uptimeMillis());
-        B1Memory.Snapshot memoryView = memory.snapshot(phases.completedUs());
+        String memoryFailure = lastMemoryFailure;
+        B1Memory.Snapshot memoryView = null;
+        try { memoryView = memory.snapshot(phases.completedUs()); }
+        catch (RuntimeException | LinkageError ignored) { memoryFailure = "memory_snapshot_failed"; }
         B1Phases.Cut exportStart = request == null ? null : request.startFor(this);
         if (exportStart != null) {
             lastExport = new B1Phases.Interval();
@@ -483,7 +492,8 @@ final class B1Session {
             lastExport.end(doneUs, phaseCounters(doneUs), "bounded_benchmark_snapshot_copied", true);
         }
         B1Phases.Snapshot phaseView = phases.snapshot(atUs, counters, lastExport, warmAttachment);
-        return new Timeline(this, markers.clone(), endReason, copy.readOnlyView(), inputResponse, memoryView, phaseView);
+        return new Timeline(this, markers.clone(), endReason, copy.readOnlyView(), inputResponse, memoryView,
+                memoryFailure, phaseView);
     }
 
     static final class ClockCalibration {
@@ -536,26 +546,36 @@ final class B1Session {
         private final long[] markers;
 
         private Timeline(B1Session session, long[] markers, String endReason, B1Stats stats,
-                         B1Input.Response inputResponse, B1Memory.Snapshot memory, B1Phases.Snapshot phases) {
+                         B1Input.Response inputResponse, B1Memory.Snapshot memory, String memoryFailure,
+                         B1Phases.Snapshot phases) {
+            this(session.launchId, markers, endReason, session.setupProbeAttemptId, session.setupProbeRefused,
+                    session.buildVersionCode, session.buildVersionName, session.buildRevision, session.clock,
+                    stats, inputResponse, memory, memoryFailure, phases, session.nativeMetrics);
+        }
+
+        Timeline(UUID launchId, long[] markers, String endReason, String probeAttemptId, boolean setupProbeRefused,
+                 long buildVersionCode, String buildVersionName, String buildRevision, ClockCalibration clock,
+                 B1Stats stats, B1Input.Response inputResponse, B1Memory.Snapshot memory, String memoryFailure,
+                 B1Phases.Snapshot phases, B1NativeMetrics nativeMetrics) {
             boolean started = markers[Marker.GUEST_CHILD_STARTED.ordinal()] != MISSING;
-            sessionId = started ? session.launchId : null;
-            launchRequestId = started ? null : session.launchId;
-            probeAttemptId = session.setupProbeAttemptId;
-            setupProbeRefused = session.setupProbeRefused;
+            sessionId = started ? launchId : null;
+            launchRequestId = started ? null : launchId;
+            this.probeAttemptId = probeAttemptId;
+            this.setupProbeRefused = setupProbeRefused;
             probeRelationship = probeAttemptId == null ? "no_matching_setup_handoff" : "setup_preflight_handoff";
             this.endReason = endReason;
-            buildVersionCode = session.buildVersionCode;
-            buildVersionName = session.buildVersionName;
-            buildRevision = session.buildRevision;
-            clock = session.clock;
+            this.buildVersionCode = buildVersionCode;
+            this.buildVersionName = buildVersionName;
+            this.buildRevision = buildRevision;
+            this.clock = clock;
             clockState = clock == null ? B1Stats.State.UNAVAILABLE : B1Stats.State.MEASURED;
             clockReason = clock == null ? "native_clock_sample_unavailable" : "jni_monotonic_bracket";
             this.stats = stats;
             this.inputResponse = inputResponse;
             this.memory = memory;
-            memoryFailure = session.lastMemoryFailure;
+            this.memoryFailure = memoryFailure;
             this.phases = phases;
-            this.nativeMetrics = started ? session.nativeMetrics : null;
+            this.nativeMetrics = started ? nativeMetrics : null;
             this.markers = markers;
         }
 

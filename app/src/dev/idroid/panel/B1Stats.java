@@ -165,6 +165,11 @@ final class B1Stats {
         return new B1Stats(bytes);
     }
 
+    boolean belongsTo(UUID sessionId) {
+        return bytes.getLong(16) == sessionId.getMostSignificantBits()
+                && bytes.getLong(24) == sessionId.getLeastSignificantBits();
+    }
+
     State snapshotState() { return STATES[bytes.getInt(32)]; }
     void snapshotState(State state) { bytes.putInt(32, state.ordinal()); }
     ByteBuffer view() { return bytes.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN); }

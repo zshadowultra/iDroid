@@ -19,6 +19,9 @@ import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import static dev.idroid.panel.B1Probe.PARENT_ENTRY;
+import static dev.idroid.panel.B1Report.ENTRY;
+
 /**
  * The logs, for a problem's report: one ZIP archive, shared with what the user picks (the
  * settings' "share the logs", SettingsActivity), through LogProvider. In it: this device and
@@ -39,9 +42,19 @@ final class LogShare {
 
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
     static File collect(Context c, B1Session.ShareRequest benchmark) throws IOException {
-        String performance;
-        try { performance = B1Report.format(benchmark.capture()); }
-        catch (RuntimeException ignored) { performance = "b1p_version=1\nstate=unavailable\nreason=benchmark_snapshot_failed\n"; }
+        long versionCode = -1;
+        String versionName = null;
+        try {
+            android.content.pm.PackageInfo info = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
+            versionCode = android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+            versionName = info.versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException ignored) { }
+        B1Report.Identity identity = new B1Report.Identity(versionCode, versionName, B1Session.revisionOf(versionName),
+                android.os.Build.MANUFACTURER, android.os.Build.MODEL, android.os.Build.DEVICE,
+                android.os.Build.VERSION.SDK_INT);
+        File home = Kernel.home(c);
+        B1Probe.Snapshot probe = B1Probe.snapshot(home);
+        String performance = B1Report.capture(identity, probe, benchmark);
         File dir = LogProvider.dir(c);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
         File[] old = dir.listFiles();
@@ -49,16 +62,26 @@ final class LogShare {
 
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
         File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
-        File home = Kernel.home(c);
+        writeArchive(zip, home, "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home),
+                performance, probe, LogShare::logcat);
+        return zip;
+    }
+
+    interface LogcatWriter {
+        void write(ZipOutputStream out) throws IOException;
+    }
+
+    static void writeArchive(File zip, File home, String device, String report, B1Probe.Snapshot probe,
+                             LogcatWriter logcat) throws IOException {
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
-            text(out, "b1-performance.txt", performance);
-            text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home));
+            text(out, PARENT_ENTRY, probe.archiveText());
+            text(out, ENTRY, report);
+            text(out, "device.txt", device);
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
-            logcat(out);
+            logcat.write(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         }
-        return zip;
     }
 
     static void shareSummary(Activity a, String text) {
