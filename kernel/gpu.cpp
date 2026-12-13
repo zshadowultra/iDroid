@@ -19,6 +19,7 @@
 #include <mutex>
 #include <new>
 
+#include "diagnostics/b1p_shared.h"
 #include "gpu_link.h"
 #include "gpu_ring.h"
 #include "iosurface.h"
@@ -238,6 +239,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
+  b1p::add(b1p::gpu_bridge_requests);
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
   std::vector<uint8_t> large_buf;
@@ -798,9 +800,11 @@ void event_signal(uint64_t name, uint64_t value) {
   }
 }
 
-bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, bool sampled) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
+  const int32_t result = sampled ? display_call(gpulink::kPresent, {surface, since_ns, period_ns, 1}, &out)
+                                 : display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out);
+  const bool shown = result == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }

@@ -214,6 +214,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean ticking;           // main thread: a frame callback is pending
     private final Choreographer.FrameCallback tick = nanos -> {
         ticking = false;
+        noteAnimationTick();
         draw();
         keepMoving();
     };
@@ -565,6 +566,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     try { c = holder.lockCanvas(); } catch (RuntimeException ignored2) { return; }
                 }
                 if (c == null) return;
+                boolean animationFrame = false;
                 try {
                     c.drawColor(Color.BLACK);
                     c.save();
@@ -574,6 +576,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     else if (watch) c.clipPath(outline); else c.clipRect(screen);
                     long now = SystemClock.uptimeMillis();
                     float shown = iosShown(now);
+                    final boolean animationActive = observeAnimation(now);
                     if (failed) {
                         // The boot ended and the Home Screen never came: the reason is the screen,
                         // whatever the link still sends from a panel that answers but went nowhere.
@@ -583,11 +586,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         // the GPU's layer is over it and fades in instead (placeLayer), the animation
                         // whole under it.
                         if (frame != null && panelOn && shown > 0) c.drawBitmap(frame, null, screen, bitmapPaint);
-                        if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
+                        if (splashStart != 0) {
+                            drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
+                            animationFrame = animationActive;
+                            if (animationFrame) activityStart.animationEvent(B1Stats.Id.ANIMATION_FRAMES_PRODUCED,
+                                    B1Stats.Reason.ANDROID_BOOT_ANIMATION_ONLY, 1);
+                        }
                     }
                     c.restore();
                 } finally {
-                    try { holder.unlockCanvasAndPost(c); } catch (RuntimeException ignored) { }
+                    boolean posted = false;
+                    try {
+                        holder.unlockCanvasAndPost(c);
+                        posted = true;
+                    } catch (RuntimeException ignored) { }
+                    if (animationFrame) activityStart.animationEvent(
+                            posted ? B1Stats.Id.ANIMATION_FRAMES_SUBMITTED : B1Stats.Id.ANIMATION_FRAMES_DROPPED_EXPLICIT,
+                            posted ? B1Stats.Reason.CANVAS_POST_ONLY : B1Stats.Reason.CANVAS_POST_FAILED, 1);
                 }
                 alpha = shown(SystemClock.uptimeMillis());
             }
@@ -736,6 +751,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (size == 0 || size == laidOutSize || watch) return;
         if (getWidth() <= 0 || getHeight() <= 0) return;
         layoutScreen(getWidth(), getHeight());
+    }
+
+    private void noteAnimationTick() {
+        synchronized (lock) {
+            if (observeAnimation(SystemClock.uptimeMillis()))
+                activityStart.animationEvent(B1Stats.Id.ANIMATION_TICKS, B1Stats.Reason.ANDROID_BOOT_ANIMATION_ONLY, 1);
+        }
+    }
+
+    /** Observes motion rather than the static hold before the guest is ready. Holds lock. */
+    private boolean observeAnimation(long now) {
+        long until = 0;
+        if (surfaceReady && !failed && splashStart != 0) {
+            until = splashFade != 0 ? splashFade + SPLASH_FADE_MS
+                    : splashStart + (long) (BootAnimation.INTRO * 1000);
+        }
+        return activityStart.animationWindow(until, now);
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -924,6 +956,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
+            activityStart.animationRefresh(Math.round(now.getRefreshRate() * 1000));
             boolean oneSize = true;
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth()

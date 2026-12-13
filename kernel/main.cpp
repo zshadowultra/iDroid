@@ -91,6 +91,7 @@ int main(int argc, char** argv) {
     sigaction(SIGSYS, &sa, nullptr);
   }
   b1p_attach_from_env(vm::kGuestLo, vm::kGuestHi);
+  b1p::init_swap_frames();
   const uint64_t runtime_begin = b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time;
   b1p::observe(b1p::native_launcher_enter, launcher_enter);
   b1p::observe(b1p::native_runtime_init_begin, runtime_begin);

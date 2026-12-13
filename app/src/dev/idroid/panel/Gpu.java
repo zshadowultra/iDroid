@@ -97,7 +97,7 @@ final class Gpu {
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, B1NativeMetrics metrics) {
+    static List<String> start(Context c, File home, PhoneDisplay display, B1Session session) {
         DeviceProfile.Config cfg = DeviceProfile.load(c);
         if (DeviceProfile.GPU_CPU.equals(cfg.gpuMode)) {
             Log.i(TAG, "GPU disabled by profile (CPU Safe Mode)");
@@ -187,7 +187,8 @@ final class Gpu {
                         Collections.addAll(cmd, "--vulkan-driver", roundDriver.soPath);
                     }
                     long from = log.length();
-                    metrics.exportEnvironment(gpuEnv);
+                    session.gpuRuntimeAttempt();
+                    session.nativeMetrics.exportEnvironment(gpuEnv);
                     Process p = launch(cmd, dir, log, small, gpuEnv);
                     // It listens once it has its device: a moment where there is one.
                     if (listens(p, log, from, SOCKET)) {

@@ -1028,7 +1028,7 @@ class Host {
           FgActivityGuard fg_guard;
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0);
+                              rq.scalars_in > 2 ? rq.in[2] : 0, rq.scalars_in > 3 && rq.in[3] == 1);
           break;
         }
         case gpulink::kSurfaceRam:
@@ -2299,6 +2299,7 @@ class Host {
           if (g_trace)
             say("pub %s: producer %llu flags %llu rung %d at %.2f, write took %.2f", c.name.c_str(),
                 (unsigned long long)in[1], (unsigned long long)in[2], rings, before, trace_now_ms() - before);
+          if (kept) b1p::gpu_queue_published();
           out[1] = kept ? 1 : 0;
         }
         out[0] = count;
@@ -2596,12 +2597,18 @@ class Host {
 
   bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer) {
     const uint64_t data = q.create.complete_data_size;
-    if (!data || producer - q.last_producer > data) return false;  // (overrun: nothing to read whole)
+    if (!data || producer - q.last_producer > data) {
+      b1p::gpu_completion_gap();
+      return false;
+    }
     bool moved = false;
     for (uint64_t at = q.last_producer; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
-      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) break;
+      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) {
+        b1p::gpu_completion_gap();
+        break;
+      }
       if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
@@ -2619,8 +2626,11 @@ class Host {
         RgfxCbComplete done;
         if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+          if (words[1] <= producer - at)
+            b1p::gpu_completion(true, done.status == RGFX_CB_OK, done.gpu_start_ns, done.gpu_end_ns);
+          else b1p::gpu_completion_gap();
           note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
-        }
+        } else b1p::gpu_completion(false, false, 0, 0);
         if (g_verbose && words[1] >= sizeof done) {
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
           if (g_trace) {
@@ -3465,7 +3475,7 @@ class Host {
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
   // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
   // took from there to the window's picture to the frame hint (frame_hint.hpp).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, bool sample) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -3475,7 +3485,10 @@ class Host {
     const auto p_start = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
+    using Stage = b1p::FrameStage;
+    const uint64_t post_begin = sample ? b1p::monotonic_us() : b1p::missing_time;
     const uint64_t seqno = post_present(surface);
+    const uint64_t post_end = sample ? b1p::monotonic_us() : b1p::missing_time;
     auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
     const auto p_cpu_end = std::chrono::steady_clock::now();
@@ -3488,6 +3501,7 @@ class Host {
           (unsigned long long)presents_not_drawn_.load());
     copies_.erase(pending);
     const auto p_gpu_end = std::chrono::steady_clock::now();
+    const uint64_t ack_end = sample && drawn ? b1p::monotonic_us() : b1p::missing_time;
     const int64_t cpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_cpu_end - p_start).count();
     const int64_t gpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_gpu_end - p_cpu_end).count();
     const int64_t target_ns = display_out_->vsync_period_ns() > 0 ? display_out_->vsync_period_ns() : 16666666ll;
@@ -3496,6 +3510,12 @@ class Host {
     if (cpu_ns + gpu_ns > target_ns * 2)
       g_gpu_adpf.notify_spike(cpu_ns > target_ns, gpu_ns > target_ns);
     hold.unlock();
+    b1p::display_frame_expected(Stage::gpu_control_post, sample);
+    b1p::display_frame_expected(Stage::gpu_copy_ack, sample);
+    if (sample) {
+      b1p::display_frame_span(Stage::gpu_control_post, post_begin, post_end);
+      b1p::display_frame_span(Stage::gpu_copy_ack, post_end, ack_end);
+    }
     if (drawn && since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -3900,6 +3920,7 @@ int main(int argc, char** argv) {
   say("starting pid=%ld", (long)getpid());
   exit_on_sigterm();
   b1p_attach_from_env(0, 0);
+  b1p::init_display_frames();
   int arg = 1;
   const char* relay = nullptr;
   const char* shaders_dir = nullptr;
@@ -4120,6 +4141,7 @@ int main(int argc, char** argv) {
         else host.dump();
       }
   }).detach();
+  if (!g_probe_bench) b1p::gpu_host_ready();
   say("ready");
   say("listening on %s", path);
   if (g_prewarm_pso && cache_dir && cache_dir[0]) {

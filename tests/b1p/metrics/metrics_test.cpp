@@ -10,7 +10,7 @@ int main() {
   using namespace b1p;
   static Snapshot snapshot{};
   snapshot.header = header_for(0x0102030405060708, 0x1112131415161718);
-  auto& metric = snapshot.metrics[frame_bridge];
+  auto& metric = snapshot.metrics[frame_gpu_present_rpc_us];
   assert(!metric.percentile(50).available);
   metric.record_duration(0);
   auto single = metric.percentile(95);

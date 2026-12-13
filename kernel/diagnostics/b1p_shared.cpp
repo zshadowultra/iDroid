@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "b1p_shared.h"
+#include "b1p_frame.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -21,6 +22,8 @@ struct Shared {
   uint64_t sequences[metric_slots];
   uint64_t inventory_sequence;
   ProcessIdentity processes[process_slots];
+  uint64_t swap_sequence;
+  SwapRecords<correlation_capacity> swaps;
 };
 
 // One backing allocation plus one metrics copy and one inventory copy per reader.
@@ -218,6 +221,18 @@ int b1p_create(const char* path, uint64_t msb, uint64_t lsb) {
                       icons_cache_metadata_negative_hit, icons_cache_metadata_miss,
                       icons_cache_metadata_bypass})
     coverage(shared->metrics[id], State::measured, Reason::icons_cache_metadata_only);
+  coverage(shared->metrics[frame_presented], State::unavailable, Reason::physical_display_unobservable);
+  coverage(shared->metrics[frame_request_to_present], State::unavailable, Reason::physical_display_unobservable);
+  coverage(shared->metrics[frame_present_interval], State::unavailable, Reason::physical_display_unobservable);
+  coverage(shared->metrics[frame_buffer_wait], State::unavailable, Reason::separate_frame_identities);
+  for (MetricId id : {frame_guest_request, frame_guest_scene_update, frame_guest_render})
+    coverage(shared->metrics[id], State::unavailable, Reason::guest_render_unobservable);
+  for (MetricId id : {gpu_hardware_submit_attempts, gpu_hardware_submit_success, gpu_hardware_submit_failures,
+                      gpu_hardware_submit_cpu_us, gpu_hardware_submit_to_completion_us})
+    coverage(shared->metrics[id], State::unavailable, Reason::vulkan_submission_unobservable);
+  coverage(shared->metrics[gpu_completion_delivery], State::unavailable, Reason::separate_frame_identities);
+  for (MetricId id : {gpu_hardware_completions, gpu_command_duration})
+    coverage(shared->metrics[id], State::incomplete, Reason::gpu_timestamp_subset);
   std::atomic_ref<uint32_t>(shared->header.magic_value).store(magic, std::memory_order_release);
   munmap(shared, sizeof(Shared));
   return 1;
@@ -295,6 +310,163 @@ int b1p_read_inventory(const char* path, uint64_t msb, uint64_t lsb, void* dst, 
 namespace b1p {
 
 bool enabled() { return attached != nullptr; }
+
+namespace {
+struct FrameMetric {
+  MetricId id;
+  Reason reason;
+};
+
+constexpr FrameMetric display_metrics[] = {
+    {frame_gpu_control_post_cpu_us, Reason::control_ring_post_only},
+    {frame_gpu_copy_ack_wait_us, Reason::source_copy_ack_only},
+    {frame_gpu_image_acquire_us, Reason::image_reader_only},
+    {frame_gpu_relay_send_us, Reason::relay_socket_only},
+    {frame_panel_scan_us, Reason::panel_transport_only},
+    {frame_panel_send_us, Reason::panel_transport_only},
+};
+
+void swap_span(MetricId id, uint64_t begin, uint64_t end, Reason reason = Reason::swap_boundary_only) {
+  add(id);
+  timed(id, begin, end, State::sampled, reason);
+}
+} // namespace
+
+void init_swap_frames() {
+  declare(gpu_bridge_requests, State::measured, Reason::bridge_send_only);
+  declare(gpu_software_frames, State::measured, Reason::renderer_selection_only);
+  declare(gpu_hardware_frames, State::measured, Reason::renderer_selection_only);
+  declare(gpu_display_fallbacks, State::measured, Reason::gpu_display_route_fallback);
+  for (MetricId id : {frame_swap_begins, frame_swap_ends, frame_unmatched, frame_correlation_overflow,
+                      frame_sampled_begins, frame_outstanding})
+    declare(id, State::measured, Reason::swap_boundary_only);
+  for (MetricId id : {frame_software_swap_begin_to_end_us, frame_hardware_swap_begin_to_end_us,
+                      frame_software_swap_end_to_publish_us, frame_hardware_swap_end_to_publish_us,
+                      frame_software_cpu_composition_us, frame_hardware_cpu_composition_us,
+                      frame_gpu_present_rpc_us, frame_panel_scan_us, frame_panel_send_us})
+    declare(id, State::incomplete, Reason::no_observations);
+}
+
+void renderer_frame(bool hardware) {
+  if (!attached) return;
+  add(hardware ? gpu_hardware_frames : gpu_software_frames);
+  Metric& metric = attached->metrics[hardware ? frame_hardware_swap_begin_to_end_us
+                                            : frame_software_swap_begin_to_end_us];
+  increase(metric.eligible, 1, &metric.saturated);
+}
+
+void frame_eligible(bool hardware, bool composition, bool bridge) {
+  if (!attached) return;
+  Metric& publish = attached->metrics[hardware ? frame_hardware_swap_end_to_publish_us
+                                             : frame_software_swap_end_to_publish_us];
+  increase(publish.eligible, 1, &publish.saturated);
+  if (composition) {
+    Metric& cpu = attached->metrics[hardware ? frame_hardware_cpu_composition_us
+                                           : frame_software_cpu_composition_us];
+    increase(cpu.eligible, 1, &cpu.saturated);
+  }
+  if (bridge) {
+    Metric& rpc = attached->metrics[frame_gpu_present_rpc_us];
+    increase(rpc.eligible, 1, &rpc.saturated);
+  }
+}
+
+void gpu_display_fallback() { add(gpu_display_fallbacks); }
+
+void frame_begin(uint64_t key, uint64_t now) {
+  if (!attached) return;
+  add(frame_sampled_begins);
+  uint64_t previous;
+  if (!claim(attached->swap_sequence, previous)) {
+    add(frame_unmatched);
+    return;
+  }
+  if (attached->swaps.insert(key, now)) add(frame_outstanding);
+  else add(frame_correlation_overflow);
+  publish(attached->swap_sequence, previous);
+}
+
+void frame_publish(uint64_t key, uint64_t swap_end_us, uint64_t composition_begin_us,
+                   uint64_t composition_end_us, uint64_t bridge_begin_us, uint64_t bridge_end_us,
+                   uint64_t published_us, bool hardware, bool published) {
+  if (!attached || !key) return;
+  uint64_t previous, begin_us = missing_time;
+  if (!claim(attached->swap_sequence, previous)) {
+    add(frame_unmatched);
+    return;
+  }
+  const bool found = attached->swaps.take(key, begin_us);
+  if (found) set(frame_outstanding, value(frame_outstanding) - 1);
+  publish(attached->swap_sequence, previous);
+  if (!found || !published) add(frame_unmatched);
+  swap_span(hardware ? frame_hardware_swap_begin_to_end_us : frame_software_swap_begin_to_end_us,
+            begin_us, swap_end_us);
+  swap_span(hardware ? frame_hardware_swap_end_to_publish_us : frame_software_swap_end_to_publish_us,
+            swap_end_us, published ? published_us : missing_time);
+  if (composition_begin_us != missing_time)
+    swap_span(hardware ? frame_hardware_cpu_composition_us : frame_software_cpu_composition_us,
+              composition_begin_us, composition_end_us);
+  if (hardware && bridge_begin_us != missing_time)
+    swap_span(frame_gpu_present_rpc_us, bridge_begin_us, bridge_end_us, Reason::gpu_display_rpc_only);
+}
+
+void init_display_frames() {
+  for (size_t i = 0; i < static_cast<size_t>(FrameStage::panel_scan); ++i)
+    declare(display_metrics[i].id, State::incomplete, display_metrics[i].reason);
+}
+
+void gpu_host_ready() {
+  declare(gpu_runtime_initialized, State::measured, Reason::runtime_host_initialization);
+  add(gpu_runtime_initialized);
+  declare(gpu_queue_publications, State::measured, Reason::control_ring_post_only);
+  for (MetricId id : {gpu_completion_records, gpu_completion_errors, gpu_completion_records_lost})
+    declare(id, State::measured, Reason::command_completion_ring_only);
+}
+
+void gpu_queue_published() { add(gpu_queue_publications); }
+
+void gpu_completion_gap() { add(gpu_completion_records_lost); }
+
+void gpu_completion(bool complete_record, bool success, uint64_t start_ns, uint64_t end_ns) {
+  if (!attached) return;
+  add(gpu_completion_records);
+  if (!complete_record) {
+    gpu_completion_gap();
+    return;
+  }
+  if (!success) add(gpu_completion_errors);
+  auto& hardware = attached->metrics[gpu_hardware_completions];
+  increase(hardware.eligible, 1, &hardware.saturated);
+  auto& work = attached->metrics[gpu_command_duration];
+  increase(work.eligible, 1, &work.saturated);
+  if (!start_ns || end_ns < start_ns) return;
+  declare(gpu_hardware_completions, State::estimated, Reason::gpu_timestamp_subset);
+  add(gpu_hardware_completions);
+  increase(hardware.observed, 1, &hardware.saturated);
+  // The end field can be start plus accumulated GPU work for split commands.
+  timed(gpu_command_duration, 0, (end_ns - start_ns) / 1000, State::estimated, Reason::gpu_timestamp_subset);
+}
+
+FrameTiming display_frame_begin(FrameStage stage) {
+  const Sample result = sample(display_metrics[static_cast<size_t>(stage)].id, frame_sample_stride, monotonic_us);
+  return {result.chosen, result.start_us};
+}
+
+void display_frame_end(FrameStage stage, FrameTiming timing, bool observed) {
+  if (timing.chosen) display_frame_span(stage, timing.begin_us, observed ? monotonic_us() : missing_time);
+}
+
+void display_frame_expected(FrameStage stage, bool chosen) {
+  if (!attached) return;
+  auto& metric = attached->metrics[display_metrics[static_cast<size_t>(stage)].id];
+  increase(metric.eligible, 1, &metric.saturated);
+  if (chosen) increase(metric.counter, 1, &metric.saturated);
+}
+
+void display_frame_span(FrameStage stage, uint64_t begin_us, uint64_t end_us) {
+  const auto& metric = display_metrics[static_cast<size_t>(stage)];
+  timed(metric.id, begin_us, end_us, State::sampled, metric.reason);
+}
 
 void declare(MetricId id, State state, Reason reason) {
   if (!attached) return;
@@ -385,6 +557,12 @@ void process_gone(size_t slot, uint64_t guest_pid, bool exit_observed) {
   if (exit_observed) add(guest_exits);
   auto& shared = *attached;
   uint64_t previous;
+  if (value(frame_outstanding) && claim(shared.swap_sequence, previous)) {
+    const size_t retired = shared.swaps.retire_process(guest_pid);
+    set(frame_outstanding, value(frame_outstanding) - retired);
+    if (retired) add(frame_unmatched, retired);
+    publish(shared.swap_sequence, previous);
+  }
   if (slot >= process_slots || !claim(shared.inventory_sequence, previous)) {
     counter(shared, records_dropped);
     return;

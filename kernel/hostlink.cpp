@@ -342,7 +342,10 @@ void* serve_client(void* arg) {
     if (skip) continue;
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
+    using Stage = b1p::FrameStage;
+    const auto scan_timing = b1p::display_frame_begin(Stage::panel_scan);
     uint64_t hash = scan(&out, &w, &h);
+    b1p::display_frame_end(Stage::panel_scan, scan_timing);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;
     hdr[0] = kFrameMagic;
@@ -350,7 +353,9 @@ void* serve_client(void* arg) {
     hdr[2] = h;
     hdr[3] = seen;
     PanelService service(b1p::panel_egress_service);
+    const auto send_timing = b1p::display_frame_begin(Stage::panel_send);
     bool sent = write_all(fd, hdr, sizeof hdr, true) && write_all(fd, out.data(), out.size(), true);
+    b1p::display_frame_end(Stage::panel_send, send_timing, sent);
     service.finish(sent);
     if (!sent) break;
   }

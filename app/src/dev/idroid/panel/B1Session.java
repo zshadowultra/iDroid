@@ -19,6 +19,7 @@ final class B1Session {
     private static B1Session pending, active, completed, failedLaunch;
     private static Device setupDevice;
     private static String setupAttemptId;
+    private static boolean setupRefused;
 
     enum Marker {
         ANDROID_PROCESS_START_OBSERVED("android_process_start_observed"),
@@ -57,20 +58,38 @@ final class B1Session {
             if (session != null) session.mark(Marker.SURFACE_READY, atUs);
         }
 
-        synchronized void surfaceDestroyed() { surfaceUs = MISSING; }
+        synchronized void surfaceDestroyed() {
+            surfaceUs = MISSING;
+            if (session != null) session.animationWindow(0, android.os.SystemClock.uptimeMillis());
+        }
+
+        synchronized boolean animationWindow(long untilMs, long nowMs) {
+            return session != null && session.animationWindow(untilMs, nowMs);
+        }
+
+        synchronized void animationRefresh(int millihz) {
+            if (session != null) session.animationRefresh(millihz);
+        }
+
+        synchronized void animationEvent(B1Stats.Id id, B1Stats.Reason reason, long count) {
+            if (session != null) session.animationEvent(id, reason, count);
+        }
     }
 
     /** The completed setup probe handed off at Start, consumed once by the next matching launch. */
-    static synchronized void setupHandoff(Device device, String attemptId) {
+    static synchronized void setupHandoff(Device device, String attemptId, boolean refused) {
         setupDevice = device;
         setupAttemptId = attemptId;
+        setupRefused = refused;
     }
 
     void bindSetupProbe(Device device) {
         synchronized (B1Session.class) {
             setupProbeAttemptId = setupDevice == device ? setupAttemptId : null;
+            setupProbeRefused = setupProbeAttemptId != null && setupRefused;
             setupDevice = null;
             setupAttemptId = null;
+            setupRefused = false;
         }
     }
 
@@ -128,6 +147,8 @@ final class B1Session {
     final UUID launchId = UUID.randomUUID();
     final B1NativeMetrics nativeMetrics;
     private String setupProbeAttemptId;
+    private boolean setupProbeRefused;
+    private boolean gpuAttempted;
     final long buildVersionCode;
     final String buildVersionName, buildRevision;
     private ClockCalibration clock;
@@ -139,6 +160,8 @@ final class B1Session {
     private String endReason;
     private volatile boolean firstFrameReceived;
     private boolean homeMarkerEligible;
+    private long animationStartMs = MISSING;
+    private long animationEndMs;
 
     private B1Session(Context context, long requestedUs) {
         long versionCode = -1;
@@ -156,6 +179,7 @@ final class B1Session {
         mark(Marker.ANDROID_PROCESS_START_OBSERVED, appObservedUs);
         mark(Marker.GUEST_LAUNCH_REQUESTED, requestedUs);
         nativeMetrics = B1NativeMetrics.open(context, launchId);
+        B1Animation.initialize(stats);
     }
 
     private synchronized void mark(Marker marker, long atUs) {
@@ -185,6 +209,12 @@ final class B1Session {
         metric.coverage(B1Stats.State.ESTIMATED, B1Stats.Reason.HOME_READY_MARKER_PROXY);
     }
 
+    synchronized void gpuRuntimeAttempt() { gpuAttempted = true; }
+
+    synchronized void gpuRuntimeSelection(boolean requested, boolean hostReady) {
+        stats.recordGpuRuntimeSelection(requested, hostReady, gpuAttempted, setupProbeRefused);
+    }
+
     void calibrateClock() { clock = ClockCalibration.capture(); }
 
     synchronized void duration(B1Stats.Id id, long beginUs, long endUs) {
@@ -207,10 +237,45 @@ final class B1Session {
         metric.coverage(B1Stats.State.INCOMPLETE, B1Stats.Reason.NO_OBSERVATIONS);
     }
 
-    private synchronized void finish(String reason) { endReason = reason; }
+    private synchronized boolean animationWindow(long untilMs, long nowMs) {
+        if (endReason != null) return false;
+        boolean active = untilMs > nowMs;
+        if (animationStartMs != MISSING && (!active || nowMs >= animationEndMs)) {
+            recordAnimationDuration(stats, nowMs);
+            animationStartMs = MISSING;
+        }
+        if (active && animationStartMs == MISSING) {
+            animationStartMs = nowMs;
+            B1Animation.observeWindow(stats);
+            B1Animation.record(stats, B1Stats.Id.ANIMATION_WINDOWS, 1, B1Stats.Reason.ANDROID_BOOT_ANIMATION_ONLY);
+        }
+        if (active) animationEndMs = untilMs;
+        return active;
+    }
+
+    private void recordAnimationDuration(B1Stats into, long nowMs) {
+        long us = Math.max(0, Math.min(nowMs, animationEndMs) - animationStartMs) * 1000;
+        B1Animation.record(into, B1Stats.Id.ANIMATION_ACTIVE, us, B1Stats.Reason.ANDROID_BOOT_ANIMATION_ONLY);
+    }
+
+    private synchronized void animationRefresh(int millihz) {
+        if (endReason == null && millihz > 0) stats.metric(B1Stats.Id.ANIMATION_REFRESH_MILLIHZ)
+                .setGauge(millihz, B1Stats.Reason.ANDROID_BOOT_ANIMATION_ONLY);
+    }
+
+    private synchronized void animationEvent(B1Stats.Id id, B1Stats.Reason reason, long count) {
+        if (endReason == null && animationStartMs != MISSING) B1Animation.record(stats, id, count, reason);
+    }
+
+    private synchronized void finish(String reason) {
+        animationWindow(0, android.os.SystemClock.uptimeMillis());
+        endReason = reason;
+    }
 
     private synchronized Timeline snapshot() {
-        return new Timeline(this, markers.clone(), endReason, stats.viewCopy());
+        B1Stats copy = stats.mutableCopy();
+        if (animationStartMs != MISSING) recordAnimationDuration(copy, android.os.SystemClock.uptimeMillis());
+        return new Timeline(this, markers.clone(), endReason, copy.readOnlyView());
     }
 
     static final class ClockCalibration {
@@ -245,6 +310,7 @@ final class B1Session {
     static final class Timeline {
         final UUID sessionId, launchRequestId;
         final String probeAttemptId;
+        final boolean setupProbeRefused;
         final String probeRelationship, endReason, buildVersionName, buildRevision, clockReason;
         final B1Stats.State clockState;
         final long buildVersionCode;
@@ -262,6 +328,7 @@ final class B1Session {
             sessionId = started ? session.launchId : null;
             launchRequestId = started ? null : session.launchId;
             probeAttemptId = session.setupProbeAttemptId;
+            setupProbeRefused = session.setupProbeRefused;
             probeRelationship = probeAttemptId == null ? "no_matching_setup_handoff" : "setup_preflight_handoff";
             this.endReason = endReason;
             buildVersionCode = session.buildVersionCode;
@@ -273,6 +340,14 @@ final class B1Session {
             this.stats = stats;
             this.nativeMetrics = started ? session.nativeMetrics : null;
             this.markers = markers;
+        }
+
+        Double animationRate(B1Stats.Id stage) { return B1Animation.rate(stats, stage); }
+
+        Long animationDifference(B1Stats.Id upstream, B1Stats.Id downstream) {
+            boolean paired = upstream == B1Stats.Id.ANIMATION_FRAMES_PRODUCED
+                    && downstream == B1Stats.Id.ANIMATION_FRAMES_SUBMITTED;
+            return B1Animation.difference(stats, upstream, downstream, paired);
         }
 
         Long timestampUs(Marker marker) {

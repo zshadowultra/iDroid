@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import static dev.idroid.panel.B1Stats.Id.*;
+
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -44,10 +46,52 @@ public final class MetricsTest {
                 && stats.metric(B1Stats.Id.ICON_DECODE).percentile(50) == null, "no absent decode duration");
     }
 
+    private static void animation() {
+        B1Stats stats = B1Stats.create(ID);
+        B1Animation.initialize(stats);
+        check(B1Animation.rate(stats, ANIMATION_TICKS) == null, "no active window");
+        B1Animation.observeWindow(stats);
+        B1Stats.Reason reason = B1Stats.Reason.ANDROID_BOOT_ANIMATION_ONLY;
+        B1Animation.record(stats, ANIMATION_ACTIVE, 500_000, reason);
+        B1Animation.record(stats, ANIMATION_ACTIVE, 500_000, reason);
+        B1Animation.record(stats, ANIMATION_TICKS, 60, reason);
+        B1Animation.record(stats, ANIMATION_FRAMES_PRODUCED, 40, reason);
+        check(B1Animation.rate(stats, ANIMATION_TICKS) == 60, "tick rate");
+        check(B1Animation.rate(stats, ANIMATION_FRAMES_PRODUCED) == 40, "produced rate");
+        check(B1Animation.rate(stats, ANIMATION_FRAMES_DROPPED_EXPLICIT) == 0, "observed zero explicit drops");
+        check(B1Animation.rate(stats, ANIMATION_FRAMES_DISPLAYED) == null, "unconfirmed display rate");
+        B1Animation.record(stats, ANIMATION_FRAMES_COMPLETED, 30, B1Stats.Reason.NONE);
+        B1Animation.record(stats, ANIMATION_FRAMES_DISPLAYED, 20, B1Stats.Reason.NONE);
+        check(B1Animation.rate(stats, ANIMATION_FRAMES_COMPLETED) == 30, "completed rate");
+        check(B1Animation.rate(stats, ANIMATION_FRAMES_DISPLAYED) == 20, "verified displayed rate");
+        check(B1Animation.difference(stats, ANIMATION_FRAMES_COMPLETED, ANIMATION_FRAMES_DISPLAYED, true) == 10,
+                "verified frame difference");
+        check(B1Animation.difference(stats, ANIMATION_FRAMES_COMPLETED, ANIMATION_FRAMES_DISPLAYED, false) == null,
+                "missing frame correlation");
+    }
+
+    private static void gpuRuntimeSelection() {
+        B1Stats stats = B1Stats.create(ID);
+        stats.recordGpuRuntimeSelection(false, false, false, true);
+        check(stats.metric(GPU_RUNTIME_REQUESTED).counter() == 0, "probe refusal precedes a runtime request");
+        check(stats.metric(GPU_RUNTIME_FALLBACK_EVENTS).counter() == 1
+                && stats.metric(GPU_RUNTIME_FALLBACK_EVENTS).reason() == B1Stats.Reason.PROBE_REFUSED,
+                "software selected after probe refusal");
+        check(stats.metric(GPU_HARDWARE_SUBMIT_SUCCESS).state() == B1Stats.State.UNAVAILABLE, "unknown submits");
+        stats.recordGpuRuntimeSelection(false, false, true, false);
+        check(stats.metric(GPU_RUNTIME_REQUESTED).counter() == 1
+                && stats.metric(GPU_RUNTIME_FALLBACK_EVENTS).reason() == B1Stats.Reason.RUNTIME_INITIALIZATION_FAILED,
+                "runtime initialization failure");
+        stats.recordGpuRuntimeSelection(false, false, false, false);
+        check(stats.metric(GPU_RUNTIME_FALLBACK_EVENTS).counter() == 0, "explicit software selection");
+    }
+
     public static void main(String[] args) throws Exception {
         icons();
+        animation();
+        gpuRuntimeSelection();
         B1Stats stats = B1Stats.create(ID);
-        B1Stats.Metric metric = stats.metric(B1Stats.Id.FRAME_BRIDGE);
+        B1Stats.Metric metric = stats.metric(B1Stats.Id.FRAME_GPU_PRESENT_RPC_US);
         check(metric.percentile(50) == null && metric.percentile(95) == null, "empty");
         check(metric.state() == B1Stats.State.UNAVAILABLE && metric.reason() == B1Stats.Reason.UNINSTRUMENTED,
                 "default coverage");
@@ -84,7 +128,7 @@ public final class MetricsTest {
         check(stats.view().equals(nativeBytes), "Java/native snapshot bytes");
         B1Stats nativeStats = B1Stats.read(nativeBytes, ID);
         check(nativeStats.snapshotState() == B1Stats.State.MEASURED, "snapshot state");
-        interval(nativeStats.metric(B1Stats.Id.FRAME_BRIDGE), 95, B1Stats.OVERFLOW_START_US, Long.MAX_VALUE);
+        interval(nativeStats.metric(B1Stats.Id.FRAME_GPU_PRESENT_RPC_US), 95, B1Stats.OVERFLOW_START_US, Long.MAX_VALUE);
         try {
             B1Stats.read(nativeBytes, new UUID(0, 0));
             throw new AssertionError("stale session accepted");

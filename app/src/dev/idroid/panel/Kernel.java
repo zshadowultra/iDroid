@@ -142,7 +142,7 @@ final class Kernel {
         }
         session.stageStarted(B1Stats.Id.GPU_START);
         long gpuStartUs = B1Session.nowUs();
-        java.util.List<String> gpu = Gpu.start(c, home, display, session.nativeMetrics);
+        java.util.List<String> gpu = Gpu.start(c, home, display, session);
         session.duration(B1Stats.Id.GPU_START, gpuStartUs, B1Session.nowUs());
         session.stageStarted(B1Stats.Id.GUEST_PREP_JOIN);
         long joinStartedUs = B1Session.nowUs();
@@ -171,6 +171,7 @@ final class Kernel {
         }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
+        session.gpuRuntimeSelection(requestsGpu, !gpu.isEmpty());
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);

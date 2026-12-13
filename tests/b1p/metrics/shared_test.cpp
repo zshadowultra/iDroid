@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "diagnostics/b1p_frame.h"
 #include "diagnostics/b1p_icons.h"
 #include "diagnostics/b1p_shared.h"
 
@@ -12,6 +13,71 @@
 #include <unistd.h>
 
 using namespace b1p;
+
+static void frames_and_gpu(const char* path) {
+  init_swap_frames();
+  for (uint32_t id = 1; id <= 32; ++id) {
+    add(frame_swap_begins);
+    if (sample_swap(id)) frame_begin(swap_key(7, id), id == 1 ? 100 : 120);
+  }
+  frame_begin(swap_key(8, 1), 140);
+  // Finish overlapping swaps out of order, including an ID reused in another process.
+  frame_publish(swap_key(7, 17), 180, 200, 220, 240, 270, 280, true, true);
+  frame_publish(swap_key(8, 1), 185, missing_time, missing_time, missing_time, missing_time,
+                missing_time, false, false);
+  frame_publish(swap_key(7, 1), 190, 205, 215, missing_time, missing_time, 230, false, true);
+  frame_publish(swap_key(9, 1), 200, missing_time, missing_time, missing_time, missing_time,
+                290, false, true);
+  for (uint32_t pid = 1; pid <= correlation_capacity + 1; ++pid)
+    frame_begin(swap_key(pid, 33), 300);
+  for (int i = 0; i < 32; ++i) {
+    renderer_frame(false);
+    frame_eligible(false, false, false);
+  }
+  Snapshot snapshot{};
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
+  const auto& m = snapshot.metrics;
+  assert(m[frame_swap_begins].counter == 32);
+  assert(m[frame_sampled_begins].counter == 3 + correlation_capacity + 1);
+  assert(m[frame_hardware_swap_begin_to_end_us].count == 1);
+  assert(m[frame_hardware_swap_begin_to_end_us].total_us == 60);
+  assert(m[frame_software_swap_begin_to_end_us].total_us == 135);
+  assert(m[frame_software_swap_begin_to_end_us].eligible == 32);
+  assert(m[frame_software_swap_begin_to_end_us].dropped == 1);
+  assert(m[frame_software_swap_end_to_publish_us].eligible == 32);
+  assert(m[frame_software_swap_end_to_publish_us].count == 2);
+  assert(m[frame_software_swap_end_to_publish_us].total_us == 130);
+  assert(m[frame_software_swap_end_to_publish_us].dropped == 1);
+  assert(m[frame_hardware_swap_end_to_publish_us].total_us == 100);
+  assert(m[frame_hardware_cpu_composition_us].total_us == 20);
+  assert(m[frame_software_cpu_composition_us].total_us == 10);
+  assert(m[frame_gpu_present_rpc_us].total_us == 30);
+  assert(m[frame_presented].state == State::unavailable && m[frame_presented].count == 0);
+  assert(m[frame_unmatched].counter == 2 && m[frame_correlation_overflow].counter == 1);
+  assert(m[frame_outstanding].counter == correlation_capacity);
+  process_gone(0, 1, false);
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
+  assert(m[frame_outstanding].counter == correlation_capacity - 1 && m[frame_unmatched].counter == 3);
+  assert(m[gpu_software_frames].counter == 32 && m[gpu_hardware_frames].counter == 0);
+  assert(m[gpu_runtime_initialized].counter == 0 && m[gpu_runtime_initialized].state != State::measured);
+  assert(m[gpu_hardware_submit_success].state == State::unavailable);
+
+  gpu_host_ready();
+  gpu_queue_published();
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
+  assert(m[gpu_runtime_initialized].counter == 1 && m[gpu_queue_publications].counter == 1);
+  assert(m[gpu_completion_records].state == State::measured && m[gpu_completion_records].counter == 0);
+  assert(m[gpu_hardware_completions].state == State::incomplete && m[gpu_hardware_completions].counter == 0);
+  gpu_completion(true, false, 0, 0);
+  gpu_completion(true, true, 1000000, 1020000);
+  gpu_completion(false, false, 0, 0);
+  assert(b1p_read(path, 1, 2, &snapshot, sizeof(snapshot)) == 1);
+  assert(m[gpu_completion_records].counter == 3 && m[gpu_completion_errors].counter == 1);
+  assert(m[gpu_completion_records_lost].counter == 1);
+  assert(m[gpu_hardware_completions].counter == 1 && m[gpu_hardware_completions].eligible == 2);
+  assert(m[gpu_command_duration].total_us == 20 && m[gpu_command_duration].count == 1);
+  assert(m[gpu_hardware_submit_success].state == State::unavailable);
+}
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "gpu-attach") == 0)
@@ -134,6 +200,7 @@ int main(int argc, char** argv) {
   assert(snapshot.metrics[guest_live_observed].counter == 1);
   assert(snapshot.metrics[guest_live_peak].counter == 2);
   assert(snapshot.metrics[guest_exits].counter == 2);
+  frames_and_gpu(path);
   int fd = open(path, O_RDWR);
   assert(fd >= 0);
   uint32_t bad = 42;
