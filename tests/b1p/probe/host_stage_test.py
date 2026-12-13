@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""Check fork-owned GPU host marker placement without an Android runtime."""
+
+from pathlib import Path
+
+
+SOURCE = (Path(__file__).resolve().parents[3] / "gpu/host/gpu-host.cpp").read_text(encoding="utf-8")
+
+
+def ordered(source, *markers):
+    position = 0
+    for marker in markers:
+        index = source.find(marker, position)
+        assert index >= 0, f"missing or out-of-order marker: {marker}"
+        position = index + len(marker)
+
+
+def main():
+    helpers = SOURCE[SOURCE.index("void say("):SOURCE.index("#define VERBOSE")]
+    entry = SOURCE[SOURCE.index("int main(int argc, char** argv)"):]
+    creation = SOURCE[SOURCE.index('say("stage name=runtime_device_detection'):]
+
+    ordered(helpers, 'fprintf(stderr, "gpu-host: %s\\n", all.c_str())',
+            'fprintf(stderr, "gpu-host: %s\\n", line)', 'fflush(stderr)',
+            'say("stage name=%s phase=begin", name)', 'return StartupClock::now()',
+            'std::chrono::microseconds', 'phase=end elapsed_us=%lld result=%s')
+    ordered(entry, 'say("starting pid=%ld"', 'exit_on_sigterm()',
+            'stage_begin("driver_selection")', 'idroid::driver::init_vulkan_driver(',
+            'stage_end("driver_selection"', 'stage_begin("decoder_init")',
+            'idroid::video::probe_hardware_decoders(', 'stage_end("decoder_init"',
+            'stage_begin("device_profile_detection")', 'DeviceProfile::detect_current(',
+            'stage_end("device_profile_detection"', 'name=device_profile_detection coverage=not_exercised',
+            'stage_begin("driver_shim_load")', 'use_driver(driver)', 'stage_end("driver_shim_load"',
+            'return terminal("driver_shim_failed", 1)')
+    ordered(creation, 'coverage=unavailable reason=inside_device_create',
+            'stage_begin("device_create")', 'rvg_graphics_device_create(&config, &device_)',
+            'stage_end("device_create"', 'say("device-create status=',
+            'if (status != RVG_OK || !device_)', 'return false;')
+    ordered(entry, 'listen(listener, 64)', 'if (!host.start(',
+            'return terminal("host_start_failed", 1)', 'started.store(true)',
+            'say("ready")', 'say("listening on %s", path)', 'accept4(listener,')
+    assert SOURCE.count('say("ready")') == 1, "unexpected second readiness marker"
+    print("B1-P probe: 4 GPU host source-order checks passed (runtime confirmation pending)")
+
+
+if __name__ == "__main__":
+    main()

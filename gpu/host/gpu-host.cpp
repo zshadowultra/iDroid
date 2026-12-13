@@ -517,7 +517,27 @@ void say(const char* fmt, ...) {
     fprintf(stderr, "gpu-host: %s\n", line);
   }
   va_end(again);
+  fflush(stderr);
 }
+
+using StartupClock = std::chrono::steady_clock;
+
+StartupClock::time_point stage_begin(const char* name) {
+  say("stage name=%s phase=begin", name);
+  return StartupClock::now();
+}
+
+void stage_end(const char* name, StartupClock::time_point begin, const char* result) {
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::microseconds>(StartupClock::now() - begin);
+  say("stage name=%s phase=end elapsed_us=%lld result=%s", name, (long long)elapsed.count(), result);
+}
+
+int terminal(const char* result, int code) {
+  say("terminal result=%s exit_code=%d", result, code);
+  return code;
+}
+
 #define VERBOSE(...) \
   do { \
     if (g_verbose) say(__VA_ARGS__); \
@@ -808,10 +828,15 @@ class Host {
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
-    const auto t0 = std::chrono::steady_clock::now();
+    // The runtime's actual device detection and opening happen within this single call.
+    say("stage name=runtime_device_detection coverage=unavailable reason=inside_device_create");
+    const auto t0 = stage_begin("device_create");
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     const auto init_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::chrono::duration_cast<std::chrono::milliseconds>(StartupClock::now() - t0).count();
+    const char* create_result = status != RVG_OK ? "failed" : device_ ? "ok" : "no_device";
+    stage_end("device_create", t0, create_result);
+    say("device-create status=%u result=%s", status, create_result);
     if (status != RVG_OK || !device_) {
       say("no graphics device (status %u, %lld ms)", status, (long long)init_ms);
       return false;
@@ -867,6 +892,13 @@ class Host {
     });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
+    if (info.version == RGFX_DEVICE_INFO_VERSION && info.name_len) {
+      const int name_len = static_cast<int>(std::min<size_t>(info.name_len, sizeof info.name));
+      say("device source=runtime coverage=measured name=\"%.*s\"", name_len,
+          reinterpret_cast<const char*>(info.name));
+    } else {
+      say("device source=runtime coverage=unavailable reason=device_info_name_unavailable");
+    }
     // A context's units hold twice the device's largest buffer.
     context_units_ = rgfxContextUnitsFor(
         info.version == RGFX_DEVICE_INFO_VERSION ? info.sizes[RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH] : 0);
@@ -913,11 +945,11 @@ class Host {
     if (done.load(std::memory_order_acquire)) {
       if (releaser.joinable()) releaser.join();
       say("pipeline cache flushed cleanly");
-      _exit(0);
+      _exit(terminal("graceful_shutdown", 0));
     }
     releaser.detach();
     say("graceful shutdown timed out after %d ms; exiting", timeout_ms);
-    _exit(0);
+    _exit(terminal("graceful_shutdown_timeout", 0));
   }
 
   // One connection, to its end.
@@ -3823,14 +3855,14 @@ static void exit_on_sigterm() {
     }
     if (!started.load()) {
       fprintf(stderr, "gpu-host: SIGTERM before the host started: exiting\n");
-      _exit(0);
+      _exit(terminal("sigterm_before_start", 0));
     }
     fprintf(stderr, "gpu-host: SIGTERM: quiescing, then exiting\n");
     // Within the app's wait before it kills the host (Kernel.HOST_EXIT_MS, 3 s), so that the
     // runtime's last write of its pipeline cache, at the quiesce's end, is not cut off.
     bool clean = rvg_quiesce_for_exit(2500);
     fprintf(stderr, "gpu-host: quiesced (%s)\n", clean ? "clean" : "not clean");
-    _exit(0);
+    _exit(terminal(clean ? "sigterm_quiesced" : "sigterm_quiesce_incomplete", 0));
   }).detach();
 }
 
@@ -3864,6 +3896,7 @@ static bool use_driver(const char* dir) {
 }
 
 int main(int argc, char** argv) {
+  say("starting pid=%ld", (long)getpid());
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
@@ -3898,7 +3931,7 @@ int main(int argc, char** argv) {
       char* value = strchr(pair, '=');
       if (!value) {
         fprintf(stderr, "gpu-host: --env takes NAME=VALUE\n");
-        return 2;
+        return terminal("invalid_env_argument", 2);
       }
       *value = 0;
       setenv(pair, value + 1, 1);
@@ -3956,21 +3989,28 @@ int main(int argc, char** argv) {
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
-    return 2;
+    return terminal("invalid_arguments", 2);
   }
   if (shaders_dir && shaders_dir[0]) setenv("IDROID_SHADERS_DIR", shaders_dir, 1);
   if (cache_dir && cache_dir[0]) setenv("IDROID_SHADER_CACHE_DIR", cache_dir, 1);
   setenv("IDROID_HW_VIDEO_DECODE", hw_video_enabled ? "1" : "0", 1);
   setenv("IDROID_IDLE_PSO_PREWARM", g_prewarm_pso ? "1" : "0", 1);
 
+  const auto driver_begin = stage_begin("driver_selection");
   static idroid::driver::DriverLoadResult g_vulkan_driver =
       idroid::driver::init_vulkan_driver(vulkan_driver);
+  stage_end("driver_selection", driver_begin,
+            g_vulkan_driver.used_fallback ? "fallback" : idroid::driver::mode_name(g_vulkan_driver.mode));
   say("vulkan-driver: mode=%s name=\"%s\" fallback=%d (%s)",
       idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.driver_name.c_str(),
       g_vulkan_driver.used_fallback ? 1 : 0, g_vulkan_driver.detail.c_str());
 
+  const auto decoder_begin = stage_begin("decoder_init");
   const idroid::video::HardwareVideoCaps hw_video_caps =
       idroid::video::probe_hardware_decoders(hw_video_enabled);
+  const bool hardware_decoder = hw_video_caps.h264_hw || hw_video_caps.hevc_hw;
+  stage_end("decoder_init", decoder_begin,
+            !hw_video_caps.enabled ? "disabled" : hardware_decoder ? "hardware_available" : "cpu_fallback");
   say("hw-video: enabled=%d mediandk=%d h264=%d(%s) hevc=%d(%s) (%s)",
       hw_video_caps.enabled ? 1 : 0, hw_video_caps.mediandk_available ? 1 : 0,
       hw_video_caps.h264_hw ? 1 : 0,
@@ -3980,7 +4020,11 @@ int main(int argc, char** argv) {
       hw_video_caps.detail.c_str());
 
   if (profile_auto) {
+    // The profile combines a Vulkan probe with RAM, CPU, and storage detection.
+    const auto profile_begin = stage_begin("device_profile_detection");
     idroid::profile::DeviceProfile detected = idroid::profile::DeviceProfile::detect_current(cache_dir);
+    stage_end("device_profile_detection", profile_begin,
+              detected.vulkan.probed ? "vulkan_probed" : "vulkan_unavailable");
     detected.custom_driver_mode = idroid::driver::mode_name(g_vulkan_driver.mode);
     detected.custom_driver_name = g_vulkan_driver.driver_name;
     detected.hw_video_enabled = hw_video_caps.enabled;
@@ -3996,6 +4040,8 @@ int main(int argc, char** argv) {
       (void)detected.write_json(json_path.c_str());
     }
     say("device-profile: %s", detected.describe().c_str());
+  } else {
+    say("stage name=device_profile_detection coverage=not_exercised reason=profile_off");
   }
   if (const char* env_spin = getenv("IDROID_WAIT_SPIN_US")) {
     const long v = strtol(env_spin, nullptr, 10);
@@ -4004,14 +4050,19 @@ int main(int argc, char** argv) {
   apply_big_core_affinity();
   g_gpu_adpf.register_current_thread();
   const char* path = argv[arg];
-  if (driver && !use_driver(driver)) return 1;
+  if (driver) {
+    const auto shim_begin = stage_begin("driver_shim_load");
+    const bool loaded = use_driver(driver);
+    stage_end("driver_shim_load", shim_begin, loaded ? "ok" : "failed");
+    if (!loaded) return terminal("driver_shim_failed", 1);
+  }
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
   const size_t len = strlen(path);
   if (len == 0 || len >= sizeof addr.sun_path) {
     say("a socket name of %zu bytes", len);
-    return 2;
+    return terminal("invalid_socket_name", 2);
   }
   memcpy(addr.sun_path, path, len);
   socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len);
@@ -4023,7 +4074,7 @@ int main(int argc, char** argv) {
   if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
       listen(listener, 64) != 0) {
     say("cannot listen on %s: %s", path, strerror(errno));
-    return 1;
+    return terminal("listen_failed", 1);
   }
   g_listener_fd.store(listener, std::memory_order_release);
   // SIGUSR1 (the rings), SIGUSR2 (the threads), and SIGTERM/SIGINT (graceful pipeline-cache flush)
@@ -4050,7 +4101,10 @@ int main(int argc, char** argv) {
         thermal, trim, static_cast<double>(glass_permille) / 1000.0, hz);
   });
   if (relay && !display.start(mode_width, mode_height, relay, afbc_enabled)) relay = nullptr;
-  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) {
+    say("device source=runtime coverage=unavailable reason=host_start_failed");
+    return terminal("host_start_failed", 1);
+  }
   started.store(true);
   std::thread([dump_set] {
     for (int sig;;)
@@ -4064,6 +4118,7 @@ int main(int argc, char** argv) {
         else host.dump();
       }
   }).detach();
+  say("ready");
   say("listening on %s", path);
   if (g_prewarm_pso && cache_dir && cache_dir[0]) {
     std::thread(run_idle_pso_prewarm, std::string(cache_dir)).detach();
@@ -4071,10 +4126,10 @@ int main(int argc, char** argv) {
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
-      if (g_stopping.load(std::memory_order_acquire)) return 0;
+      if (g_stopping.load(std::memory_order_acquire)) return terminal("listener_stopped", 0);
       if (errno == EINTR) continue;
       say("accept: %s", strerror(errno));
-      return 1;
+      return terminal("accept_failed", 1);
     }
     std::thread([fd] { host.serve(fd); }).detach();
   }
