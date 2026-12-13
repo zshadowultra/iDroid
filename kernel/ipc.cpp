@@ -16,7 +16,8 @@
 #include <ctime>
 
 #include "commpage.h"
-#include "exc.h"#include "fileport.h"
+#include "exc.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "iosurface.h"
 #include "lock.h"
