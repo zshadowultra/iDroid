@@ -127,19 +127,11 @@ final class Installer {
             if (found != 0) {
                 failure = c.getString(found < 0 ? R.string.ipa_not_zip : R.string.ipa_no_payload, job.name);
             } else {
-                store.save(job, "unpacking", "");
-                if (!part.mkdir()) throw new IOException("Cannot create staging directory");
-                staging = part;
-                int found = unpack(c, uri, part, store, job);
-                if (found != 0) {
-                    failure = c.getString(found < 0 ? R.string.ipa_not_zip : R.string.ipa_no_payload, job.name);
-                } else {
-                    // 先记录等待状态再发布完整目录，避免覆盖客体刚写回的结果。
-                    store.save(job, "waiting", "");
-                    File ready = new File(inbox, job.id);
-                    if (!part.renameTo(ready)) throw new IOException("Cannot publish IPA");
-                    ShaderBaker.enqueueBundle(c, ready);
-                }
+                // 先记录等待状态再发布完整目录，避免覆盖客体刚写回的结果。
+                store.save(job, "waiting", "");
+                File ready = new File(inbox, job.id);
+                if (!part.renameTo(ready)) throw new IOException("Cannot publish IPA");
+                ShaderBaker.enqueueBundle(c, ready);
             }
         } catch (IpaSpace.Full e) {
             failure = e.needed < 0 ? c.getString(R.string.ipa_storage_full)
