@@ -56,7 +56,7 @@ Signed-off-by: Xingjian <xingjian.zhang@qq.com>
  12 files changed, 546 insertions(+), 73 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 42ce4f2c405cd22bf1cf8b20501a7b6aa8e17bfa..23ae3f369de5fc4a27f8d8ed1ea2164dd107763f 100644
+index 4ce48453202fb216e7d1dfb81a0b6a80b2cf9dc4..8961543bb5890251476abd3aa48a7495840a2c0a 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -3089,7 +3089,8 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
@@ -672,7 +672,7 @@ index be4b59dd312f6a8451472f34efd5c682877907b9..bfe926a3d5eea874494533e42bd0adda
 -891df5d7325e64761365dbb8d665ed01b541c0845c8c41cda72005ec70e04c71
 +9386e50588c93e8f6295a216722a81e0d270503f4c56689533a0b5c6a264d906
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 074052a42933be7bfbee78f1bf9d222a150f6855..57b70c4516d7605d60aa31dbd356f8df828a525d 100644
+index 0f43a230e880b51e58a09aa31ed7f0acde54d56f..5dc6062fb52282b3385d6a45d54ae0652eae86d7 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 628;

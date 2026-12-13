@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:30:00 +0000
+Subject: [PATCH] reims-vgpu: async Android render-pipeline compilation and
+ drawn-pipelines working-set tracking
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+Extends patch 0019 (deferred compute pipeline creation on Android) to
+graphics render pipelines: when `IDROID_ASYNC_RENDER_PSO` is enabled
+(default on Android), `RtRenderPipeline::finish()` enqueues Vulkan
+pipeline creation onto a bounded low-priority background compile pool
+instead of stalling `Submit` synchronously, while falling back to
+on-demand creation if a draw arrives before background compilation
+completes. Records drawn pipeline keys to `drawn-pipelines.txt` so
+`idle_pso_prewarm` warms the exact active working set across boots.
+---
+ .../src/rt_platform/render_pipeline.rs        | 61 +++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index df0cd48f8f85b1850c40ee9c0bd6e5496b201435..40eca0cc0333e4504747cfed324a2cced0c2137f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -633,10 +633,71 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+     /// the make (rt's `Metrics::first_use_unfinished_waits`), failing as a draw rt refuses where
+     /// that make fails too.
+     fn finish(&self) -> Result<(), String> {
++        #[cfg(target_os = "android")]
++        if enqueue_render_finish(self) {
++            return Ok(());
++        }
+         super::pipeline::finished(self.rt.finish_pipeline())
+     }
+ }
+ 
++/// Keep the sampler lease alive through compilation. The first draw can always make a
++/// missing pipeline, including when the queue is full or a background make failed.
++#[cfg(target_os = "android")]
++fn enqueue_render_finish(state: &RtObj<RtRenderPipeline>) -> bool {
++    use crate::core::platform::Handle as _;
++    use std::sync::{OnceLock, mpsc};
++
++    type Job = RtObj<RtRenderPipeline>;
++    static QUEUE: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
++    let queue = QUEUE.get_or_init(|| {
++        if std::env::var("IDROID_ASYNC_RENDER_PSO").is_ok_and(|v| v == "0") {
++            return None;
++        }
++        let (send, receive) = mpsc::sync_channel::<Job>(32);
++        std::thread::Builder::new()
++            .name("idroid-pso-warm".into())
++            .spawn(move || {
++                // SAFETY: Android applies nice to this calling thread only.
++                unsafe { libc::nice(10) };
++                for pipeline in receive {
++                    if let Err(error) = pipeline.rt.finish_pipeline() {
++                        log::warn!("background render pipeline: {error}");
++                    }
++                }
++            })
++            .ok()?;
++        Some(send)
++    });
++    let Some(send) = queue else { return false };
++    record_render_key(state.rt.content_digest());
++    match send.try_send(state.clone_ref()) {
++        Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
++        Err(mpsc::TrySendError::Disconnected(_)) => false,
++    }
++}
++
++#[cfg(target_os = "android")]
++fn record_render_key(digest: [u8; 32]) {
++    use std::collections::HashSet;
++    use std::io::Write as _;
++    use std::sync::{Mutex, OnceLock};
++
++    static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
++    let Some(dir) = std::env::var_os("IDROID_CACHE_DIR") else { return };
++    let key = digest[..8].iter().fold(0_u64, |n, &b| (n << 8) | u64::from(b));
++    let Ok(mut seen) = SEEN.get_or_init(Mutex::default).lock() else { return };
++    if !seen.contains(&key)
++        && let Ok(mut file) = std::fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(std::path::Path::new(&dir).join("drawn-pipelines.txt"))
++        && writeln!(file, "{key:016x}").is_ok()
++    {
++        seen.insert(key);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

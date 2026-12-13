@@ -25,10 +25,10 @@ Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
  3 files changed, 140 insertions(+), 89 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02b55455fa 100644
+index f3ff2a802a577c06d65f0603dc3fb37972c2c9da..4bf50fbd47bf9fc2f9a0d6818a3d17a547094765 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -3228,10 +3228,10 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+@@ -3219,10 +3219,10 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
      /// two-plane YCbCr format the Vulkan platform's runtime reads, a two-plane XR10 one:
      /// `crate::gpu::device::plane_facts_taken`) is unbuilt: nil ([`Unbuilt::IosurfaceTexture`]),
      /// as rt's texture over a buffer reads one plane; but over plane 0, a format rt holds as its
@@ -43,7 +43,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
      /// bytes over plane 1; each nil where rt refuses it, counted under rt's kind. Metal makes
      /// such a texture over plane 1 too, which stays unbuilt, and of the sRGB twin
      /// `RGB10A8_2P_XR10_sRGB` (551), which rt makes none of. Without facts the texture is the
-@@ -3284,12 +3284,13 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+@@ -3275,12 +3275,13 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
  }
  
  /// The range and matrix of rt's texture of `pf` over plane 0 of a two-plane surface of `facts`
@@ -62,7 +62,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
  ///
  /// `RGB10A8_2P_XR10` (550), a format with a second plane of its own
  /// (`metal2vulkan::metal::format::second_plane`), is rt's texture over both planes over a surface
-@@ -3308,24 +3309,15 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+@@ -3299,24 +3300,15 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
  /// `RGB10A8_2P_XR10_sRGB` (551), is `None`: rt holds that format raw and makes no texture of it
  /// (its `TextureFormat` gap), so it stays unbuilt.
  ///
@@ -95,7 +95,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
  ///
  /// A texture of codes reads neither the range nor the matrix (read from code: metal2vulkan's
  /// `lower::texture::planes` reads them in its conversions alone, and its texel of codes is red
-@@ -3341,13 +3333,12 @@ fn ycbcr_conversion(
+@@ -3332,13 +3324,12 @@ fn ycbcr_conversion(
      // whether Metal's answer over a surface with no matrix is on file.
      let (video, full, codes, unmatrixed) = match pf {
          P::YCBCR84202P => (*b"420v", *b"420f", false, true),
@@ -110,7 +110,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
          _ => return None,
      };
      let os_type = facts.pixel_format.to_be_bytes();
-@@ -4346,10 +4337,10 @@ mod tests {
+@@ -4337,10 +4328,10 @@ mod tests {
      /// test holds: each reads its plane's texels at the plane's offset and rows, the CPU's writes
      /// after it was made among them. Of the surface's facts, Metal's answers: a plane past 0 of a
      /// surface without planes is Metal's refusal, counted, and a plane past the last nil; a
@@ -125,7 +125,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
      /// (`RGB10A8_2P_XR10`) over plane 0 of a `'b3a8'` surface's two planes is rt's texture over
      /// both, of render-target and shader-read usage (0x5), the guest's: it answers its
      /// descriptor, and a copy out of it moves plane 0's colour words; of shader-write usage
-@@ -4567,21 +4558,42 @@ mod tests {
+@@ -4558,21 +4549,42 @@ mod tests {
          assert!(over(descriptor(20, 8, 4), lone).is_none());
          assert_eq!(counted(metal), before.0 + 1);
          assert!(over(descriptor(20, 8, 4), plane(2, 160, Some(facts))).is_none());
@@ -173,7 +173,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
          assert!(over(descriptor(20, 8, 4), plane(0, 32, None)).is_some());
  
          // RGB10A8_2P_XR10 over a 'b3a8' surface's two planes: plane 0, 8 x 4 colour words, 32
-@@ -4659,20 +4671,19 @@ mod tests {
+@@ -4650,20 +4662,19 @@ mod tests {
          assert_eq!(counted(unbuilt), before.2 + 1, "over plane 1: unbuilt");
      }
  
@@ -207,7 +207,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
      #[test]
      fn ycbcr_textures_over_a_surface_s_luma_plane_on_vulkan() {
          use metal2vulkan::metal::resource_word::TextureWord;
-@@ -4813,16 +4824,15 @@ mod tests {
+@@ -4804,16 +4815,15 @@ mod tests {
          // `v = clamp((L + kb Cb' + kr Cr' + 2048) >> 12, 0, 2048)` of the channel's `(kb, kr)` of
          // the range and matrix (metal2vulkan's `bind::ycbcr_convert`, its coefficients for those
          // used here); alpha 1.
@@ -229,7 +229,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
                  _ => (false, [(0, 13806), (-1540, -5349), (17614, -1)]),
              };
              let u = 2 - 2 * u32::try_from(ten).expect("0 or 1");
-@@ -4832,7 +4842,10 @@ mod tests {
+@@ -4823,7 +4833,10 @@ mod tests {
                  i64::from(cr << u) - 512,
              );
              let luma = match full {
@@ -241,7 +241,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
                  false => 9576 * ((y << u) - 64),
              };
              let channel = |(kb, kr): (i64, i64)| {
-@@ -4849,9 +4862,29 @@ mod tests {
+@@ -4840,9 +4853,29 @@ mod tests {
          };
          // Format, OSType, matrix, the word's range and matrix, bits, chroma pairs across and down.
          let (video, full) = (rt::YCbCrRange::Video, rt::YCbCrRange::Full);
@@ -272,7 +272,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
              (540, b"420f", None, (full, bt601), 8, (2, 1)),
              (
                  542,
-@@ -4895,7 +4928,7 @@ mod tests {
+@@ -4886,7 +4919,7 @@ mod tests {
              );
              let ten = usize::from(bits == 10);
              let want: Vec<u32> = [0, 0, 0, 0, 0, 1, 2, 3]
@@ -281,7 +281,7 @@ index 60a27f897f774ef50e42a6a248c8eac5493a5b07..dcc18d000c17246ad83d255550469e02
                  .to_vec();
              let got = sampled(&texture);
              match pf {
-@@ -4907,14 +4940,12 @@ mod tests {
+@@ -4898,14 +4931,12 @@ mod tests {
              }
          }
  

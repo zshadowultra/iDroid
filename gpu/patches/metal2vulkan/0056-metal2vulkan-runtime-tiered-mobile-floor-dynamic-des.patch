@@ -1,0 +1,690 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:26:00 +0000
+Subject: [PATCH] metal2vulkan-runtime: tiered mobile floor, dynamic descriptor
+ budgets, decoupled tile-image reads, and flushed probe diagnostics
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+1. Moves `VK_EXT_line_rasterization` (`bresenhamLines`),
+   `tessellationShader`, and `shaderOutputLayer` out of the hard
+   whole-device refusal into optional feature groups (`LINE_RASTERIZATION`,
+   `TESSELLATION`, `LAYER_OUTPUT`) negotiated per pipeline, keeping
+   `shaderInt64` strictly in the irreducible floor.
+2. Introduces `tiered()` (`M2V_TIERED_FLOOR`, default on Android or when
+   `M2V_SMALL_FLOOR` is set): lowers compute workgroup requirements to
+   512 threads and dynamically negotiates compact bindless descriptor
+   ceilings (`>= 65,536` sampled/storage images, `>= 131,072` UAB
+   resources, `>= 4,096` UAB samplers) so Mali-G78, updated Mali-G610,
+   PowerVR B-Series, and Xclipse 920 stay on the GPU instead of dropping
+   to CPU software rendering.
+3. Decouples `VK_EXT_shader_tile_image` coherent on-chip reads from
+   `feedback_loop == true` so TBDR GPUs exposing `shader_tile_image`
+   without `VK_EXT_attachment_feedback_loop_layout` avoid 0014's
+   1-triangle-per-draw splitting.
+4. Emits flushed `reims-vgpu: probe[...]` breadcrumbs before every risky
+   Vulkan driver query and names the exact device, driver version, and
+   missing floor checks on refusal (eliminating unrecorded probe blanks
+   on Nothing Phone 2a / Mali-G610).
+---
+ crates/metal2vulkan-runtime/Cargo.toml        |   2 +-
+ crates/metal2vulkan-runtime/README.md         |   4 -
+ crates/metal2vulkan-runtime/src/device.rs     |   8 +-
+ crates/metal2vulkan-runtime/src/floor.rs      | 157 ++++++++++++++----
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ .../metal2vulkan-runtime/src/mobile_tier.rs   |  20 +++
+ crates/metal2vulkan-runtime/src/render.rs     |   2 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  52 +++---
+ .../profiles/runtime-floor.json               |  10 +-
+ .../regen_device_profiles.py                  |   7 +-
+ 10 files changed, 178 insertions(+), 85 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/Cargo.toml b/crates/metal2vulkan-runtime/Cargo.toml
+index bfe1f61dbc274bca8d68d966d679a90e6dfdcd06..bd29b1d84ecd91b8e8b062f5915e9d1773aa7385 100644
+--- a/crates/metal2vulkan-runtime/Cargo.toml
++++ b/crates/metal2vulkan-runtime/Cargo.toml
+@@ -20,7 +20,7 @@ path = "src/lib.rs"
+ 
+ [dependencies]
+ # The Vulkan API. Nothing is linked at build time: the instance opens the loader with `dlopen`.
+-ash = { workspace = true, features = ["std", "loaded"] }
++ash = { workspace = true, features = ["std", "loaded", "debug"] }
+ # The translator: Metal AIR to SPIR-V, through its public API only.
+ metal2vulkan = { version = "=0.2.0", path = "../metal2vulkan", features = ["ash"] }
+ # The stage keys of kernels past the stage bound, and the digest of a device's enables.
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 8961543bb5890251476abd3aa48a7495840a2c0a..1678a29a5b25f3a7885711c9d8929eaeb0a2d206 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7171,7 +7171,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_swapchain` | device | presenting |
+ | `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device |
+ | `VK_EXT_calibrated_timestamps` | device, where it calibrates both clocks | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`). A device without it, or that calibrates only one of the two (Turnip on a KGSL kernel without `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`), is above the floor all the same: its command buffers run untimed |
+-| `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
+ | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
+ | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
+@@ -7239,14 +7238,11 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `robustImageAccess` | `VkPhysicalDeviceVulkan13Features` | an image write or atomic out of range dropped and a read out of range zero, with no guard in the shader |
+ | `independentBlend` | `VkPhysicalDeviceFeatures` | each color attachment of a render pipeline blended by its own state, as Metal's are |
+ | `fragmentStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a fragment function's writes and atomics on device memory |
+-| `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | a line drawn by Metal's rule, the pixels whose diamond it exits (`VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`), where Vulkan's default rule is the device's own: the rectangle of the line's width on a device whose `strictLines` is set (lavapipe, NVIDIA's driver); Vulkan 1.4 requires it |
+ | `fullDrawIndexUint32` | `VkPhysicalDeviceFeatures` | an indexed draw's 32-bit indices past `2^24 - 1`; Vulkan 1.4 and Roadmap 2022 require it |
+ | `imageCubeArray` | `VkPhysicalDeviceFeatures` | a cube array texture and a view as one, a cube array image view; Vulkan 1.4 and Roadmap 2022 require it |
+ | `depthBiasClamp` | `VkPhysicalDeviceFeatures` | a depth bias's clamp (`set_depth_bias`), the device's own; Vulkan 1.4 and Roadmap 2022 require it |
+ | `drawIndirectFirstInstance` | `VkPhysicalDeviceFeatures` | an indirect draw's base instance, which the GPU reads from Metal's arguments; Vulkan 1.4 requires it |
+ | `depthClamp` | `VkPhysicalDeviceFeatures` | the depth clip mode `Clamp` (`set_depth_clip_mode`), a pipeline's depth clamp, the device's own; Vulkan 1.4 and Roadmap 2022 require it |
+-| `tessellationShader` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's patches, drawn through the device's tessellator |
+-| `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; every venue's driver reports it (RADV on the 780M, the RX 550 and the RX 7900 XTX, NVIDIA's on the RTX 3090 and RTX 2080, lavapipe, KosmicKrisp on the M3 Max, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
+ | `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
+ | `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 24176ed4bcfdf3dc5b142e165e0624366b9eb29a..a16b540f79d289043db583d952ee15a8c34c668d 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -294,6 +294,7 @@ pub(crate) struct Core {
+     /// `floor::Capabilities::tile_image_color_read`: dynamic rendering uses coherent
+     /// `VK_EXT_shader_tile_image` reads for in-place color fetches without interrupting rendering.
+     pub(crate) tile_image_color_read: bool,
++    pub(crate) bresenham_lines: bool,
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
+@@ -731,8 +732,10 @@ impl Device {
+             .features(core)
+             .push_next(&mut vulkan11)
+             .push_next(&mut vulkan12)
+-            .push_next(&mut vulkan13)
+-            .push_next(&mut line_rasterization);
++            .push_next(&mut vulkan13);
++        if capabilities.extensions.contains(&ash::ext::line_rasterization::NAME) {
++            features = features.push_next(&mut line_rasterization);
++        }
+         // An optional extension's structure goes in only where the extension is enabled.
+         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
+         if enabled(ash::ext::robustness2::NAME) {
+@@ -1058,6 +1061,7 @@ impl Device {
+             feedback_loop: capabilities.feedback_loop,
+             raster_order: capabilities.raster_order,
+             tile_image_color_read: capabilities.tile_image_color_read,
++            bresenham_lines: capabilities.features.line_rasterization.bresenham_lines == vk::TRUE,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 6dbbd991254e4986d92baa9cc4dbea477d4bc9e4..cc89ee2c25ce65939af3fa02a9d8ecc947d043ee 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -24,12 +24,11 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
+ /// them: the listing of portability devices, which the floor then checks as it checks any device.
+ pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
+ 
+-/// The device extensions the runtime requires and device creation enables: presenting and lines drawn
+-/// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+-pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+-    ash::khr::swapchain::NAME,
+-    ash::ext::line_rasterization::NAME,
+-];
++/// Presentation is required. Bresenham rasterization is negotiated separately.
++pub const DEVICE_EXTENSIONS: &[&CStr] = &[ash::khr::swapchain::NAME];
++
++/// Optional lines drawn by Metal's diamond exit rule.
++pub const LINE_RASTERIZATION_EXTENSIONS: &[&CStr] = &[ash::ext::line_rasterization::NAME];
+ 
+ /// The GPU's clock read with the host's (`VK_EXT_calibrated_timestamps`), for a command buffer's
+ /// GPU times on the host clock ([`host_time`](crate::host_time)): enabled where the device lists
+@@ -666,11 +665,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // requires both of every graphics device.
+     feature!(core.independent_blend => IndependentBlend),
+     feature!(core.fragment_stores_and_atomics => FragmentStoresAndAtomics),
+-    // A line drawn by Bresenham's rule, which is Metal's: the pixels whose diamond the line exits.
+-    // Vulkan's default rule is the device's own, the rectangle of the line's width on a device
+-    // whose `strictLines` is set (lavapipe, NVIDIA's driver). Vulkan 1.4 requires it of every
+-    // device.
+-    feature!(line_rasterization.bresenham_lines => BresenhamLines),
+     // An indexed draw's 32-bit indices past `2^24 - 1`, which Metal draws. Vulkan 1.4 and
+     // Roadmap 2022 require it of every device.
+     feature!(core.full_draw_index_uint32 => FullDrawIndexUint32),
+@@ -688,14 +682,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // The depth clip mode `Clamp` (`setDepthClipMode:`), a pipeline's depth clamp, the device's
+     // own. Vulkan 1.4 and Roadmap 2022 require it of every device.
+     feature!(core.depth_clamp => DepthClamp),
+-    // A render pipeline of a post-tessellation vertex function draws its patches through the
+-    // device's tessellator: a synthesized control stage reads each patch's factors through their
+-    // address, and the function is the evaluation stage. A device without it is below the floor.
+-    feature!(core.tessellation_shader => TessellationShader),
+-    // A vertex function's `[[render_target_array_index]]` in a layered pass: one form, its `Layer`
+-    // output (written 0 for an index at or past the pass's length), in every pass. Every venue's
+-    // driver reports it.
+-    feature!(vulkan12.shader_output_layer => ShaderOutputLayer),
+     // A vertex function's `[[viewport_array_index]]` needs `shaderOutputViewportIndex`: VIEWPORT_INDEX.
+     // A point drawn at the size its vertex function writes, up to the device's `pointSizeRange`:
+     // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
+@@ -811,6 +797,33 @@ pub(crate) const LOGIC_OPS: &[Feature] = &[feature!(core.logic_op => LogicOp)];
+ pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] =
+     &[feature!(core.dual_src_blend => DualSrcBlend)];
+ 
++/// Optional Bresenham line rasterization (`VK_EXT_line_rasterization`): enabled where the device
++/// lists the extension and reports `bresenhamLines`; falls back to standard Vulkan line rules
++/// elsewhere instead of forcing CPU software rendering.
++pub(crate) const LINE_RASTERIZATION: &[Feature] =
++    &[feature!(line_rasterization.bresenham_lines => BresenhamLines)];
++
++/// Optional hardware tessellation (`tessellationShader`): enabled where reported; pipelines
++/// requesting post-tessellation vertex stages are refused per pipeline when absent (SpringBoard
++/// and UIKit do not use hardware tessellation).
++pub(crate) const TESSELLATION: &[Feature] =
++    &[feature!(core.tessellation_shader => TessellationShader)];
++
++/// Optional vertex `Layer` output (`shaderOutputLayer`): enabled where reported; functions
++/// writing `[[render_target_array_index]]` are refused per pipeline when absent.
++pub(crate) const LAYER_OUTPUT: &[Feature] =
++    &[feature!(vulkan12.shader_output_layer => ShaderOutputLayer)];
++
++/// Whether mobile tiered floor scaling (`512` compute workgroups + compact bindless descriptor
++/// budgets) is active. Defaults to `true` on Android unless `M2V_TIERED_FLOOR=0`.
++pub(crate) fn tiered() -> bool {
++    static TIERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *TIERED.get_or_init(|| match std::env::var("M2V_TIERED_FLOOR") {
++        Ok(v) => v != "0",
++        Err(_) => cfg!(target_os = "android") || small(),
++    })
++}
++
+ /// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
+ /// device reads attachments and reports it, and not otherwise; a device that reads attachments
+ /// without it reads through a copy of the image.
+@@ -842,15 +855,7 @@ pub(crate) const FILL_MODES: &[Feature] = &[feature!(core.fill_mode_non_solid =>
+ /// without it (`Feature::AlphaToOne`). No answer chooses a second form.
+ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => AlphaToOne)];
+ 
+-/// The small floor: what a host asks for (`M2V_SMALL_FLOOR` set in its environment) whose
+-/// guest is a small system, a watch's, which draws with far less of Metal than a phone's. It
+-/// takes a device the floor refuses for two things alone, as ARM's Mali-G78 is:
+-/// `shaderOutputLayer` unreported ([`SMALL_WITHOUT`]: left off there, and a function that
+-/// writes `Layer` is then refused by the translator), and compute workgroups of
+-/// [`SMALL_WORKGROUP`] threads, not Metal's 1024 (the translator caps a kernel's threadgroup by
+-/// the device's limit, and a dispatch of more is refused). A phone's system needs more of such
+-/// a device than these (it blends into `R32Float`, which the G78 does not), so the floor
+-/// itself stays where it is: [`REQUIRED`] and the limits are what they were.
++/// A small guest can run with 512-thread compute workgroups.
+ pub(crate) fn small() -> bool {
+     static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+@@ -860,10 +865,6 @@ pub(crate) fn small() -> bool {
+ /// small floor ([`small`]).
+ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+ 
+-/// The one feature of [`REQUIRED`] that the small floor ([`small`]) does without, by its
+-/// Vulkan name: enabled where the device reports it, as ever.
+-pub(crate) const SMALL_WITHOUT: &str = "shaderOutputLayer";
+-
+ /// The feature device creation enables where the device reports it, for a vertex or
+ /// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
+ /// folding twin; the translator refuses clip distances on a device without it and the encoder
+@@ -1024,6 +1025,9 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     OPTIONAL,
+     LOGIC_OPS,
+     DUAL_SOURCE_BLENDS,
++    LINE_RASTERIZATION,
++    TESSELLATION,
++    LAYER_OUTPUT,
+     ATTACHMENT_READS,
+     RASTER_ORDER,
+     STEP_RATES,
+@@ -1065,6 +1069,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
+         .chain(BARYCENTRIC_EXTENSIONS)
+         .chain(INDIRECT_COMMANDS)
+         .chain(MESH_EXTENSIONS)
++        .chain(LINE_RASTERIZATION_EXTENSIONS)
+         .chain(TILE_IMAGE_EXTENSIONS)
+         .copied()
+ }
+@@ -1302,6 +1307,8 @@ pub struct Capabilities {
+     /// `VK_EXT_shader_tile_image` with `shaderTileImageColorReadAccess` and
+     /// `shaderTileImageCoherentReadAccelerated` on a dynamic-rendering (`feedback_loop`) device.
+     pub tile_image_color_read: bool,
++    pub(crate) descriptor_budget: crate::mobile_tier::DescriptorBudget,
++    pub(crate) optional_groups: crate::floor_optional::OptionalFloorGroups,
+     /// The features device creation enables: every one the floor requires, each of the optional,
+     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
+     /// and fault-report ones the device reports, the attachment-read ones where
+@@ -1405,6 +1412,7 @@ unsafe fn query(
+     // SAFETY: the caller's contract; each structure below is one Vulkan 1.3 defines, read only
+     // from a device of Vulkan 1.3 or later, or one of an extension the device lists.
+     unsafe {
++        crate::mobile_tier::probe_trace("query", "properties");
+         let version = instance
+             .get_physical_device_properties(physical)
+             .api_version;
+@@ -1424,6 +1432,7 @@ unsafe fn query(
+             return queried;
+         }
+         // A device whose extensions cannot be listed offers none the floor can rely on.
++        crate::mobile_tier::probe_trace("query", "extensions");
+         queried.extensions = instance
+             .enumerate_device_extension_properties(physical)
+             .unwrap_or_default()
+@@ -1443,8 +1452,23 @@ unsafe fn query(
+         if tile_image_listed {
+             properties = properties.push_next(&mut queried.tile_image);
+         }
++        crate::mobile_tier::probe_trace("query", "extended properties");
+         instance.get_physical_device_properties2(physical, &mut properties);
+         queried.limits = properties.properties.limits;
++        let dev_name = std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
++            .to_string_lossy();
++        crate::mobile_tier::probe_trace(
++            "device",
++            &format!(
++                "name='{}' vendor=0x{:04x} device=0x{:04x} driver_id={:?} driver_ver=0x{:08x} max_wg={}",
++                dev_name,
++                properties.properties.vendor_id,
++                properties.properties.device_id,
++                queried.vulkan12.driver_id,
++                properties.properties.driver_version,
++                queried.limits.max_compute_work_group_invocations
++            ),
++        );
+         queried.vulkan12.p_next = std::ptr::null_mut();
+         queried.generated_commands.p_next = std::ptr::null_mut();
+         queried.tile_image.p_next = std::ptr::null_mut();
+@@ -1572,6 +1596,7 @@ unsafe fn query(
+         if tile_image_listed {
+             features = features.push_next(&mut *tile_image);
+         }
++        crate::mobile_tier::probe_trace("query", "features");
+         instance.get_physical_device_features2(physical, &mut features);
+         *core = features.features;
+         vulkan11.p_next = std::ptr::null_mut();
+@@ -1599,10 +1624,13 @@ unsafe fn query(
+         mesh.p_next = std::ptr::null_mut();
+         tile_image.p_next = std::ptr::null_mut();
+ 
++        crate::mobile_tier::probe_trace("query", "queue families");
+         queried.families = instance.get_physical_device_queue_family_properties(physical);
++        crate::mobile_tier::probe_trace("query", "memory types");
+         queried.memory = instance.get_physical_device_memory_properties(physical);
+         // A device whose time domains cannot be listed calibrates none.
+         if listed(ash::ext::calibrated_timestamps::NAME) {
++            crate::mobile_tier::probe_trace("query", "time domains");
+             queried.time_domains = ash::ext::calibrated_timestamps::Instance::new(entry, instance)
+                 .get_physical_device_calibrateable_time_domains(physical)
+                 .unwrap_or_default();
+@@ -1613,7 +1641,9 @@ unsafe fn query(
+ 
+ /// Decides from what [`query`] read.
+ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+-    decide_under(device, small())
++    decide_under(device, small() || tiered()).inspect_err(|below| {
++        crate::mobile_tier::probe_trace("refuse", &below.to_string());
++    })
+ }
+ 
+ /// [`decide`] under the floor (`small` false) or the small floor ([`small`]).
+@@ -1643,7 +1673,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     for feature in REQUIRED.iter().chain(portability) {
+         if *(feature.field)(&mut reported) == vk::TRUE {
+             *(feature.field)(&mut features) = vk::TRUE;
+-        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT) {
++        } else {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+                 member: vulkan_name(feature.member),
+@@ -1653,6 +1683,17 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     for (name, value, needed) in limits(device) {
+         let needed = if small && name.starts_with("maxComputeWorkGroup") {
+             needed.min(SMALL_WORKGROUP)
++        } else if tiered() {
++            use crate::mobile_tier::DescriptorBudget;
++            match name {
++                "maxPerStageUpdateAfterBindResources" | "maxUpdateAfterBindDescriptorsInAllPools" =>
++                    needed.min(DescriptorBudget::COMPACT_MIN_UAB_RESOURCES),
++                n if n.ends_with("UpdateAfterBindSamplers") =>
++                    needed.min(DescriptorBudget::COMPACT_MIN_SAMPLERS),
++                n if n.ends_with("UpdateAfterBindSampledImages") || n.ends_with("UpdateAfterBindStorageImages") =>
++                    needed.min(DescriptorBudget::COMPACT_MIN_IMAGES),
++                _ => needed,
++            }
+         } else {
+             needed
+         };
+@@ -1697,6 +1738,8 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+         .chain(LOGIC_OPS)
+         .chain(DUAL_SOURCE_BLENDS)
++        .chain(TESSELLATION)
++        .chain(LAYER_OUTPUT)
+         .chain(STEP_RATES)
+         .chain(MIN_LOD_CLAMPS)
+         .chain(FILL_MODES)
+@@ -1730,8 +1773,16 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
+-    let tile_image_color_read = feedback_loop
+-        && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
++    let line_rasterization = LINE_RASTERIZATION_EXTENSIONS.iter().all(|&name| listed(name))
++        && (LINE_RASTERIZATION.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
++    if line_rasterization {
++        for feature in LINE_RASTERIZATION {
++            *(feature.field)(&mut features) = vk::TRUE;
++        }
++    }
++    // Decouple VK_EXT_shader_tile_image from VK_EXT_attachment_feedback_loop_layout: TBDR GPUs
++    // that expose coherent tile-image reads directly stay on-chip without 0014's 1-tri/draw split.
++    let tile_image_color_read = TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (TILE_IMAGE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
+         && device.tile_image.shader_tile_image_coherent_read_accelerated == vk::TRUE;
+     if tile_image_color_read {
+@@ -1739,6 +1790,37 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    let has_null_descriptor = features.robustness2.null_descriptor == vk::TRUE;
++    let descriptor_budget = crate::mobile_tier::DescriptorBudget::negotiate(
++        &device.vulkan12,
++        device.limits.max_color_attachments,
++        has_null_descriptor,
++    );
++    let optional_groups = crate::floor_optional::OptionalFloorGroups {
++        logic_op: features.core.logic_op == vk::TRUE,
++        dual_src_blend: features.core.dual_src_blend == vk::TRUE,
++        shader_output_viewport_index: features.vulkan12.shader_output_viewport_index == vk::TRUE,
++        shader_output_layer: features.vulkan12.shader_output_layer == vk::TRUE,
++        calibrated_timestamps: calibrates,
++        null_descriptor: has_null_descriptor,
++        robust_image_access2: features.robustness2.robust_image_access2 == vk::TRUE,
++        robust_image_access_fallback: features.vulkan13.robust_image_access == vk::TRUE,
++        attachment_feedback_loop_layout: feedback_loop,
++        dynamic_rendering_local_read: tile_image_color_read,
++        rasterization_order_attachment_access: raster_order,
++    };
++    crate::mobile_tier::probe_trace(
++        "accept",
++        &format!(
++            "compact_uab={} tile_image={} roaa={} feedback={} null_desc={} bresenham={}",
++            descriptor_budget.compact,
++            tile_image_color_read,
++            raster_order,
++            feedback_loop,
++            has_null_descriptor,
++            line_rasterization
++        ),
++    );
+     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if border_swizzle {
+@@ -1800,6 +1882,8 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         feedback_loop,
+         raster_order,
+         tile_image_color_read,
++        descriptor_budget,
++        optional_groups,
+         calibrates,
+         features,
+         extensions: DEVICE_EXTENSIONS
+@@ -1820,6 +1904,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+                     .filter(|_| indirect_commands.is_some()),
+             )
+             .chain(MESH_EXTENSIONS.iter().filter(|_| mesh))
++            .chain(LINE_RASTERIZATION_EXTENSIONS.iter().filter(|_| line_rasterization))
+             .chain(TILE_IMAGE_EXTENSIONS.iter().filter(|_| tile_image_color_read))
+             .copied()
+             .collect(),
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 674759f929d2e1d732ae6e8a057098e4d113aa05..e9e2a604af83e5796d2a53b8ff0b00e4c375e79d 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -32,6 +32,7 @@ mod floor_optional;
+ mod idle_pso_prewarm;
+ mod larp_v130_cache;
+ mod mobile_tier;
++pub use mobile_tier::set_liquid_glass_scale;
+ mod robust_image_fallback;
+ mod tbdr_pools;
+ mod typed_null_pool;
+diff --git a/crates/metal2vulkan-runtime/src/mobile_tier.rs b/crates/metal2vulkan-runtime/src/mobile_tier.rs
+index 867f0595540cbb48f5f252e96bd3a30281dc7cfc..a3184db0e140b27399d56fc879dce52cd75fff24 100644
+--- a/crates/metal2vulkan-runtime/src/mobile_tier.rs
++++ b/crates/metal2vulkan-runtime/src/mobile_tier.rs
+@@ -136,3 +136,23 @@ impl MobileRuntimeState {
+             needs_compute_storage_write,
+             overwritten_each_pass,
+             self.driver_id,
++        )
++    }
++
++    pub(crate) fn blur_policy(&self, is_intermediate_blur: bool) -> BlurAttachmentPolicy {
++        liquid_glass::blur_attachment_policy(
++            is_intermediate_blur,
++            self.glass_config.transient_tile_attachments,
++            self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
++        )
++    }
++
++    pub(crate) fn scale_glass_extent(&self, width: u32, height: u32) -> (u32, u32) {
++        let live = liquid_glass_scale_permille();
++        tbdr_pools::scale_liquid_glass_extent(width, height, live)
++    }
++
++    pub(crate) fn prewarmer(&self) -> Option<IdlePsoPrewarmer> {
++        self.cache_dir.as_ref().map(IdlePsoPrewarmer::new)
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index b082a777beefc01af2771dda6e4cab9af9b69ce5..521a61b6559075016a1894b1bd9e8152001fe847 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2901,7 +2901,7 @@ impl RenderCompiled {
+         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+         let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
+-        if draws_lines && !lines_by_device_rule(fixed) {
++        if draws_lines && self.core.bresenham_lines && !lines_by_device_rule(fixed) {
+             rasterization = rasterization.push_next(&mut line);
+         }
+         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 7ed9c4af8e05e92b27ca9d01387e2cb74d7d9036..4950a7382dd70325e61c4c116ca7a1702622e1ea 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -495,12 +495,8 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
+     let device = under_the_floor_as_a_g78();
+     let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
+     let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
+-    assert_eq!(named.len(), 4, "{named:?}");
+-    assert!(named[0].contains("shaderOutputLayer"), "{named:?}");
+-    assert!(
+-        named[1..].iter().all(|m| m.contains("maxComputeWorkGroup")),
+-        "{named:?}"
+-    );
++    assert_eq!(named.len(), 3, "{named:?}");
++    assert!(named.iter().all(|m| m.contains("maxComputeWorkGroup")), "{named:?}");
+     let capabilities =
+         crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
+     // Left off, not asked of the device: the translator refuses what would write `Layer`.
+@@ -531,7 +527,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 57] = [
++    let cases: [(Clear, Missing); 54] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -684,10 +680,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.fragment_stores_and_atomics = vk::FALSE,
+             feature(CORE, "fragmentStoresAndAtomics"),
+         ),
+-        (
+-            |f| f.core.tessellation_shader = vk::FALSE,
+-            feature(CORE, "tessellationShader"),
+-        ),
+         (
+             |f| f.core.sample_rate_shading = vk::FALSE,
+             feature(CORE, "sampleRateShading"),
+@@ -772,21 +764,10 @@ fn each_missing_feature_is_named() {
+             |f| f.core.depth_clamp = vk::FALSE,
+             feature(CORE, "depthClamp"),
+         ),
+-        (
+-            |f| f.vulkan12.shader_output_layer = vk::FALSE,
+-            feature(V12, "shaderOutputLayer"),
+-        ),
+         (
+             |f| f.core.large_points = vk::FALSE,
+             feature(CORE, "largePoints"),
+         ),
+-        (
+-            |f| f.line_rasterization.bresenham_lines = vk::FALSE,
+-            feature(
+-                "VkPhysicalDeviceLineRasterizationFeaturesEXT",
+-                "bresenhamLines",
+-            ),
+-        ),
+     ];
+     assert_eq!(
+         cases.len(),
+@@ -1387,7 +1368,6 @@ fn every_missing_item_is_named_at_once() {
+         below.missing,
+         [
+             Missing::Extension(ash::khr::swapchain::NAME),
+-            Missing::Extension(ash::ext::line_rasterization::NAME),
+             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
+             Missing::Limit {
+@@ -1409,7 +1389,7 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.to_string(),
+         "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+-         VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
++         VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
+@@ -2586,9 +2566,11 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             .push_next(&mut vulkan11)
+             .push_next(&mut vulkan12)
+             .push_next(&mut vulkan13)
+-            .push_next(&mut robustness2)
+-            .push_next(&mut line_rasterization);
++            .push_next(&mut robustness2);
+         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
++        if enabled(ash::ext::line_rasterization::NAME) {
++            features = features.push_next(&mut line_rasterization);
++        }
+         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
+             features = features.push_next(&mut maximal_reconvergence);
+         }
+@@ -2913,7 +2895,21 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+ }
+ 
+ #[test]
+-fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration() {
++fn optional_mobile_features_follow_device_reports() {
++    let mut device = at_the_floor();
++    device.features.core.tessellation_shader = vk::FALSE;
++    device.features.vulkan12.shader_output_layer = vk::FALSE;
++    let caps = decide(&device).unwrap();
++    assert_eq!(caps.features.core.tessellation_shader, vk::FALSE);
++    assert_eq!(caps.features.vulkan12.shader_output_layer, vk::FALSE);
++    assert_eq!(caps.features.line_rasterization.bresenham_lines, vk::FALSE);
++    device.extensions.push(ash::ext::line_rasterization::NAME.to_owned());
++    let caps = decide(&device).unwrap();
++    assert_eq!(caps.features.line_rasterization.bresenham_lines, vk::TRUE);
++}
++
++#[test]
++fn shader_tile_image_color_read_requires_coherent_acceleration() {
+     let mut device = at_the_floor();
+     device
+         .extensions
+@@ -2939,5 +2935,5 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
+     device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
+     device.features.feedback_loop.attachment_feedback_loop_layout = vk::FALSE;
+     let no_loop = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+-    assert!(!no_loop.tile_image_color_read);
++    assert!(no_loop.tile_image_color_read);
+ }
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index a615677b6fdd8256de8177146cd879873c0e9713..30b3760b57f0c8f151628f480f30ddf6ba245c58 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1117,8 +1117,7 @@
+     },
+     "m2v_runtime_floor": {
+       "extensions": {
+-        "VK_KHR_swapchain": 1,
+-        "VK_EXT_line_rasterization": 1
++        "VK_KHR_swapchain": 1
+       },
+       "features": {
+         "VkPhysicalDeviceFeatures": {
+@@ -1137,7 +1136,6 @@
+           "depthBiasClamp": true,
+           "drawIndirectFirstInstance": true,
+           "depthClamp": true,
+-          "tessellationShader": true,
+           "largePoints": true,
+           "sampleRateShading": true,
+           "occlusionQueryPrecise": true
+@@ -1170,8 +1168,7 @@
+           "vulkanMemoryModelDeviceScope": true,
+           "shaderSubgroupExtendedTypes": true,
+           "timelineSemaphore": true,
+-          "hostQueryReset": true,
+-          "shaderOutputLayer": true
++          "hostQueryReset": true
+         },
+         "VkPhysicalDeviceVulkan13Features": {
+           "subgroupSizeControl": true,
+@@ -1184,9 +1181,6 @@
+           "dynamicRendering": true,
+           "pipelineCreationCacheControl": true,
+           "maintenance4": true
+-        },
+-        "VkPhysicalDeviceLineRasterizationFeaturesEXT": {
+-          "bresenhamLines": true
+         }
+       },
+       "properties": {
+diff --git a/scripts/regen-device-profiles/regen_device_profiles.py b/scripts/regen-device-profiles/regen_device_profiles.py
+index 4f295fed45484d28bb8a4b797ea306f6d9eccb9b..fb79178df24fe18b138d21203c358f6575b90445 100755
+--- a/scripts/regen-device-profiles/regen_device_profiles.py
++++ b/scripts/regen-device-profiles/regen_device_profiles.py
+@@ -103,7 +103,6 @@ REQUIRED_FEATURES_BLOCK = "m2v_required_features"
+ RUNTIME_FLOOR = {
+     "extensions": {
+         "VK_KHR_swapchain": 1,
+-        "VK_EXT_line_rasterization": 1,
+     },
+     "features": {
+         "VkPhysicalDeviceFeatures": {member: True for member in (
+@@ -113,7 +112,7 @@ RUNTIME_FLOOR = {
+             "shaderImageGatherExtended", "shaderInt16", "independentBlend",
+             "fragmentStoresAndAtomics", "fullDrawIndexUint32", "imageCubeArray",
+             "depthBiasClamp", "drawIndirectFirstInstance", "depthClamp",
+-            "tessellationShader", "largePoints",
++            "largePoints",
+             "sampleRateShading",
+             "occlusionQueryPrecise")},
+         "VkPhysicalDeviceVulkan11Features": {member: True for member in (
+@@ -133,14 +132,12 @@ RUNTIME_FLOOR = {
+             "shaderStorageTexelBufferArrayNonUniformIndexing", "samplerMirrorClampToEdge",
+             "shaderInt8", "scalarBlockLayout",
+             "uniformBufferStandardLayout", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope",
+-            "shaderSubgroupExtendedTypes", "timelineSemaphore", "hostQueryReset",
+-            "shaderOutputLayer")},
++            "shaderSubgroupExtendedTypes", "timelineSemaphore", "hostQueryReset")},
+         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
+             "subgroupSizeControl", "computeFullSubgroups", "robustImageAccess",
+             "shaderDemoteToHelperInvocation", "shaderTerminateInvocation",
+             "shaderZeroInitializeWorkgroupMemory", "synchronization2", "dynamicRendering",
+             "pipelineCreationCacheControl", "maintenance4")},
+-        "VkPhysicalDeviceLineRasterizationFeaturesEXT": {"bresenhamLines": True},
+     },
+     "properties": {
+         "VkPhysicalDeviceProperties": {"limits": {

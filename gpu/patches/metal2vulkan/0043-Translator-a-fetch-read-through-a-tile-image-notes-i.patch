@@ -145,10 +145,10 @@ index 168936b0d17ed7da483bc94c25c2268f23fbf207..06bfeb4a1eabfeb45eb6615a058b7432
      BindingSource {
          Buffer(f0), Synthetic { stage, binding }, IdentityArray,
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d20301251cadad57876777d971c51121c3c28524..dd93cfd5d4bdea6521428b3b0a4050b315fb4b18 100644
+index 8c28122d7cffd26f594b1d1477a9f29725c64227..708cb828febe7d76d3ba6bf447af0ff749db1ddd 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2432;
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2435;
  /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
  /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
  /// bumps it says what changed; this comment keeps no history.

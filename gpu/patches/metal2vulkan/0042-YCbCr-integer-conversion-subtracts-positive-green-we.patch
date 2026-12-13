@@ -30,14 +30,14 @@ Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
  2 files changed, 13 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 1a23aa574e95a79211f89a3082241d62ff064ae8..9a7914d7a72cb535c1def0239ad380a1b80d175c 100644
+index d20301251cadad57876777d971c51121c3c28524..8c28122d7cffd26f594b1d1477a9f29725c64227 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2434;
+-pub const SEMANTICS_VERSION: u32 = 2432;
 +pub const SEMANTICS_VERSION: u32 = 2435;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
