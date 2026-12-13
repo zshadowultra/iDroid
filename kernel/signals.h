@@ -52,6 +52,10 @@ struct ThreadHost {
   uint64_t restart_x0;
   uint64_t restart_x16;
   uint64_t restart_pstate;
+  // The FP/SIMD status and control registers at the last fast svc: entry.S saves them beside
+  // fast_q, and thread_get_state reads both for flavor 17 (ARM_NEON_STATE64).
+  uint32_t fast_fpsr;
+  uint32_t fast_fpcr;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -59,6 +63,7 @@ static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x16) == 72);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 592);
+static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5248);
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
