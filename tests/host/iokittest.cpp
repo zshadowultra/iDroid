@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -222,6 +223,38 @@ static void expect(const char* what, int32_t got, int32_t want) {
 static constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 static constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
 
+// A request that answers with one port: what it names.
+static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data = {}) {
+  mig::Request rq{};
+  rq.id = id;
+  rq.kobj_data = kobj_data;
+  rq.data = reinterpret_cast<const uint8_t*>(data.data());
+  rq.data_size = static_cast<uint32_t>(data.size());
+  mig::ReplySpec out;
+  if (!iokit::serve(kind, rq, out) || out.ret || out.ports.size() != 1 || out.ports[0] < 0x4000) return ~0ull;
+  return out.ports[0] - 0x4000;
+}
+
+// Threads that look services up and open them all at once, from the process's first call on, which
+// loads the registry: each gets its own iterator and its own connection, to the service it asked for.
+static constexpr int kThreads = 8, kRounds = 4000;
+static std::atomic<int> g_ready{0}, g_wrong_match{0}, g_wrong_connection{0};
+static void* use_services(void* arg) {
+  const uint64_t node = reinterpret_cast<uintptr_t>(arg) & 1;  // the root or the service
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>TestService</string></dict>");
+  put32(type, 0);
+  g_ready.fetch_add(1);
+  while (g_ready.load() < kThreads) {}
+  for (int i = 0; i < kRounds; ++i) {
+    const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);  // io_service_get_matching_services
+    if (ask_port(2802, mig::Kobj::kIoIterator, iter) != 1) ++g_wrong_match;  // io_iterator_next
+    const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);  // io_service_open_extended
+    if (ask_port(2817, mig::Kobj::kIoConnect, conn) != node) ++g_wrong_connection;  // io_connect_get_service
+  }
+  return nullptr;
+}
+
 int main() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -279,6 +312,13 @@ int main() {
   shm::init();
   iokit::init();
   path::set_root(root);
+
+  pthread_t threads[kThreads];
+  for (int i = 0; i < kThreads; ++i)
+    pthread_create(&threads[i], nullptr, use_services, reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+  for (pthread_t t : threads) pthread_join(t, nullptr);
+  expect("threads at once: matches of another's iterator", g_wrong_match.load(), 0);
+  expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
 
   std::string payload;
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
