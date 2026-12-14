@@ -23,12 +23,19 @@ public class RendererTest {
         check(failed.contains("shaderInt64=0") && failed.contains("lacks VkPhysicalDeviceFeatures.shaderInt64"), failed);
         long from = log.length();
         String second = "gpu-host: attempt=A.2\ngpu-host: admission source=profile shaderInt64=0\n"
+                + "gpu-host: admission shader_replace_requested=0 shader_dir_enabled=0 "
+                + "shader_resolver_state=not_wired shader_resolver_calls=0 shader_replace_hits=0\n"
+                + "vulkan_adapt: admission raw_api=1.2.0 effective_api=1.3.0 adapter_active=1\n"
+                + "libidroid_vulkan: admission loader_source=system adapter_requested=1\n"
                 + "reims-vgpu: probe[device] name=runtime_device\nreims-vgpu: probe[accept] roaa=true\n"
+                + "reims-vgpu: glass-diag candidate=1 eligible=0 scaled=0\n"
                 + "gpu-host: listening on socket\nVK_ERROR_incomplete";
         Files.write(log.toPath(), (first + second).getBytes(StandardCharsets.UTF_8));
         String ready = B1Renderer.evidence(log, from, "A.2");
         check(ready.contains("stage=listening first_error=unobserved") && !ready.contains("lacks")
-                && ready.contains("runtime_device") && ready.contains("roaa=true"), ready);
+                && ready.contains("runtime_device") && ready.contains("roaa=true")
+                && ready.contains("shader_dir_enabled=0") && ready.contains("raw_api=1.2.0")
+                && ready.contains("loader_source=system") && ready.contains("glass-diag candidate=1"), ready);
         check(B1Renderer.evidence(log, 0, "A.2").contains("attempt_mismatch"), "stale log");
         check(B1Renderer.evidence(log, log.length(), "A.3").contains("unknown"), "blank output");
         // Mode, not the small floor alone, decides the classification.

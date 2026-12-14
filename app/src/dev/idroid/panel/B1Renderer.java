@@ -142,6 +142,13 @@ final class B1Renderer {
                     facts.append("\n  ").append(B1Probe.clean(line));
                 if (line.startsWith("gpu-host: admission ") && facts.length() < 1500)
                     facts.append("\n  ").append(B1Probe.clean(line.substring(20)));
+                // Adapter raw/effective facts and shim loader identity ride the
+                // same bounded evidence; glass counters prove execution, not config.
+                if ((line.startsWith("vulkan_adapt: admission ")
+                        || line.startsWith("libidroid_vulkan: admission ")
+                        || line.startsWith("reims-vgpu: glass-diag ")
+                        || line.startsWith("reims-vgpu: shader-diag ")) && facts.length() < 1800)
+                    facts.append("\n  ").append(B1Probe.clean(line));
                 if (line.startsWith("gpu-host: terminal ") || line.startsWith("gpu-host: device-create ")) {
                     if (facts.length() < 1800) facts.append("\n  ").append(B1Probe.clean(line.substring(10)));
                 }

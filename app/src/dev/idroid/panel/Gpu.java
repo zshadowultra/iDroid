@@ -143,7 +143,10 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         cacheDir.mkdirs();
         shadersDir.mkdirs();
-        ShaderPackManager.ensureCorePackInstalled(c);
+        int shaderPackInstalled = ShaderPackManager.ensureCorePackInstalled(c);
+        record.note("shader_pack_available=" + (shaderPackInstalled > 0)
+                + " shader_pack_installed=" + ShaderPackManager.installedCount(c)
+                + " shader_replace_requested=" + cfg.shaderReplace);
         DriverManager.RollbackEvent priorRollback = DriverManager.checkAndRollbackIfCrashed(c);
         if (priorRollback.rolledBack) {
             Log.w(TAG, "Recovered from crashed custom driver " + priorRollback.driverName + "; using Stock Vulkan");
@@ -214,8 +217,8 @@ final class Gpu {
                             "--affinity", cfg.affinityAuto ? "auto" : "off",
                             "--hw-video", cfg.hwVideoDecode ? "1" : "0",
                             "--cache-dir", cacheDir.getPath(),
-                            "--shaders-dir", shadersDir.getPath(),
                             "--prewarm-pso", (cfg.fastLaunchEnabled && cfg.idlePsoPrewarm) ? "1" : "0");
+                    if (cfg.shaderReplace) Collections.addAll(cmd, "--shaders-dir", shadersDir.getPath());
                     if (roundDriver != null) {
                         Collections.addAll(cmd, "--vulkan-driver", roundDriver.soPath);
                     }
@@ -384,6 +387,9 @@ final class Gpu {
             File shadersDir = DeviceProfile.shadersOverrideDir(c);
             DeviceProfile.Config cfg = DeviceProfile.load(c);
             record.settings(cfg, null);
+            record.note("shader_pack_installed=" + ShaderPackManager.installedCount(c)
+                    + " shader_replace_requested=" + cfg.shaderReplace
+                    + " shader_dir_argument=absent_in_probe");
             File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
             new File(dir, "tmp").mkdirs();
             cacheDir.mkdirs();

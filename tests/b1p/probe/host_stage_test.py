@@ -49,7 +49,16 @@ def main():
             'if (driver || adapt)', 'use_driver(driver, adapt)',
             'adapter_active=%s', 'return terminal("driver_shim_failed", 1)')
     assert "adapter_active=1" not in SOURCE and 'adapter_active=%d' not in SOURCE
-    print("B1-P probe: 5 GPU host source-order checks passed (runtime confirmation pending)")
+    # Shader OFF precedence: the decision is taken from the environment before
+    # any --shaders-dir value can be written back, and the old unconditional
+    # overwrite is gone.
+    ordered(entry, 'shader_dir_decide(getenv("IDROID_SHADER_REPLACE")',
+            'setenv("IDROID_SHADERS_DIR", shader_dir.dir, 1)',
+            'setenv("IDROID_SHADERS_DIR", "0", 1)',
+            'shader_resolver_state=not_wired shader_resolver_calls=0',
+            'stage_begin("driver_selection")')
+    assert 'setenv("IDROID_SHADERS_DIR", shaders_dir, 1)' not in SOURCE
+    print("B1-P probe: 6 GPU host source-order checks passed (runtime confirmation pending)")
 
 
 if __name__ == "__main__":

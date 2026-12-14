@@ -169,6 +169,7 @@ DriverLoadResult init_vulkan_driver(const char* explicit_driver_path) {
   if (explicit_driver_path && explicit_driver_path[0] &&
       strcmp(explicit_driver_path, "stock") != 0) {
     requested_path = explicit_driver_path;
+    res.requested_category = "explicit_path";
   } else {
     const char* env_dir = getenv("IDROID_CUSTOM_DRIVER_DIR");
     const char* env_lib = getenv("IDROID_CUSTOM_DRIVER_LIB");
@@ -176,6 +177,7 @@ DriverLoadResult init_vulkan_driver(const char* explicit_driver_path) {
       requested_path = std::string(env_dir);
       if (requested_path.back() != '/') requested_path.push_back('/');
       requested_path += env_lib;
+      res.requested_category = "environment";
     }
   }
 
@@ -192,6 +194,7 @@ DriverLoadResult init_vulkan_driver(const char* explicit_driver_path) {
   if (!validate_elf64_aarch64(requested_path.c_str(), &elf_reason)) {
     res.mode = DriverLoadMode::kSystemStock;
     res.used_fallback = true;
+    res.fallback_reason = "elf_rejected";
     res.driver_name = "System Stock Vulkan (Fallback)";
     res.library_path = "libvulkan.so";
     res.detail = "rejected custom driver: " + elf_reason;
@@ -249,6 +252,7 @@ DriverLoadResult init_vulkan_driver(const char* explicit_driver_path) {
   unsetenv("VK_DRIVER_FILES");
   res.mode = DriverLoadMode::kSystemStock;
   res.used_fallback = true;
+  res.fallback_reason = "load_failed";
   res.driver_name = "System Stock Vulkan (Fallback)";
   res.library_path = "libvulkan.so";
   const char* err = dlerror();

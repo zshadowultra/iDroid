@@ -1918,6 +1918,8 @@ static int adaptable_api(uint32_t api) {
     return api >= VK_API_VERSION_1_1 && api < VK_API_VERSION_1_3;
 }
 
+static uint32_t shown_api(const Physical* p);
+
 static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     Physical* p = map_get(&physicals, H(pd));
     if (p) return p;
@@ -1944,6 +1946,24 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     if (p->adapted)
         say("%s: Vulkan %u.%u.%u, shown as 1.3", props.deviceName, VK_API_VERSION_MAJOR(p->api),
             VK_API_VERSION_MINOR(p->api), VK_API_VERSION_PATCH(p->api));
+    // Raw vs effective, per physical device, whether or not adaptation engaged:
+    // a 1.3 driver is left alone, and that must read as ineligible, not unknown.
+    // No capability is added here beyond the existing verified-driver handling.
+    {
+        uint32_t effective = p->adapted ? shown_api(p) : p->api;
+        const char* reason = p->adapted ? "api_1_1_or_1_2"
+                             : !enabled() ? "adapter_disabled"
+                             : p->api >= VK_API_VERSION_1_3 ? "api_already_1_3_or_newer"
+                                                            : "api_below_1_1";
+        say("admission raw_api=%u.%u.%u effective_api=%u.%u.%u adapter_eligible=%d "
+            "adapter_active=%d eligibility=%s shaderInt64_adapter_reported=%d vendor=0x%x "
+            "device=0x%x driver_version=0x%x extensions=%u name=%s",
+            VK_API_VERSION_MAJOR(p->api), VK_API_VERSION_MINOR(p->api),
+            VK_API_VERSION_PATCH(p->api), VK_API_VERSION_MAJOR(effective),
+            VK_API_VERSION_MINOR(effective), VK_API_VERSION_PATCH(effective), p->adapted,
+            p->adapted, reason, p->int64, props.vendorID, props.deviceID, props.driverVersion,
+            p->next, props.deviceName);
+    }
     map_put(&physicals, H(pd), p);
     return p;
 }

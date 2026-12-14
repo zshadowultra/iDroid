@@ -323,6 +323,11 @@ final class ShaderPackManager {
         return last != null ? last : "shader_pack.zip";
     }
 
+    /** Installed override modules on disk, whether or not replacement is enabled. */
+    static int installedCount(Context c) {
+        return countSpvFiles(shadersRoot(c));
+    }
+
     private static int countSpvFiles(File dir) {
         if (dir == null || !dir.exists()) return 0;
         if (dir.isFile()) return dir.getName().endsWith(".spv") ? 1 : 0;
