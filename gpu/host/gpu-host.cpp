@@ -4211,9 +4211,14 @@ int main(int argc, char** argv) {
       idroid::driver::init_vulkan_driver(vulkan_driver);
   stage_end("driver_selection", driver_begin,
             g_vulkan_driver.used_fallback ? "fallback" : idroid::driver::mode_name(g_vulkan_driver.mode));
-  say("admission loader=%s fallback=%d shim_requested=%d profile=%s",
-      idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.used_fallback, driver != nullptr,
-      profile_auto ? "auto" : "off");
+  // The shim loads for a bundled driver, the adapter, or both (use_driver below).
+  // Adapter requested/loaded do not prove it is active: a Vulkan 1.3 driver is left alone.
+  say("admission loader=%s fallback=%d shim_requested=%d adapter_requested=%d "
+      "shim_loaded=%s adapter_loaded=%s adapter_active=%s profile=%s",
+      idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.used_fallback,
+      (driver != nullptr || adapt), adapt,
+      (driver != nullptr || adapt) ? "pending" : "0", adapt ? "pending" : "0",
+      adapt ? "unknown" : "0", profile_auto ? "auto" : "off");
   say("vulkan-driver: mode=%s name=\"%s\" fallback=%d (%s)",
       idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.driver_name.c_str(),
       g_vulkan_driver.used_fallback ? 1 : 0, g_vulkan_driver.detail.c_str());
@@ -4279,6 +4284,9 @@ int main(int argc, char** argv) {
     const auto shim_begin = stage_begin("driver_shim_load");
     const bool loaded = use_driver(driver, adapt);
     stage_end("driver_shim_load", shim_begin, loaded ? "ok" : "failed");
+    say("admission shim_requested=1 shim_loaded=%d adapter_requested=%d adapter_loaded=%d "
+        "adapter_active=%s",
+        loaded, adapt, (loaded && adapt), (loaded && adapt) ? "unknown" : "0");
     if (!loaded) return terminal("driver_shim_failed", 1);
   }
   signal(SIGPIPE, SIG_IGN);

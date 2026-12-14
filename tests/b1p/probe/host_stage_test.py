@@ -32,7 +32,8 @@ def main():
             'idroid::video::probe_hardware_decoders(', 'stage_end("decoder_init"',
             'stage_begin("device_profile_detection")', 'DeviceProfile::detect_current(',
             'stage_end("device_profile_detection"', 'name=device_profile_detection coverage=not_exercised',
-            'stage_begin("driver_shim_load")', 'use_driver(driver)', 'stage_end("driver_shim_load"',
+            'stage_begin("driver_shim_load")', 'use_driver(driver, adapt)', 'stage_end("driver_shim_load"',
+            'admission shim_requested=1 shim_loaded=%d adapter_requested=%d adapter_loaded=%d',
             'return terminal("driver_shim_failed", 1)')
     ordered(creation, 'coverage=unavailable reason=inside_device_create',
             'stage_begin("device_create")', 'rvg_graphics_device_create(&config, &device_)',
@@ -42,7 +43,13 @@ def main():
             'return terminal("host_start_failed", 1)', 'started.store(true, std::memory_order_release)',
             'say("ready")', 'say("listening on %s", path)', 'accept4(listener,')
     assert SOURCE.count('say("ready")') == 1, "unexpected second readiness marker"
-    print("B1-P probe: 4 GPU host source-order checks passed (runtime confirmation pending)")
+    # Shim reporting must match the load condition: bundled driver, adapter, or both.
+    # Adapter requested/loaded never claim active (a Vulkan 1.3 driver is left alone).
+    ordered(entry, 'shim_requested=%d adapter_requested=%d', '(driver != nullptr || adapt)',
+            'if (driver || adapt)', 'use_driver(driver, adapt)',
+            'adapter_active=%s', 'return terminal("driver_shim_failed", 1)')
+    assert "adapter_active=1" not in SOURCE and 'adapter_active=%d' not in SOURCE
+    print("B1-P probe: 5 GPU host source-order checks passed (runtime confirmation pending)")
 
 
 if __name__ == "__main__":

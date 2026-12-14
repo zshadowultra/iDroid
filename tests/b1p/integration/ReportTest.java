@@ -202,7 +202,7 @@ public final class ReportTest {
                           long versionCode, boolean cached) throws IOException {
         B1Probe probe = new B1Probe(new File(home, B1Probe.PARENT_ENTRY), Long.toString(versionCode), VERSION, 1, 1_000,
                 error -> { throw new AssertionError(error); });
-        B1Probe.Child child = probe.beforeLaunch(false, false, 2_000);
+        B1Probe.Child child = probe.beforeLaunch(new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES), 2_000);
         if (state != B1Probe.State.LAUNCH_FAILED) probe.started(child);
         if (output != null) {
             File log = new File(home, "gpu-probe.log");
@@ -224,6 +224,13 @@ public final class ReportTest {
         field(report, "gpu_probe.attempt_id", probe.attemptId());
         field(report, "gpu_probe.state", "measured");
         field(report, "gpu_probe.outcome", "refused");
+        field(report, "gpu_probe.child.1.driver", "system");
+        field(report, "gpu_probe.child.1.mode", "YES");
+        field(report, "gpu_probe.child.1.adapt", "false");
+        field(report, "gpu_probe.child.1.shim_requested", "false");
+        field(report, "gpu_probe.child_attempted_count", "1");
+        field(report, "gpu_probe.child_recorded_count", "1");
+        field(report, "gpu_probe.child_omitted_count", "0");
         field(report, "gpu_probe.child.1.state", state.label);
         field(report, "gpu_probe.child.1.elapsed_us", "50");
         field(report, "gpu_probe.elapsed_us", "100");
@@ -269,6 +276,40 @@ public final class ReportTest {
         Map<String, String> cached = probeFixture("06-cached-refusal", null, B1Probe.State.EXITED, true, 1, true);
         field(cached, "gpu_probe.cache_status", "cached_lookup_observed");
         field(cached, "gpu_probe.cached_lookup_count", "1");
+        // Seven-child phone matrix: later chosen PanVK attempt and adapter stay represented.
+        File sevenHome = folder();
+        B1Probe seven = new B1Probe(new File(sevenHome, B1Probe.PARENT_ENTRY), "10", VERSION, 1, 1_000,
+                error -> { throw new AssertionError(error); });
+        Gpu.Attempt[] matrix = {
+                new Gpu.Attempt(Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES),
+                new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
+                new Gpu.Attempt(Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES),
+                new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL)};
+        for (int i = 0; i < matrix.length; i++) {
+            B1Probe.Child child = seven.beforeLaunch(matrix[i], 2_000);
+            seven.started(child);
+            boolean last = i == matrix.length - 1;
+            seven.observe(child, last ? B1Probe.State.READY : B1Probe.State.EXITED,
+                    last ? B1Probe.State.READY : B1Probe.State.EXITED, 52_000, true, last ? null : 1, null);
+        }
+        seven.finish("EXPERIMENTAL", "host_ready", 101_000);
+        Map<String, String> sevenReport = fixture("07-seven-children", sevenHome, BUILD, null,
+                s -> source(null), "inconclusive");
+        field(sevenReport, "gpu_probe.outcome", "experimental");
+        field(sevenReport, "gpu_probe.child_attempted_count", "7");
+        field(sevenReport, "gpu_probe.child_recorded_count", "7");
+        field(sevenReport, "gpu_probe.child_omitted_count", "0");
+        field(sevenReport, "gpu_probe.child.4.driver", "system");
+        field(sevenReport, "gpu_probe.child.4.mode", "APPS");
+        field(sevenReport, "gpu_probe.child.4.adapt", "true");
+        field(sevenReport, "gpu_probe.child.4.shim_requested", "true");
+        field(sevenReport, "gpu_probe.child.6.mode", "SERVICES");
+        field(sevenReport, "gpu_probe.child.7.driver", "panvk");
+        field(sevenReport, "gpu_probe.child.7.mode", "EXPERIMENTAL");
+        field(sevenReport, "gpu_probe.child.7.state", "ready");
     }
 
     private void boundaries() throws IOException {

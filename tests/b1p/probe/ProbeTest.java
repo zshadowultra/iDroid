@@ -68,8 +68,11 @@ public final class ProbeTest {
         throw new AssertionError("missing field: " + key);
     }
 
+    private static final Gpu.Attempt SYSTEM_FULL =
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+
     private static B1Probe.Child started(B1Probe probe) {
-        B1Probe.Child child = probe.beforeLaunch(false, false, START);
+        B1Probe.Child child = probe.beforeLaunch(SYSTEM_FULL, START);
         probe.started(child);
         return child;
     }
@@ -80,7 +83,7 @@ public final class ProbeTest {
     }
 
     private static void launchFailed(Fixture f) throws IOException {
-        B1Probe.Child child = f.probe.beforeLaunch(false, false, START);
+        B1Probe.Child child = f.probe.beforeLaunch(SYSTEM_FULL, START);
         f.probe.observe(child, B1Probe.State.LAUNCH_FAILED, null, END, null, null,
                 new IOException("synthetic launch failure"));
         f.probe.finish("REFUSED", "launch_failed", END);
@@ -265,6 +268,47 @@ public final class ProbeTest {
         contains(f.record(), "\ndetail_truncated=yes\n");
     }
 
+    private static void sevenChildren(Fixture f) throws IOException {
+        // The phone matrix: every child represented, PanVK and the adapter distinct.
+        Gpu.Attempt[] matrix = {
+                new Gpu.Attempt(Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES),
+                SYSTEM_FULL,
+                new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
+                new Gpu.Attempt(Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES),
+                new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL)};
+        for (int i = 0; i < matrix.length; i++) {
+            B1Probe.Child child = f.probe.beforeLaunch(matrix[i], START);
+            f.probe.started(child);
+            boolean last = i == matrix.length - 1;
+            f.probe.observe(child, last ? B1Probe.State.READY : B1Probe.State.EXITED,
+                    last ? B1Probe.State.READY : B1Probe.State.EXITED, END, true, last ? null : 1, null);
+        }
+        f.probe.finish("EXPERIMENTAL", "host_ready", END);
+        String record = f.record();
+        contains(record, "child=2 driver=system mode=YES floor=full adapt=false shim_requested=false");
+        contains(record, "child=3 driver=panvk mode=EXPERIMENTAL floor=full adapt=false shim_requested=true");
+        contains(record, "child=4 driver=system mode=APPS floor=small adapt=true shim_requested=true");
+        contains(record, "child=6 driver=system mode=SERVICES floor=small adapt=false shim_requested=false");
+        contains(record, "child=7 driver=panvk mode=EXPERIMENTAL floor=small");
+        contains(record, "\nchild_attempted_count=7\nchild_recorded_count=7\nchild_omitted_count=0\n");
+        check(record.getBytes(StandardCharsets.UTF_8).length <= 16 * 1024, "seven-child record bound");
+    }
+
+    private static void omittedChildren(Fixture f) throws IOException {
+        for (int i = 0; i < B1Probe.MAX_CHILDREN + 1; i++) {
+            B1Probe.Child child = f.probe.beforeLaunch(SYSTEM_FULL, START);
+            f.probe.observe(child, B1Probe.State.EXITED, B1Probe.State.EXITED, END, true, 1, null);
+        }
+        f.probe.finish("REFUSED", "host_not_ready", END);
+        String record = f.record();
+        contains(record, "\nchild_attempted_count=" + (B1Probe.MAX_CHILDREN + 1)
+                + "\nchild_recorded_count=" + B1Probe.MAX_CHILDREN + "\nchild_omitted_count=1\n");
+        excludes(record, "child=" + (B1Probe.MAX_CHILDREN + 1) + " ");
+        check(record.getBytes(StandardCharsets.UTF_8).length <= 16 * 1024, "omission record bound");
+    }
+
     private static void run(String name, Case test) throws Exception {
         Path dir = Files.createTempDirectory("b1p-probe-");
         Fixture fixture = null;
@@ -286,12 +330,12 @@ public final class ProbeTest {
     public static void main(String[] args) throws Exception {
         String[] names = {"launch exception", "exit 0", "exit 23", "timeout terminated",
                 "timeout live", "interrupted wait", "empty output", "missing output", "256 KiB log",
-                "unknown prefix", "split UTF-8", "cached result", "two attempts", "sensitive output"};
+                "unknown prefix", "split UTF-8", "cached result", "two attempts", "sensitive output", "seven children", "omitted children"};
         Case[] tests = {ProbeTest::launchFailed, f -> exited(f, 0, "0"), f -> exited(f, 23, "23"),
                 f -> timeout(f, true), f -> timeout(f, false), ProbeTest::interrupted,
                 ProbeTest::emptyOutput, ProbeTest::missingOutput, ProbeTest::largeOutput,
                 ProbeTest::unknownPrefix, ProbeTest::splitUtf8, ProbeTest::cached,
-                ProbeTest::twoAttempts, ProbeTest::sensitive};
+                ProbeTest::twoAttempts, ProbeTest::sensitive, ProbeTest::sevenChildren, ProbeTest::omittedChildren};
         check(names.length == tests.length, "fixture name and test counts differ");
         for (int i = 0; i < tests.length; i++) run(names[i], tests[i]);
         System.out.println("B1-P probe: " + tests.length + " JVM fixtures passed");

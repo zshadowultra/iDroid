@@ -184,7 +184,6 @@ final class Gpu {
                 applyGpuEnv(gpuEnv, cfg, cacheDir, shadersDir, roundDriver);
                 for (Attempt a : order) {
                     boolean small = a.small;
-                    boolean turnip = a.driver == Driver.TURNIP;
                     // The frames go to this app's window through the relay the package carries for a
                     // host of another user (the development boot's): for this one it only connects.
                     // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -225,15 +224,14 @@ final class Gpu {
                     long from = log.length();
                     session.gpuRuntimeAttempt();
                     session.nativeMetrics.exportEnvironment(gpuEnv);
-                    if (a.adapt) record.note("vulkan_adapter=1");
-                    record.begin(gpuEnv, small, turnip, roundDriver != null);
+                    record.begin(gpuEnv, a, roundDriver != null);
                     Process p = launch(cmd, dir, log, small, gpuEnv);
                     session.gpuChildStarted(p);
                     // It listens once it has its device: a moment where there is one.
                     B1Probe.State state = awaitReadiness(p, log, from, SOCKET);
                     if (state == B1Probe.State.READY) {
                         record.outcome(log, from, p, state);
-                        record.ready(p, small);
+                        record.ready(p, a);
                         if (roundDriver != null) DriverManager.confirmBootHealthy(c);
                         Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                         remember(c, home, a.driver);
@@ -378,9 +376,9 @@ final class Gpu {
         Process p = null;
         B1Probe.State readiness = null;
         try {
-            if (!supportsHost()) return finishProbe(evidence, Probe.NO_HOST, "unsupported_sdk");
+            if (!supportsHost()) { record.cpu("unsupported_sdk"); return finishProbe(evidence, Probe.NO_HOST, "unsupported_sdk"); }
             File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
-            if (!host.exists()) return finishProbe(evidence, Probe.NO_HOST, "host_missing");
+            if (!host.exists()) { record.cpu("host_missing"); return finishProbe(evidence, Probe.NO_HOST, "host_missing"); }
             File home = Kernel.home(c);
             File cacheDir = DeviceProfile.gpuCacheDir(c);
             File shadersDir = DeviceProfile.shadersOverrideDir(c);
@@ -397,7 +395,6 @@ final class Gpu {
             probeEnv.put("IDROID_NATIVE_LIB_DIR", libs);
             applyGpuEnv(probeEnv, cfg, cacheDir, shadersDir);
             for (Attempt a : attempts(c, home, Device.current(c))) {
-                boolean turnip = a.driver == Driver.TURNIP;
                 List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd,
                         "-v",
@@ -407,10 +404,9 @@ final class Gpu {
                         SOCKET + "-probe");
                 p = null;
                 readiness = null;
-                child = evidence.beforeLaunch(turnip, a.small, System.nanoTime());
+                child = evidence.beforeLaunch(a, System.nanoTime());
                 long from = log.length();
-                if (a.adapt) record.note("vulkan_adapter=1");
-                record.begin(probeEnv, a.small, turnip, false);
+                record.begin(probeEnv, a, false);
                 p = launch(cmd, dir, log, a.small, probeEnv);
                 if (cleanOutput) bindProbeOutput(evidence, log);
                 evidence.started(child);
@@ -421,22 +417,25 @@ final class Gpu {
                 record.outcome(log, from, p, readiness);
                 child = null;
                 if (readiness == B1Probe.State.READY) {
+                    record.resolved(a);
                     remember(c, home, a.driver);
                     return finishProbe(evidence, a.probe, "host_ready");
                 }
-                appendProbeStatus(log, turnip, a.small, exitCode, ended);
+                appendProbeStatus(log, a, exitCode, ended);
                 if (!ended) break;
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
         } catch (IOException | InterruptedException e) {
             String reason = recordProbeFailure(evidence, child, p, readiness, e);
             Log.w(TAG, "the GPU's host did not start", e);
+            record.cpu(reason);
             return finishProbe(evidence, Probe.REFUSED, reason);
         } catch (RuntimeException e) {
             String reason = recordProbeFailure(evidence, child, p, readiness, e);
             evidence.finish("unavailable", reason, System.nanoTime());
             throw e;
         }
+        record.cpu("host_not_ready");
         return finishProbe(evidence, Probe.REFUSED, "host_not_ready");
     }
 
@@ -477,10 +476,10 @@ final class Gpu {
         return new ProbeResult(result, evidence);
     }
 
-    private static void appendProbeStatus(File log, boolean turnip, boolean small, int exitCode, boolean ended) {
-        String driverLabel = turnip ? "turnip" : "system";
-        String msg = "gpu-host: probe attempt failed (driver=" + driverLabel
-                + (small ? ", small-floor" : "")
+    private static void appendProbeStatus(File log, Attempt a, int exitCode, boolean ended) {
+        String msg = "gpu-host: probe attempt failed (driver=" + a.driver.id
+                + ", mode=" + a.probe + ", adapt=" + a.adapt
+                + (a.small ? ", small-floor" : "")
                 + (exitCode >= 0 ? ", exit=" + exitCode : (ended ? ", timeout" : ", hung"))
                 + ")\n";
         try (OutputStream out = new FileOutputStream(log, true)) {
@@ -512,6 +511,11 @@ final class Gpu {
 
         String name() {
             return driver.label + (adapt ? " through the 1.3 adapter" : "");
+        }
+
+        /** The host loads libidroid_vulkan.so for a bundled driver, the adapter, or both. */
+        boolean shimRequested() {
+            return driver != Driver.SYSTEM || adapt;
         }
     }
 

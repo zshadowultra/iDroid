@@ -268,6 +268,7 @@ final class B1Report {
         String recordedOutcome = fields.get("outcome");
         String outcome = recordedOutcome == null ? "" : recordedOutcome.toLowerCase(Locale.ROOT);
         if (!("pending".equals(outcome) || "yes".equals(outcome) || "apps".equals(outcome)
+                || "services".equals(outcome) || "experimental".equals(outcome)
                 || "no_host".equals(outcome) || "refused".equals(outcome) || "unavailable".equals(outcome))) {
             state("", UNAVAILABLE, "parent_record_invalid");
             return;
@@ -287,7 +288,7 @@ final class B1Report {
                 "detail_raw_fallback", "detail_parent_fallback"}) put(key, fields.get(key));
         String cached = fields.get("cached_lookup_count");
         put("cache_status", cached == null ? null : "0".equals(cached) ? "fresh_only" : "cached_lookup_observed");
-        boolean[][] childSeen = new boolean[2][4];
+        boolean[][] childSeen = new boolean[2][B1Probe.MAX_CHILDREN];
         int detail = 0;
         for (String line : probe.lines()) {
             if (line.startsWith("detail_line=")) {
@@ -297,6 +298,22 @@ final class B1Report {
                 probeChild(line, childSeen);
             }
         }
+        // Distinct represented children (launch or outcome), plus explicit omission accounting:
+        // parent-record omissions were never written as lines; report omissions were over the cap.
+        java.util.Set<Integer> represented = new java.util.HashSet<>();
+        for (int i = 0; i < B1Probe.MAX_CHILDREN; i++)
+            if (childSeen[0][i] || childSeen[1][i]) represented.add(i + 1);
+        put("child_attempted_count", fields.get("child_attempted_count"));
+        put("child_recorded_count", represented.size());
+        int parentOmitted = parseCount(fields.get("child_omitted_count"));
+        put("child_omitted_count", parentOmitted + probeChildOmitted);
+    }
+
+    private int probeChildOmitted;
+
+    private static int parseCount(String value) {
+        try { return value == null ? 0 : Math.max(0, Integer.parseInt(value)); }
+        catch (NumberFormatException ignored) { return 0; }
     }
 
     private void probeChild(String line, boolean[][] seen) {
@@ -306,14 +323,18 @@ final class B1Report {
             if (eq > 0) fields.put(word.substring(0, eq), word.substring(eq + 1));
         }
         String child = fields.get("child");
-        if (child == null || !child.matches("[1-4]")) return;
+        if (child == null || !child.matches("[1-9][0-9]*")) { probeChildOmitted++; return; }
+        int number;
+        try { number = Integer.parseInt(child); }
+        catch (NumberFormatException ignored) { probeChildOmitted++; return; }
+        if (number > B1Probe.MAX_CHILDREN) { probeChildOmitted++; return; }
         boolean outcome = line.startsWith("gpu-probe: outcome ");
-        int index = child.charAt(0) - '1';
+        int index = number - 1;
         if (seen[outcome ? 1 : 0][index]) return;
         seen[outcome ? 1 : 0][index] = true;
         String[] keys = outcome
                 ? new String[]{"state", "readiness", "elapsed_us", "exit", "ended", "stuck", "process_state"}
-                : new String[]{"driver", "floor", "child_started"};
+                : new String[]{"driver", "mode", "floor", "adapt", "shim_requested", "child_started"};
         for (String key : keys) {
             String value = fields.get(key);
             put("child." + child + '.' + key, "na".equals(value) || value == null || value.length() > 32 ? null : value);
