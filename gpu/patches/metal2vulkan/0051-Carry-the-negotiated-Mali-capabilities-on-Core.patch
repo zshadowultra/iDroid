@@ -19,13 +19,13 @@ against the pinned metal2vulkan sources before it is trusted beyond CI.
  1 file changed, 21 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 6cad80180f15db3b90f488c1b6744bf5f3076a07..24176ed4bcfdf3dc5b142e165e0624366b9eb29a 100644
+index 11896ca6dd878cecac5b3f10bac586974ad62144..306b6aabbff7aa04ec7dd9e289e1e9e4236a2e98 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -272,6 +272,10 @@ pub(crate) struct Core {
-     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
-     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
-     pub(crate) adreno_two_subpasses: bool,
+@@ -281,6 +281,10 @@ pub(crate) struct Core {
+     /// bind, the image of a texture since released; bound again before the draw, it sampled its
+     /// texture.
+     pub(crate) rebinds_arrays: bool,
 +    /// Optional Vulkan capabilities negotiated dynamically for non-Adreno mobile drivers
 +    /// such as Arm Mali-G610 Valhall (`crate::mali_compat`).
 +    optional_caps: crate::mali_compat::OptionalCaps,
@@ -33,7 +33,7 @@ index 6cad80180f15db3b90f488c1b6744bf5f3076a07..24176ed4bcfdf3dc5b142e165e062436
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -1002,6 +1006,11 @@ impl Device {
+@@ -1012,6 +1016,11 @@ impl Device {
          imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
              && coherence.is_some()
              && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
@@ -45,16 +45,16 @@ index 6cad80180f15db3b90f488c1b6744bf5f3076a07..24176ed4bcfdf3dc5b142e165e062436
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -1041,6 +1050,8 @@ impl Device {
-             unified_memory,
+@@ -1052,6 +1061,8 @@ impl Device {
              fill_skips,
              adreno_two_subpasses,
+             rebinds_arrays,
 +            optional_caps,
 +            attachment_read_mode,
              counters,
              ticks,
              calibrated,
-@@ -2110,6 +2121,16 @@ impl Core {
+@@ -2121,6 +2132,16 @@ impl Core {
          self.fill_skips
      }
  

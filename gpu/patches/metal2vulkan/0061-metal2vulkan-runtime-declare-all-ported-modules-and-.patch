@@ -21,7 +21,7 @@ wiring from a single clean-room entry point.
  create mode 100644 crates/metal2vulkan-runtime/src/mobile_tier.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index c0b19475d039806a7e18729e7a55c13c5b80d8b1..674759f929d2e1d732ae6e8a057098e4d113aa05 100644
+index d64d6e0cac139b4d03bc8cf6bf88aa58e7f7d93b..b7a8c3f18416704934847fffe0756a0c14a203bd 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -28,6 +28,13 @@ mod depth_stencil;

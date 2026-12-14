@@ -56,7 +56,7 @@ Signed-off-by: Xingjian <xingjian.zhang@qq.com>
  12 files changed, 546 insertions(+), 73 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 4ce48453202fb216e7d1dfb81a0b6a80b2cf9dc4..8961543bb5890251476abd3aa48a7495840a2c0a 100644
+index cae3e89686922c201f82cfcc4e0b5090b1ea19ae..22bba3c89a07900d0417c2f1ef62f59e46eba7c0 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -3089,7 +3089,8 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
@@ -157,10 +157,10 @@ index a8fec1963a5f841c166484006ba6199620356772..a8b0362e6efb98d3d3cd0d8da329dffb
                  &formats_load,
                  core.planes_layout.unwrap_or(core.layout),
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index d7881012d10483ef93bf7844afce43ec5f3dd538..bad60d2729b171c5399e99f4d9e5ec8c77be5770 100644
+index fa3486b675ffaf051f0454f7330e430825b96367..8fffa33a72419dafc3f1da14d303c4573d6ac81b 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -737,8 +737,12 @@ impl StandIn {
+@@ -742,8 +742,12 @@ impl StandIn {
      }
  }
  
@@ -174,7 +174,7 @@ index d7881012d10483ef93bf7844afce43ec5f3dd538..bad60d2729b171c5399e99f4d9e5ec8c
      pub(crate) rt: Texture,
      pub(crate) rt_index: u32,
      pub(crate) chroma: Texture,
-@@ -750,7 +754,12 @@ pub(crate) struct YCbCrTarget {
+@@ -755,7 +759,12 @@ pub(crate) struct YCbCrTarget {
      /// recording after the first layout barrier and `end()` are infallible.
      pub(crate) load_push: [u8; 8],
      pub(crate) store_push: [u8; 8],
@@ -187,7 +187,7 @@ index d7881012d10483ef93bf7844afce43ec5f3dd538..bad60d2729b171c5399e99f4d9e5ec8c
  }
  
  /// One attachment of a checked pass.
-@@ -1033,10 +1042,11 @@ impl Pass {
+@@ -1046,10 +1055,11 @@ impl Pass {
      ///
      /// Err: [`Refusal::OtherDevice`] for another device's texture or visibility result buffer;
      /// [`Refusal::AttachmentUsage`]; [`Refusal::AttachmentPlace`]; [`Refusal::AttachmentFormat`];
@@ -201,7 +201,7 @@ index d7881012d10483ef93bf7844afce43ec5f3dd538..bad60d2729b171c5399e99f4d9e5ec8c
      /// [`Error::Vulkan`] where an attachment's view, a stand-in, or a backing target cannot be
      /// made.
      pub(crate) fn check(device: &crate::Device, d: &RenderPassDescriptor) -> Result<Pass, Error> {
-@@ -1078,7 +1088,7 @@ impl Pass {
+@@ -1091,7 +1101,7 @@ impl Pass {
                      pixel_format: pf,
                  }));
              }
@@ -210,7 +210,7 @@ index d7881012d10483ef93bf7844afce43ec5f3dd538..bad60d2729b171c5399e99f4d9e5ec8c
                  if c.level != 0 || c.slice != 0 || c.depth_plane != 0 || layers != 1 {
                      return Err(Error::Refused(Refusal::AttachmentPlace {
                          level: c.level,
-@@ -1093,6 +1103,7 @@ impl Pass {
+@@ -1106,6 +1116,7 @@ impl Pass {
                          (
                              rt_att,
                              Some(Box::new(YCbCrTarget {
@@ -218,7 +218,7 @@ index d7881012d10483ef93bf7844afce43ec5f3dd538..bad60d2729b171c5399e99f4d9e5ec8c
                                  rt,
                                  rt_index,
                                  chroma,
-@@ -1102,7 +1113,9 @@ impl Pass {
+@@ -1115,7 +1126,9 @@ impl Pass {
                                  store: c.store_action != StoreAction::DontCare,
                                  load_push: [0; 8],
                                  store_push: [0; 8],
@@ -229,12 +229,12 @@ index d7881012d10483ef93bf7844afce43ec5f3dd538..bad60d2729b171c5399e99f4d9e5ec8c
                          )
                      }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index f0892a8eb5aed680b3d02a8f4250207988529348..e7ec603d1aa9b71027da2f5350fdd9d0b69d29af 100644
+index d813a443fc256e2a813b35ecdab2d052a33ebca2..a814d2e154c2bd10072deb9acd6bc21ce7c33396 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1110,48 +1110,72 @@ fn begin(
+@@ -1137,48 +1137,72 @@ fn begin(
      descriptor: &RenderPassDescriptor,
- ) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
+ ) -> Result<Recording, Error> {
      let mut pass = Pass::check(&building.device, descriptor)?;
 -    let ycbcr_load_pipe = match pass
 -        .colors
@@ -297,7 +297,7 @@ index f0892a8eb5aed680b3d02a8f4250207988529348..e7ec603d1aa9b71027da2f5350fdd9d0
 +        .any(|t| t.ycbcr.as_ref().is_some_and(|y| y.load));
      // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
      if !core.feedback_loop {
-         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+         pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
      }
      // Pre-allocate all YCbCr helper parameter blocks before any state marks or layout moves so a
      // ring allocation failure leaves the command buffer untouched.
@@ -332,7 +332,7 @@ index f0892a8eb5aed680b3d02a8f4250207988529348..e7ec603d1aa9b71027da2f5350fdd9d0
              }
          }
      }
-@@ -1234,7 +1258,7 @@ fn begin(
+@@ -1261,7 +1285,7 @@ fn begin(
      let opens = building.opens_command_buffer();
      let command = building.ordered_command()?;
      // Bind set 2 before state marks and layout moves so nothing after this point can fail.
@@ -341,7 +341,7 @@ index f0892a8eb5aed680b3d02a8f4250207988529348..e7ec603d1aa9b71027da2f5350fdd9d0
          // SAFETY: `command` is the current segment's, recording.
          unsafe { building.bind_planes(core, command, vk::PipelineBindPoint::GRAPHICS) }?;
      }
-@@ -1341,7 +1365,7 @@ fn begin(
+@@ -1383,7 +1407,7 @@ fn begin(
          }
          building.count(Metric::OtherBarriers);
      }
@@ -350,7 +350,7 @@ index f0892a8eb5aed680b3d02a8f4250207988529348..e7ec603d1aa9b71027da2f5350fdd9d0
          let sync = [vk::MemoryBarrier2::default()
              .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
              .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-@@ -1366,7 +1390,7 @@ fn begin(
+@@ -1408,7 +1432,7 @@ fn begin(
                      core,
                      building,
                      command,
@@ -359,7 +359,7 @@ index f0892a8eb5aed680b3d02a8f4250207988529348..e7ec603d1aa9b71027da2f5350fdd9d0
                      &y.load_push,
                      &atts,
                      t.attachment.extent,
-@@ -5649,15 +5673,40 @@ impl RenderCommandEncoder {
+@@ -5821,15 +5845,40 @@ impl RenderCommandEncoder {
                          );
                          building.count(Metric::OtherBarriers);
                      }
@@ -583,10 +583,10 @@ index d0304ba396174a1c5f04103a879cadad4ea904bc..a6579d9d51db128245c71cd01dc3761c
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index f09a47007e904af25d8927af31ca2e71e80f6fd0..012f66fa7447d233dd64c376317be9bf3a60f136 100644
+index 34ccd15dc98432fcbde92777181f5700d4c493ae..a1dd937c8d07b147d78bde4fb2559f16deff1316 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -318,6 +318,13 @@ struct Planes {
+@@ -316,6 +316,13 @@ struct Planes {
      render_target: Mutex<Option<Texture>>,
  }
  
@@ -600,7 +600,7 @@ index f09a47007e904af25d8927af31ca2e71e80f6fd0..012f66fa7447d233dd64c376317be9bf
  impl Drop for Planes {
      fn drop(&mut self) {
          if let Some(element) = self.element {
-@@ -6085,8 +6092,9 @@ impl Texture {
+@@ -6083,8 +6090,9 @@ impl Texture {
          self.view(pixel_format, texture_type, levels, slices, swizzle, index)
      }
  
@@ -612,7 +612,7 @@ index f09a47007e904af25d8927af31ca2e71e80f6fd0..012f66fa7447d233dd64c376317be9bf
      /// view in the luma texture's second set-1 element (`luma_index + TEXTURES`), requiring no
      /// extra consumer texture index.
      pub(crate) fn ycbcr_render_target(
-@@ -6094,7 +6102,7 @@ impl Texture {
+@@ -6092,7 +6100,7 @@ impl Texture {
          device: &Device,
      ) -> Result<Option<(Texture, Texture, u32)>, Error> {
          let d = &self.inner.descriptor;
@@ -621,7 +621,7 @@ index f09a47007e904af25d8927af31ca2e71e80f6fd0..012f66fa7447d233dd64c376317be9bf
              return Ok(None);
          }
          if !d.usage.contains(TextureUsage::RENDER_TARGET) {
-@@ -8648,23 +8656,24 @@ impl Buffer {
+@@ -8646,23 +8654,24 @@ impl Buffer {
          }
          // A plane texture holds no image a pass renders or a shader writes (Vulkan's YCbCr
          // conversion image takes neither an attachment nor a storage view), except `RGB8_444_2P`
@@ -655,7 +655,7 @@ index f09a47007e904af25d8927af31ca2e71e80f6fd0..012f66fa7447d233dd64c376317be9bf
              {
                  let cause = if declared.contains(TextureUsage::RENDER_TARGET) {
                      YCbCrPlanesGap::RenderTarget
-@@ -8688,7 +8697,7 @@ impl Buffer {
+@@ -8686,7 +8695,7 @@ impl Buffer {
              }));
          }
          let word = TextureWord::of_ycbcr(pf, d.swizzle, range, matrix).ok_or_else(gap)?;

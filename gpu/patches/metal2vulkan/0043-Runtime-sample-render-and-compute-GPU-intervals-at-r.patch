@@ -435,12 +435,12 @@ index 0000000000000000000000000000000000000000..c50f8745124230957a4ab64649f0a399
 +    assert!(trace.line(None, None, 0, |_| unreachable!()).is_none());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..1f3f86dc7dccb2941ff629715218b55f6c07ed54 100644
+index 7238d72deccfb528e42bad10cc61d7aceafc9269..24de8ca2f0dfbb08f1d87e19e74b84905ead2da3 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1403,6 +1403,9 @@ fn begin(
-             building.count(Metric::OtherBarriers);
+@@ -1257,6 +1257,9 @@ fn begin(
          }
+         building.count(Metric::OtherBarriers);
      }
 +    if let Some(trace) = building.pass_trace() {
 +        trace.render(device, command, &pass, descriptor);
@@ -448,7 +448,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..1f3f86dc7dccb2941ff629715218b55f
      // SAFETY: the command buffer records outside any render pass and keeps each attachment's
      // texture until it retires; each attachment, and each stand-in, is in the layout the pass
      // names.
-@@ -5467,6 +5470,9 @@ impl RenderCommandEncoder {
+@@ -5255,6 +5258,9 @@ impl RenderCommandEncoder {
          // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
          // into while the encoder holds it.
          unsafe { self.pass.end(&core.device, self.command) };
@@ -458,7 +458,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..1f3f86dc7dccb2941ff629715218b55f
          building.count(Metric::RenderingInterrupts);
          let recorded = record(building, core);
          // SAFETY: the command buffer records outside any rendering and keeps each attachment's
-@@ -5525,6 +5531,9 @@ impl RenderCommandEncoder {
+@@ -5313,6 +5319,9 @@ impl RenderCommandEncoder {
              self.results.end(device, self.command);
              self.pass.end(device, self.command);
          }

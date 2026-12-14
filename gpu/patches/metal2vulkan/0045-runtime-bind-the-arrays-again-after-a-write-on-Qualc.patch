@@ -36,8 +36,8 @@ Signed-off-by: girlyoulookthebest <36124063+girlyoulookthebest@users.noreply.git
  crates/metal2vulkan-runtime/src/arrays.rs     | 28 +++++++++++-
  crates/metal2vulkan-runtime/src/command.rs    | 45 ++++++++++++++++---
  crates/metal2vulkan-runtime/src/device.rs     | 11 +++++
- .../src/render_encoder.rs                     |  4 +-
- 4 files changed, 79 insertions(+), 9 deletions(-)
+ .../src/render_encoder.rs                     |  2 +-
+ 4 files changed, 78 insertions(+), 8 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
 index 88e862d7c883b81875d712f5ef45162be4ee185c..edfc4a72fdfe828f5d21a020fe9a9533aa55c428 100644
@@ -281,19 +281,10 @@ index 6cad80180f15db3b90f488c1b6744bf5f3076a07..11896ca6dd878cecac5b3f10bac58697
              ticks,
              calibrated,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 0fa0ca53867fc0c32ee4db26571bea80d1ce466a..a85112000bb494139250344599ebc5dc11555015 100644
+index d658688363b0908096fc8f8eae931e631188c157..aeef46ae4f73695cf25d0790a110c72472d312a5 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1486,7 +1486,7 @@ unsafe fn record_ycbcr_draw(
-         .render_area(area)
-         .layer_count(1)
-         .color_attachments(attachments);
--    let (bind, first) = building.bind_graphics(pipeline);
-+    let (bind, first) = building.bind_graphics(core, pipeline);
-     // SAFETY: caller's contract.
-     unsafe {
-         device.cmd_begin_rendering(command, &info);
-@@ -4263,7 +4263,7 @@ impl RenderCommandEncoder {
+@@ -4058,7 +4058,7 @@ impl RenderCommandEncoder {
          }
          self.wrote |= writes_memory;
          (self.drew, self.pass_drew) = (true, true);

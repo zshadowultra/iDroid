@@ -48,7 +48,7 @@ Signed-off-by: Maximilian Weimann <105636539+mxwmnn@users.noreply.github.com>
  15 files changed, 903 insertions(+), 55 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 63b3869efc419ba718bf1c5fe7cff7f1a588aca3..4ce48453202fb216e7d1dfb81a0b6a80b2cf9dc4 100644
+index d86c2d6cbe66a5100f7f8a1503129e35fda7c044..cae3e89686922c201f82cfcc4e0b5090b1ea19ae 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -3088,8 +3088,17 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
@@ -252,10 +252,10 @@ index 8b253c2c77ee3c3598f65559597f97a4f3489a61..a8fec1963a5f841c166484006ba61996
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec5f3dd538 100644
+index a31b789c3dc6921adb917b560d3a924244b41841..fa3486b675ffaf051f0454f7330e430825b96367 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -737,6 +737,22 @@ impl StandIn {
+@@ -742,6 +742,22 @@ impl StandIn {
      }
  }
  
@@ -278,7 +278,7 @@ index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec
  /// One attachment of a checked pass.
  pub(crate) struct Target {
      pub(crate) texture: Texture,
-@@ -754,6 +770,8 @@ pub(crate) struct Target {
+@@ -759,6 +775,8 @@ pub(crate) struct Target {
      /// Where it is a marked plane in a pass that mixes it ([`mixes_linear`]): the stand-in the pass
      /// renders into in its place. Its own layout stays its home, general.
      pub(crate) stand_in: Option<StandIn>,
@@ -287,7 +287,7 @@ index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec
  }
  
  impl Target {
-@@ -1015,11 +1033,14 @@ impl Pass {
+@@ -1028,11 +1046,14 @@ impl Pass {
      ///
      /// Err: [`Refusal::OtherDevice`] for another device's texture or visibility result buffer;
      /// [`Refusal::AttachmentUsage`]; [`Refusal::AttachmentPlace`]; [`Refusal::AttachmentFormat`];
@@ -305,7 +305,7 @@ index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec
          let gap = |kind| Error::Unsupported(Gap::RenderPass { kind });
          // Metal's 0 and 1 both render the attachment's slice alone.
          let layers = d.render_target_array_length.max(1);
-@@ -1057,7 +1078,45 @@ impl Pass {
+@@ -1070,7 +1091,45 @@ impl Pass {
                      pixel_format: pf,
                  }));
              }
@@ -352,7 +352,7 @@ index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec
              let resolve = match (
                  resolving(c.store_action, c.resolve_texture.is_some())?,
                  &c.resolve_texture,
-@@ -1096,9 +1155,17 @@ impl Pass {
+@@ -1109,9 +1168,17 @@ impl Pass {
              };
              let clear = match c.load_action {
                  LoadAction::Clear => vk::ClearValue {
@@ -373,7 +373,7 @@ index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec
                              .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
                      },
                  },
-@@ -1114,14 +1181,16 @@ impl Pass {
+@@ -1127,14 +1194,16 @@ impl Pass {
              };
              any_resolve |= resolve.is_some();
              colors.resize_with(index + 1, || None);
@@ -392,7 +392,7 @@ index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec
          }
          let z = &d.depth_attachment;
          let depth = match &z.texture {
-@@ -1606,6 +1675,7 @@ fn target(
+@@ -1728,6 +1797,7 @@ fn target(
          clear,
          resolve,
          stand_in: None,
@@ -401,13 +401,13 @@ index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..d7881012d10483ef93bf7844afce43ec
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f4250207988529348 100644
+index f332f18c18e98c5becfb50ba0da395a0e3bb46d6..d813a443fc256e2a813b35ecdab2d052a33ebca2 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1109,11 +1109,52 @@ fn begin(
+@@ -1136,11 +1136,52 @@ fn begin(
      core: &Arc<Core>,
      descriptor: &RenderPassDescriptor,
- ) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
+ ) -> Result<Recording, Error> {
 -    let mut pass = Pass::check(core, descriptor)?;
 +    let mut pass = Pass::check(&building.device, descriptor)?;
 +    let ycbcr_load_pipe = match pass
@@ -436,7 +436,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
 +    };
      // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
      if !core.feedback_loop {
-         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+         pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
      }
 +    // Pre-allocate all YCbCr helper parameter blocks before any state marks or layout moves so a
 +    // ring allocation failure leaves the command buffer untouched.
@@ -458,7 +458,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
      // The attachments, and where the pass resolves the resolve textures, which the pass writes:
      // a pass that resolves nothing walks no resolve.
      let resolves = || {
-@@ -1122,9 +1163,16 @@ fn begin(
+@@ -1149,9 +1190,16 @@ fn begin(
              .into_iter()
              .flatten()
      };
@@ -476,7 +476,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
              .map(|texture| {
                  (
                      Reached::Texture(TextureObject::object(texture)),
-@@ -1132,11 +1180,33 @@ fn begin(
+@@ -1159,11 +1207,33 @@ fn begin(
                  )
              })
      };
@@ -510,7 +510,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
      }
      if pass.resolving {
          for r in pass.resolves() {
-@@ -1160,29 +1230,43 @@ fn begin(
+@@ -1187,29 +1257,43 @@ fn begin(
              .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
          building.places(places)?;
      }
@@ -559,8 +559,8 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
 +    building.overs_after(overs_after_direct(), false);
      building.count(Metric::Passes);
      let earlier = [memory_barrier(Reach::Commands)];
-     let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
-@@ -1257,6 +1341,44 @@ fn begin(
+     let full_area = pass.render_area.offset == vk::Offset2D { x: 0, y: 0 }
+@@ -1299,6 +1383,44 @@ fn begin(
          }
          building.count(Metric::OtherBarriers);
      }
@@ -602,11 +602,11 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
 +            building.count(Metric::OtherBarriers);
 +        }
 +    }
-     // SAFETY: the command buffer records outside any render pass and keeps each attachment's
-     // texture until it retires; each attachment, and each stand-in, is in the layout the pass
-     // names.
-@@ -1264,6 +1386,65 @@ fn begin(
-     Ok((pass, command, visibility))
+     if let Some(trace) = building.pass_trace() {
+         trace.render(device, command, &pass, descriptor);
+     }
+@@ -1328,6 +1450,65 @@ fn begin(
+     })
  }
  
 +/// Records one fullscreen helper draw (`LoadRgb84442p` or `StoreRgb84442p`) over `extent`.
@@ -641,7 +641,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
 +        .render_area(area)
 +        .layer_count(1)
 +        .color_attachments(attachments);
-+    let (bind, first) = building.bind_graphics(pipeline);
++    let (bind, first) = building.bind_graphics(core, pipeline);
 +    // SAFETY: caller's contract.
 +    unsafe {
 +        device.cmd_begin_rendering(command, &info);
@@ -671,7 +671,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
  impl RenderCommandEncoder {
      fn building(&mut self) -> &mut Building {
          self.building
-@@ -4634,12 +4815,18 @@ impl RenderCommandEncoder {
+@@ -4726,12 +4907,18 @@ impl RenderCommandEncoder {
              // read of another of the surface's planes (which share one hazard id) does not reach
              // what the stand-in renders.
              let image = (!texture.texels()).then(|| texture.image());
@@ -692,7 +692,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
              let Some(target) = rendered.next() else {
                  continue;
              };
-@@ -4763,6 +4950,7 @@ impl RenderCommandEncoder {
+@@ -4855,6 +5042,7 @@ impl RenderCommandEncoder {
              };
              let readable = shaped
                  && target.stand_in.is_none()
@@ -700,7 +700,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..f0892a8eb5aed680b3d02a8f42502079
                  && texture.attachment_reads()
                  && texture.base() == [a.level, a.layer]
                  && texture.second_resource_id().index != 0
-@@ -5385,6 +5573,113 @@ impl RenderCommandEncoder {
+@@ -5557,6 +5745,113 @@ impl RenderCommandEncoder {
              (core.counters).plane_copied(false, s.bytes(self.pass.reach));
              building.owe_pass();
          }
@@ -939,10 +939,10 @@ index 1aef2fd0d79ca9f5b53fc52af5b84072f93cc31f..d0304ba396174a1c5f04103a879cadad
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 9db42bda00038a5c19a15794e24e66fd5e1874e7..f09a47007e904af25d8927af31ca2e71e80f6fd0 100644
+index 8f8ff5dbeb9b69acbb361abc28f6a9adf1e1817d..34ccd15dc98432fcbde92777181f5700d4c493ae 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -313,6 +313,9 @@ struct Planes {
+@@ -311,6 +311,9 @@ struct Planes {
      /// sampled view: an alpha plane's, read with its byte in every lane (the mapping
      /// `metal::format::second_plane` names). It goes before the plane's image.
      element: Option<vk::ImageView>,
@@ -952,7 +952,7 @@ index 9db42bda00038a5c19a15794e24e66fd5e1874e7..f09a47007e904af25d8927af31ca2e71
  }
  
  impl Drop for Planes {
-@@ -1469,7 +1472,13 @@ impl Drop for TextureInner {
+@@ -1467,7 +1470,13 @@ impl Drop for TextureInner {
          }
          match (self.index, &self.body) {
              (Some(at), Body::Image(image)) => {
@@ -967,7 +967,7 @@ index 9db42bda00038a5c19a15794e24e66fd5e1874e7..f09a47007e904af25d8927af31ca2e71
                  core.pool.release(core, Free::TextureIndex(at, second));
              }
              (Some(at), Body::Texels(_)) => core.pool.release(core, Free::TexelIndex(at)),
-@@ -6076,6 +6085,59 @@ impl Texture {
+@@ -6074,6 +6083,59 @@ impl Texture {
          self.view(pixel_format, texture_type, levels, slices, swizzle, index)
      }
  
@@ -1027,7 +1027,7 @@ index 9db42bda00038a5c19a15794e24e66fd5e1874e7..f09a47007e904af25d8927af31ca2e71
      /// The view [`Texture::new_texture_view_with_swizzle`] makes, of `swizzle` where the call
      /// states one, else reading as this texture does ([`Texture::new_texture_view`]).
      fn view(
-@@ -8585,19 +8647,25 @@ impl Buffer {
+@@ -8583,19 +8645,25 @@ impl Buffer {
              return planes_gap(YCbCrPlanesGap::SecondPlaneArray);
          }
          // A plane texture holds no image a pass renders or a shader writes (Vulkan's YCbCr
@@ -1065,7 +1065,7 @@ index 9db42bda00038a5c19a15794e24e66fd5e1874e7..f09a47007e904af25d8927af31ca2e71
                  let cause = if declared.contains(TextureUsage::RENDER_TARGET) {
                      YCbCrPlanesGap::RenderTarget
                  } else {
-@@ -8620,18 +8688,22 @@ impl Buffer {
+@@ -8618,18 +8686,22 @@ impl Buffer {
              }));
          }
          let word = TextureWord::of_ycbcr(pf, d.swizzle, range, matrix).ok_or_else(gap)?;
@@ -1091,7 +1091,7 @@ index 9db42bda00038a5c19a15794e24e66fd5e1874e7..f09a47007e904af25d8927af31ca2e71
              ..d
          };
          let answered = Answered {
-@@ -8640,6 +8712,7 @@ impl Buffer {
+@@ -8638,6 +8710,7 @@ impl Buffer {
              planes: Box::new(Planes {
                  plane: chroma,
                  element: None,
@@ -1099,7 +1099,7 @@ index 9db42bda00038a5c19a15794e24e66fd5e1874e7..f09a47007e904af25d8927af31ca2e71
              }),
          };
          let (offset, bytes_per_row) = planes[0];
-@@ -8715,6 +8788,7 @@ impl Buffer {
+@@ -8713,6 +8786,7 @@ impl Buffer {
              planes: Box::new(Planes {
                  plane: alpha,
                  element,

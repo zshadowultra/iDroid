@@ -34,7 +34,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  10 files changed, 493 insertions(+), 62 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 8961543bb5890251476abd3aa48a7495840a2c0a..22bba3c89a07900d0417c2f1ef62f59e46eba7c0 100644
+index 4fa03cb0d323442cb7bd5ca3b17f0359bb9b201e..88039977050f7f2d442b18a7e10b9c1611766a28 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -2486,14 +2486,14 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
@@ -55,7 +55,7 @@ index 8961543bb5890251476abd3aa48a7495840a2c0a..22bba3c89a07900d0417c2f1ef62f59e
    (`MTLResource.h`: they do not persist) and an Apple M3 Max reads zeros, in a later render
    encoder and in its first (probe `memoryless_load_heap.m`). Plain Metal fails a command buffer whose draw or
    dispatch reads one through a texture slot its function uses, or that uses one as a resource,
-@@ -6637,21 +6637,21 @@ cache is answered compile-required on both.
+@@ -6619,21 +6619,21 @@ cache is answered compile-required on both.
    for such a pass, decided by its descriptor). Two clears of the same kind carry no note yet: a
    `Depth16Unorm` depth clear, which Vulkan converts the same way, and a clear of a half-float or
    small-float colour channel, which the device narrows from `f32` by its own rounding.
@@ -175,7 +175,7 @@ index c6beddd9a30fe4169c42261a89bd6de697d86373..efed333915904edb19c91e3dd50bf3b9
  
      /// Ends the last segment's commands, if it has any, `moves` in its end barrier and `end`, the
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index bad60d2729b171c5399e99f4d9e5ec8c77be5770..1c0be377f8e97a5934a5e252d415725211290f5a 100644
+index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..63c3c08a6dc59ab6e071c8e62356c50da9953a99 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -6,12 +6,12 @@
@@ -226,7 +226,7 @@ index bad60d2729b171c5399e99f4d9e5ec8c77be5770..1c0be377f8e97a5934a5e252d4157252
      /// on a tile-based device this stores a target Metal would have discarded. Where the
      /// attachment names a resolve texture the rendering resolves into it, as Vulkan fixes the
      /// resolve as the rendering begins too: the encoder may then set only an action that resolves
-@@ -1480,7 +1479,7 @@ pub(crate) fn mixes_linear(
+@@ -1398,7 +1397,7 @@ pub(crate) fn mixes_linear(
      marked && (depth_or_stencil || unmarked)
  }
  
@@ -345,7 +345,7 @@ index 7bb265bc5ead6dfa9485022f737d9b901112b654..188f838a3d83ede394663a6a54507fcd
              true => recorder.hazards.clear(),
              false => recorder.hazards = Hazards::default(),
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80d1ce466a 100644
+index 24de8ca2f0dfbb08f1d87e19e74b84905ead2da3..d658688363b0908096fc8f8eae931e631188c157 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1,5 +1,6 @@
@@ -390,7 +390,7 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
                      tables: std::array::from_fn(|_| Tables::new()),
                      pipeline: None,
                      base: None,
-@@ -1102,13 +1110,25 @@ impl CommandBuffer {
+@@ -1102,17 +1110,29 @@ impl CommandBuffer {
      }
  }
  
@@ -416,19 +416,15 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
      descriptor: &RenderPassDescriptor,
 -) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
 +) -> Result<Recording, Error> {
-     let mut pass = Pass::check(&building.device, descriptor)?;
-     // An `RGB8_420_2P` pass that renders less than the whole texture loads it first: its chroma
-     // store averages 2 x 2 texels of the image of floats, of which those past an odd render area
-@@ -1150,7 +1170,7 @@ fn begin(
-         .any(|t| t.ycbcr.as_ref().is_some_and(|y| y.load));
+     let mut pass = Pass::check(core, descriptor)?;
      // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
      if !core.feedback_loop {
 -        pass.objects = Some(crate::render_pass::begun(core, &pass)?);
 +        pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
      }
-     // Pre-allocate all YCbCr helper parameter blocks before any state marks or layout moves so a
-     // ring allocation failure leaves the command buffer untouched.
-@@ -1406,11 +1426,32 @@ fn begin(
+     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
+     // a pass that resolves nothing walks no resolve.
+@@ -1260,11 +1280,32 @@ fn begin(
      if let Some(trace) = building.pass_trace() {
          trace.render(device, command, &pass, descriptor);
      }
@@ -461,8 +457,8 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
 +    })
  }
  
- /// Records one fullscreen helper draw (`LoadRgb84442p` or `StoreRgb84442p`) over `extent`.
-@@ -2658,7 +2699,7 @@ impl RenderCommandEncoder {
+ impl RenderCommandEncoder {
+@@ -2453,7 +2494,7 @@ impl RenderCommandEncoder {
      }
  
      /// `setColorStoreAction:atIndex:`: the store action of the colour attachment at `index`, which
@@ -471,7 +467,7 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
      /// ([`StoreAction::Unknown`]), so a `Store` or a `DontCare` changes nothing the device does:
      /// the texels are kept, one of the outcomes Metal allows a `DontCare`. An attachment with a
      /// resolve texture began resolving into it, so an action that resolves changes nothing
-@@ -2674,7 +2715,12 @@ impl RenderCommandEncoder {
+@@ -2469,7 +2510,12 @@ impl RenderCommandEncoder {
          action: StoreAction,
          index: usize,
      ) -> Result<(), Error> {
@@ -485,7 +481,7 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
      }
  
      /// `setDepthStoreAction:`: the store action of the depth attachment, as
-@@ -5220,8 +5266,8 @@ impl RenderCommandEncoder {
+@@ -5008,8 +5054,8 @@ impl RenderCommandEncoder {
              return Err(self.interrupt_refused());
          }
          self.shadows_written();
@@ -495,7 +491,7 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
              // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
              // until it retires.
              unsafe {
-@@ -5452,6 +5498,55 @@ impl RenderCommandEncoder {
+@@ -5240,6 +5286,55 @@ impl RenderCommandEncoder {
              })
      }
  
@@ -551,7 +547,7 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
      /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
      /// rendering again, loading what it stored; the rendering's draws since it began are
      /// unwritten again. Counted in
-@@ -5464,6 +5559,7 @@ impl RenderCommandEncoder {
+@@ -5252,6 +5347,7 @@ impl RenderCommandEncoder {
              !self.results.counting(),
              "no command ends the rendering while a visibility result's query counts the draws"
          );
@@ -559,7 +555,7 @@ index 1f3f86dc7dccb2941ff629715218b55f6c07ed54..0fa0ca53867fc0c32ee4db26571bea80
          let building = (self.building.as_mut())
              .expect("an encoder holds its command buffer's recording until it ends");
          let core = &*self.core;
-@@ -5492,6 +5588,7 @@ impl RenderCommandEncoder {
+@@ -5280,6 +5376,7 @@ impl RenderCommandEncoder {
      }
  
      fn end(&mut self) {
@@ -930,7 +926,7 @@ index e1d9ad06a5677bb82e10a4467ede343a85192ac1..367973b650ffcb0ebb63bdc4a0828b39
  fn the_begin_again_loads_everything() {
      for inputs in [false, true] {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 012f66fa7447d233dd64c376317be9bf3a60f136..a1dd937c8d07b147d78bde4fb2559f16deff1316 100644
+index 9db42bda00038a5c19a15794e24e66fd5e1874e7..8f8ff5dbeb9b69acbb361abc28f6a9adf1e1817d 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -92,11 +92,9 @@ pub enum StorageMode {

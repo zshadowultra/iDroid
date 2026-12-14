@@ -34,7 +34,7 @@ Signed-off-by: Ruri Meiko <chandoralong@gmail.com>
  9 files changed, 196 insertions(+), 142 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 4fa03cb0d323442cb7bd5ca3b17f0359bb9b201e..63b3869efc419ba718bf1c5fe7cff7f1a588aca3 100644
+index 88039977050f7f2d442b18a7e10b9c1611766a28..d86c2d6cbe66a5100f7f8a1503129e35fda7c044 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -7221,7 +7221,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
