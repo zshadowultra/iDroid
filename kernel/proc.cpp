@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -58,7 +59,6 @@ const char* g_panel_env = nullptr;
 namespace {
 
 namespace d = idroid::darwin;
-constexpr int kMaxProcs = 512;
 
 pid_t fork_guest() {
   aio::before_fork();
@@ -72,12 +72,12 @@ pid_t fork_guest() {
   trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
-  trap::net_after_fork(child == 0);
+  if (child == 0) path::fork_child();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
-
+  trap::net_after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
@@ -102,6 +102,7 @@ struct Proc {
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
   char path[512];
+  ExecImage image;                // the file the executable was mapped from (see proc.h)
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
@@ -111,9 +112,15 @@ struct Proc {
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
+  char cwd[512];                  // process-wide virtual guest working directory (inherited)
+  uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
+  uint64_t start_abstime;         // mach_absolute_time when this process started
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
 
 struct Table {
+  Transfers transfers;
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
@@ -127,6 +134,33 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// This process's host descriptor on its executable (ExecImage::fd), at a high number the
+// guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
+int g_image_fd = -1;
+
+// At exec: holds the executable at guest path `gpath` open and records which file it is,
+// for csops to read its signature from that file for as long as the process runs.
+void hold_image(const char* gpath) {
+  ExecImage img = {};
+  img.host_pid = getpid();
+  img.fd = -1;
+  char hp[path::kMax];
+  int fd = path::resolve(gpath, true, hp) == 0 ? open(hp, O_RDONLY | O_CLOEXEC) : -1;
+  struct stat st;
+  if (fd >= 0 && fstat(fd, &st) == 0) {
+    img.dev = st.st_dev;
+    img.ino = st.st_ino;
+    img.size = static_cast<uint64_t>(st.st_size);
+    img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+    img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  }
+  if (fd >= 0) close(fd);
+  if (g_image_fd >= 0) close(g_image_fd);
+  g_image_fd = img.fd;
+  shm::Hold h(g->lock);
+  self().image = img;
+}
 
 // Under the process lock, claim the task once. The IPC slot and the process
 // table entry have independent lifetimes. Destroy the task after unlocking.
@@ -303,10 +337,15 @@ void init_first(int32_t pid) {
   p.task = 0;
   p.persona = kNoPersona;
   p.asid = 100000;
+  snprintf(p.cwd, sizeof p.cwd, "/");
+  p.coalition_id[0] = 1;
+  p.coalition_id[1] = 2;
+  p.start_abstime = commpage::absolute_time();
   g_self = 0;
 }
 
 int32_t self_pid() { return self().pid; }
+Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
@@ -322,6 +361,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 }
 
 int task_of_pid(int32_t pid) {
+  shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p && !p->exited ? p->task : -1;
 }
@@ -452,6 +492,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
+  hold_image(path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -491,6 +532,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
+  if (th->thread_port && ipc::kobject_of(th->thread_port) == mig::Kobj::kThread) {
+    ipc::kobject_destroy(th->thread_port);
+    ipc::port_deallocate(th->thread_port);
+  }
   th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
@@ -550,9 +595,8 @@ void on_exit(int status) {
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
-namespace {
-
-bool protected_daemon(const char* path) {
+bool is_protected_daemon(const char* path) {
+  if (!path || !*path) return false;
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
@@ -561,8 +605,8 @@ bool protected_daemon(const char* path) {
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)
     if (p == prot) return true;
-  // Core system daemons matching fwprep's launchdCoreKeepLabels set, matched by
-  // full executable basename rather than 16-byte truncated p.comm (which would
+  // Core system daemons matching fwprep's launchdCoreKeepLabels and macCoreDaemons sets,
+  // matched by full executable basename rather than 16-byte truncated p.comm (which would
   // truncate containermanagerd, iconservicesagent, MobileFileIntegrity, etc.).
   const size_t slash = p.rfind('/');
   const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
@@ -578,11 +622,18 @@ bool protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "idroid-dns",           "cameracaptured",
+      // macOS core session, input, display, directory, and sandbox daemons.
+      "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
+      "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
+      "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
+      "amfid",                "pboard",              "xpcproxy",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
   return false;
 }
+
+namespace {
 
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
@@ -629,7 +680,7 @@ void shed_under_pressure() {
       int tier;
       if (gp.find(".appex/") != std::string_view::npos)
         tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !protected_daemon(p.path) &&
+      else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
@@ -749,6 +800,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   int32_t spawn_pgroup = 0;
   uint32_t persona[4] = {};
   bool have_persona = false;
+  uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
   if (a[2]) {
@@ -756,6 +808,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     uint64_t attr = desc[1];
     fa = desc[3];
     pa = desc[5];
+    if (desc[8] >= 48 && desc[9] && vm::range_in_guest(desc[9], 48)) {
+      // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
+      const uint8_t* ci = reinterpret_cast<const uint8_t*>(desc[9]);
+      memcpy(&spawn_coal[0], ci, 8);
+      memcpy(&spawn_coal[1], ci + 24, 8);
+    }
     if (desc[6] >= 8 && desc[7] && !identity::mac()) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
@@ -899,6 +957,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
+    p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
+    p.start_abstime = commpage::absolute_time();
+    snprintf(p.cwd, sizeof p.cwd, "%s", self().cwd[0] ? self().cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -1001,11 +1063,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
-      if (type >= 0 && type <= 3 && fileport::is_endpoint(fd)) continue;
+      if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
       if (type == 2) {
         int nfd;
         memcpy(&nfd, act + 8, 4);
-        if (fileport::is_endpoint(nfd)) continue;
+        if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
         if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
       } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
       // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
@@ -1021,8 +1083,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&oflag, act + 8, 4);
           memcpy(&mode, act + 12, 2);
           char hp[path::kMax];
-          if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
-            int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
+          const char* gpth = reinterpret_cast<const char*>(act + 14);
+          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+            int lflags = d::open_flags_to_linux(oflag, hp);
+            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+            int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
                 if (setexec) kevent::socket_gone(fd);
@@ -1045,7 +1110,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           break;
         }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-        case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
+        case 5:  // CHDIR
+          if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::cwd());
+          break;
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
       }
     }
@@ -1097,10 +1164,16 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
+    p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
+    p.start_abstime = commpage::absolute_time();
+    const char* cur_cwd = path::cwd();
+    snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
+    p.image = self().image;  // the same image, and the descriptor on it is inherited
     memcpy(p.comm, self().comm, sizeof p.comm);
     self().forks++;
     shm::wake_all(&g->events);
@@ -1277,10 +1350,232 @@ int host_pids(int32_t* out, int cap) {
   return n;
 }
 
+int guest_pids(int32_t (&out)[kMaxProcs]) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (auto& p : g->procs)
+    if (p.used && !p.exited && p.host_pid > 0) out[n++] = p.pid;
+  return n;
+}
+
+int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    bool ok = false;
+    switch (type) {
+      case 1: ok = true; break;                                  // PROC_ALL_PIDS
+      case 2: ok = static_cast<uint32_t>(p.pgid) == arg; break;  // PROC_PGRP_ONLY
+      case 4: ok = p.cred.euid == arg; break;                    // PROC_UID_ONLY
+      case 5: ok = p.cred.ruid == arg; break;                    // PROC_RUID_ONLY
+      case 6: ok = static_cast<uint32_t>(p.ppid) == arg; break;  // PROC_PPID_ONLY
+      default: ok = (p.pid == self().pid); break;
+    }
+    if (ok) out[n++] = p.pid;
+  }
+  return n;
+}
+
+// Sum non-PROT_NONE mappings inside [vm::kGuestLo, vm::guest_hi()) so virtual memory
+// metrics reflect guest allocations rather than ikernel's PROT_NONE reservation.
+uint64_t guest_vsize(int host_pid) {
+  if (host_pid <= 0) return 0;
+  char path[64], line[512];
+  snprintf(path, sizeof path, "/proc/%d/maps", host_pid);
+  FILE* f = fopen(path, "re");
+  if (!f) return 0;
+  const uint64_t ghi = vm::guest_hi();
+  uint64_t total = 0;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long lo = 0, hi = 0;
+    char perm[8] = {};
+    if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perm) != 3) continue;
+    if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
+    if (hi <= vm::kGuestLo || lo >= ghi) continue;
+    uint64_t a = lo < vm::kGuestLo ? vm::kGuestLo : lo;
+    uint64_t b = hi > ghi ? ghi : hi;
+    if (b > a) total += b - a;
+  }
+  fclose(f);
+  return total;
+}
+
+// Host page sizes vary. /proc reports KiB, while Mach and libproc use bytes.
+// Charge anonymous memory (including swapped pages) to the task, excluding
+// shared file mappings such as the dyld cache from its footprint.
+bool memory(int host_pid, Memory& out) {
+  if (host_pid <= 0) return false;
+  char path[64], line[256];
+  snprintf(path, sizeof path, "/proc/%d/status", host_pid);
+  FILE* f = fopen(path, "re");
+  if (!f) return false;
+  out = {};
+  uint64_t host_vmsize = 0;
+  while (fgets(line, sizeof line, f)) {
+    char key[40];
+    unsigned long long val;
+    if (sscanf(line, "%39s %llu", key, &val) != 2) continue;
+    if (!strcmp(key, "VmSize:")) host_vmsize = val * 1024;
+    else if (!strcmp(key, "VmRSS:")) out.resident = val * 1024;
+    else if (!strcmp(key, "VmHWM:")) out.peak = val * 1024;
+    else if (!strcmp(key, "RssAnon:")) out.anon = val * 1024;
+    else if (!strcmp(key, "RssFile:")) out.file = val * 1024;
+    else if (!strcmp(key, "VmLck:")) out.locked = val * 1024;
+    else if (!strcmp(key, "VmSwap:")) out.swap = val * 1024;
+    else if (!strcmp(key, "voluntary_ctxt_switches:") || !strcmp(key, "nonvoluntary_ctxt_switches:"))
+      out.csw += val;
+  }
+  fclose(f);
+  if (!host_vmsize && !out.resident) return false;
+  uint64_t gv = guest_vsize(host_pid);
+  out.size = gv ? gv : out.resident;
+  return true;
+}
+
+void set_cwd(const char* guest_cwd) {
+  if (!g || !guest_cwd || !guest_cwd[0]) return;
+  shm::Hold h(g->lock);
+  snprintf(self().cwd, sizeof self().cwd, "%s", guest_cwd);
+}
+
+bool cwd_of(int32_t pid, char* out, size_t cap) {
+  if (!g || !out || !cap) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  snprintf(out, cap, "%s", p->cwd[0] ? p->cwd : "/");
+  return true;
+}
+
+DiskIO disk_io(int host_pid) {
+  DiskIO io{};
+  if (host_pid <= 0) return io;
+  char path[64], line[128];
+  snprintf(path, sizeof path, "/proc/%d/io", host_pid);
+  FILE* f = fopen(path, "re");
+  if (!f) return io;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long bytes;
+    if (sscanf(line, "read_bytes: %llu", &bytes) == 1) io.read = bytes;
+    if (sscanf(line, "write_bytes: %llu", &bytes) == 1) io.written = bytes;
+  }
+  fclose(f);
+  return io;
+}
 int32_t host_pid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->host_pid : -1;
+  return (p && !p->exited) ? p->host_pid : -1;
+}
+
+bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  ids[0] = p->coalition_id[0] ? p->coalition_id[0] : 1;
+  ids[1] = p->coalition_id[1] ? p->coalition_id[1] : 2;
+  return true;
+}
+
+int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out) {
+  shm::Hold h(g->lock);
+  CoalitionEntry found[kMaxProcs * 2];
+  int n = 0;
+  auto add = [&](uint64_t id, uint32_t t) {
+    if (!id) return;
+    for (int i = 0; i < n; ++i) {
+      if (found[i].id == id && found[i].type == t) {
+        found[i].tasks++;
+        return;
+      }
+    }
+    if (n < kMaxProcs * 2) found[n++] = {id, t, 1};
+  };
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    if (own_only && p.cred.euid != euid && p.pid != self().pid) continue;
+    if (type < 0 || type == 0) add(p.coalition_id[0] ? p.coalition_id[0] : 1, 0);
+    if (type < 0 || type == 1) add(p.coalition_id[1] ? p.coalition_id[1] : 2, 1);
+  }
+  if (out && max_out > 0) {
+    int copy = n < max_out ? n : max_out;
+    memcpy(out, found, copy * sizeof(CoalitionEntry));
+  }
+  return n;
+}
+
+int coalition_pids(uint64_t cid, bool own_only, uint32_t euid, int32_t* out, int max_out, bool* exists_any) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  bool any = false;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    uint64_t r = p.coalition_id[0] ? p.coalition_id[0] : 1;
+    uint64_t j = p.coalition_id[1] ? p.coalition_id[1] : 2;
+    if (r == cid || j == cid) {
+      any = true;
+      if (own_only && p.cred.euid != euid && p.pid != self().pid) continue;
+      if (out && n < max_out) out[n] = p.pid;
+      ++n;
+    }
+  }
+  if (exists_any) *exists_any = any;
+  return n;
+}
+
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets) {
+  if (!g) return;
+  auto& t = g->transfers;
+  if (loopback) {
+    (send ? t.lo_sent : t.lo_received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.lo_packets_out : t.lo_packets_in).fetch_add(packets, std::memory_order_relaxed);
+  } else {
+    (send ? t.sent : t.received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.packets_out : t.packets_in).fetch_add(packets, std::memory_order_relaxed);
+  }
+  Proc& p = self();
+  if (tcp) {
+    __atomic_fetch_add(send ? &p.tcp_tx_bytes : &p.tcp_rx_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(send ? &p.tcp_tx_packets : &p.tcp_rx_packets, packets, __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(send ? &p.udp_tx_bytes : &p.udp_rx_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(send ? &p.udp_tx_packets : &p.udp_rx_packets, packets, __ATOMIC_RELAXED);
+  }
+}
+
+int snapshot_net(NetSnapshot* out, int max_out) {
+  if (!g || max_out <= 0) return 0;
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    uint64_t trxb = __atomic_load_n(&p.tcp_rx_bytes, __ATOMIC_RELAXED);
+    uint64_t ttxb = __atomic_load_n(&p.tcp_tx_bytes, __ATOMIC_RELAXED);
+    uint64_t urxb = __atomic_load_n(&p.udp_rx_bytes, __ATOMIC_RELAXED);
+    uint64_t utxb = __atomic_load_n(&p.udp_tx_bytes, __ATOMIC_RELAXED);
+    if (!(trxb | ttxb | urxb | utxb)) continue;
+    if (n >= max_out) break;
+    auto& s = out[n++];
+    s.pid = p.pid;
+    s.uid = p.cred.euid;
+    memcpy(s.comm, p.comm, sizeof s.comm);
+    s.tcp_rx_bytes = trxb;
+    s.tcp_tx_bytes = ttxb;
+    s.tcp_rx_packets = __atomic_load_n(&p.tcp_rx_packets, __ATOMIC_RELAXED);
+    s.tcp_tx_packets = __atomic_load_n(&p.tcp_tx_packets, __ATOMIC_RELAXED);
+    s.udp_rx_bytes = urxb;
+    s.udp_tx_bytes = utxb;
+    s.udp_rx_packets = __atomic_load_n(&p.udp_rx_packets, __ATOMIC_RELAXED);
+    s.udp_tx_packets = __atomic_load_n(&p.udp_tx_packets, __ATOMIC_RELAXED);
+  }
+  return n;
+}
+
+uint64_t start_abstime_of(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return (p && !p->exited) ? p->start_abstime : 0;
 }
 
 trap::Sys setsid() {
@@ -1594,6 +1889,18 @@ bool path_of(int32_t pid, char* out, size_t cap) {
   if (out && cap) snprintf(out, cap, "%s", p->path);
   return true;
 }
+
+bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  if (path && cap) snprintf(path, cap, "%s", p->path);
+  *out = p->image;
+  out->host_pid = p->host_pid;  // a fork's child holds the descriptor its parent did
+  return true;
+}
+
+bool is_image_fd(int fd) { return fd >= 0 && fd == g_image_fd; }
 
 int32_t ppid_of(int32_t pid) {
   shm::Hold h(g->lock);

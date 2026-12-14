@@ -216,6 +216,39 @@ int main(int argc, char** argv) {
     if (slash != std::string::npos) d.resize(slash);
     hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
   }
+  if (identity::phone() && !scratch) {
+    // MobileGestalt caches its answers, main-screen-width, -height and -scale among them, and
+    // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
+    // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
+    // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
+    // dropped when the display differs from the last boot's, recorded beside the root.
+    const auto& phone = identity::get();
+    char mode[48];
+    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
+             identity::display_scale());
+    std::string d(root);
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    size_t slash = d.find_last_of('/');
+    if (slash != std::string::npos) d.resize(slash ? slash : 1);
+    else d = ".";
+    const std::string marker = (d == "/" ? "" : d) + "/display-mode";
+    char last[48] = {};
+    if (FILE* f = fopen(marker.c_str(), "r")) {
+      if (!fgets(last, sizeof last, f)) last[0] = 0;
+      fclose(f);
+    }
+    if (strcmp(last, mode) != 0) {
+      const std::string cache = std::string(root) +
+          "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
+          "/Library/Caches/com.apple.MobileGestalt.plist";
+      if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
+        if (FILE* f = fopen(marker.c_str(), "w")) {
+          fputs(mode, f);
+          fclose(f);
+        }
+      }
+    }
+  }
   {
     // A boot starts with no POSIX shared memory objects.
     const char* cmd = path::shm_dir();
@@ -249,6 +282,8 @@ int main(int argc, char** argv) {
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
+  // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
+  if (first_pid == 1) gpu::write_corevideo_alignment();
   vm::reserve_all();
   install_signal_handlers();
   install_seccomp();

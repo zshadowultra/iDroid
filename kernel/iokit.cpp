@@ -2,7 +2,6 @@
 
 #include "identity.h"
 #include "iokit.h"
-#include "path.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -11,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -31,12 +31,14 @@
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
+#include "lock.h"
 #include "log.h"
+#include "object_list.h"
 #include "path.h"
+#include "proc.h"
 #include "scaler.h"
 #include "shm.h"
 #include "signals.h"
-#include "shm.h"
 #include "vm.h"
 
 namespace idroid::iokit {
@@ -469,7 +471,8 @@ struct Node {
 std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
-bool g_loaded = false;
+std::atomic<bool> g_loaded{false};
+Lock g_load_lock;
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -514,6 +517,13 @@ void add_virtual_services() {
   hid.name = hid.cls = "IOHIDResource";
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
+
+  if (identity::mac()) {
+    Node disk;
+    disk.name = disk.cls = "IOBlockStorageDriver";
+    disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
+    publish(std::move(disk));
+  }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
@@ -803,8 +813,11 @@ void size_disk() {
 }
 
 void load() {
-  if (g_loaded) return;
-  g_loaded = true;
+  if (g_loaded.load(std::memory_order_acquire)) return;
+  Hold hold(g_load_lock);
+  if (g_loaded.load(std::memory_order_relaxed)) return;
+  // Another thread goes by g_loaded alone, so it is set when every node is there.
+  struct Done { ~Done() { g_loaded.store(true, std::memory_order_release); } } done;
   char hp[path::kMax];
   path::resolve("/System/Library/Caches/idroid/registry.bin", true, hp);
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
@@ -900,6 +913,24 @@ void read_battery(Value& props) {
 
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
+  if (g_nodes[node].cls == "IOBlockStorageDriver") {
+    auto& io = proc::transfers();
+    Value stats;
+    stats.t = Value::kDict;
+    auto counter = [&](const char* key, uint64_t value) {
+      Value v;
+      v.t = Value::kNumber;
+      v.num = value;
+      stats.dict.emplace_back(key, std::move(v));
+    };
+    counter("Operations (Read)", io.reads.load());
+    counter("Operations (Write)", io.writes.load());
+    counter("Bytes (Read)", io.read_bytes.load());
+    counter("Bytes (Write)", io.written_bytes.load());
+    snapshot = props;
+    snapshot.dict.emplace_back("Statistics", std::move(stats));
+    return snapshot;
+  }
   if (node != g_battery) return props;
   snapshot = props;
   read_battery(snapshot);
@@ -1074,9 +1105,9 @@ std::vector<int> match_all(const Value& m) {
 
 struct Iterator {
   std::vector<int> items;
-  size_t pos = 0;
+  std::atomic<size_t> pos{0};
 };
-std::vector<Iterator> g_iters;
+ObjectList<Iterator> g_iters;
 struct Connection {
   int node;
   uint32_t type;
@@ -1084,7 +1115,7 @@ struct Connection {
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
 };
-std::vector<Connection> g_conns;
+ObjectList<Connection> g_conns;
 
 // The client of IOHIDLib's FastPath (locationd's device motion): reads the latest event
 // through a mapping of its own instead of the queue.
@@ -1103,8 +1134,7 @@ uint32_t object_port(int node) {
 }
 
 uint32_t iterator_port(std::vector<int> items) {
-  g_iters.push_back({std::move(items), 0});
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.size() - 1);
+  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(items)));
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -1252,7 +1282,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     uint64_t tail_rows = 0;
     const bool valid_layout =
         w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-        lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+        lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
         lay.bytes_per_row >= row_bytes &&
         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
@@ -1312,6 +1342,7 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
+  bool held = false;       // temporary IOSurface ref held across queue wait for eventless swaps
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -1514,6 +1545,7 @@ void* show_swaps(void*) {
     }
     if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown, true, &copied, swap.queued_ns);
     copied = copied || composed;
+    if (swap.held) iosurface::unhold(swap.surface);
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -1554,7 +1586,11 @@ void swap_end(Swap swap) {
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
-    if (swap.waits.empty() && swap.signals.empty()) {
+    // Even without swap events (e.g. macOS WindowServer), use show_swaps when the
+    // GPU host is active and this process is not excluded (--gpu-not) so frames
+    // take the zero-copy AHardwareBuffer display link, SwapEnd stays asynchronous,
+    // frame_hint gets queued_ns, and swaps_blank() works.
+    if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
       if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
@@ -1570,6 +1606,11 @@ void swap_end(Swap swap) {
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
+  if (swap.surface && swap.waits.empty() && swap.signals.empty()) {
+    iosurface::Props lay;
+    void* base = nullptr;
+    swap.held = iosurface::hold(swap.surface, &lay, &base);
+  }
   swap.queued_ns = frames_now_ns();
   g_swaps.push_back(std::move(swap));
   g_swaps_changed.notify_all();
@@ -1578,6 +1619,13 @@ void swap_end(Swap swap) {
 }  // namespace
 
 void reset_after_fork() {
+  g_iters.reset_after_fork();
+  g_conns.reset_after_fork();
+  new (&g_load_lock) Lock();
+  if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
+    new (&g_nodes) std::vector<Node>();
+    g_dt_root = g_battery = -1;
+  }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
@@ -1641,6 +1689,8 @@ struct {
   float start_x, start_y, last_x[2], last_y[2];
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
+uint32_t g_pointer_buttons = 0;
+int g_pointer_source = -1;
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1905,8 +1955,8 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float turn) {
-  if (!(turn > -4096.f && turn < 4096.f)) return;
+void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
+  if (!(dy > -4096.f && dy < 4096.f) || !(dx > -4096.f && dx < 4096.f)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
@@ -1916,7 +1966,8 @@ void wheel_from_host(HidService& d, float turn) {
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 6;  // scroll
-  q.e.y = static_cast<int32_t>(turn * 65536.f);
+  q.e.x = static_cast<int32_t>(dx * 65536.f);
+  q.e.y = static_cast<int32_t>(dy * 65536.f);
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -2105,7 +2156,8 @@ void motion_properties(int node, const Request& rq) {
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
-void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns) {
+void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns,
+                       bool absolute = false) {
   struct {
     HidEventHeader h;
     HidPointerEventData e;
@@ -2114,13 +2166,13 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
-  q.h.options = 0;  // relative
+  q.h.options = absolute ? kHidOptAbsolute : 0;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 17;  // kIOHIDEventTypePointer
-  q.e.options = 0;
-  q.e.x = dx;
-  q.e.y = dy;
+  q.e.options = absolute ? kHidOptAbsolute : 0;
+  q.e.x = absolute ? (dx < 0.0 ? 0.0 : dx > 1.0 ? 1.0 : dx) : dx;
+  q.e.y = absolute ? (dy < 0.0 ? 0.0 : dy > 1.0 ? 1.0 : dy) : dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
   uint32_t changed = d.pointer_buttons ^ button_mask;
@@ -2172,6 +2224,10 @@ void input_from_host(const hostlink::Input& in) {
         if (g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
           g_trackpad = {};
+        }
+        if (g_pointer_buttons && g_pointer_source == in.source) {
+          pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+          g_pointer_buttons = 0;
         }
         return;
       }
@@ -2278,10 +2334,16 @@ void input_from_host(const hostlink::Input& in) {
                         : nullptr;
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) enqueue_key(*d, page, usage, in.b != 0);
+  } else if (in.kind == hostlink::Input::kPointer) {
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+      g_pointer_buttons = in.a;
+      g_pointer_source = in.source;
+      pointer_from_host(*p, in.x, in.y, in.a, in.time_ns, (in.b & 1) != 0);
+    }
   } else if (in.kind == hostlink::Input::kWheel) {
-    HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (!d) d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
-    if (d) wheel_from_host(*d, in.y);
+    HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+    if (d) wheel_from_host(*d, in.y, in.x);
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
@@ -2408,6 +2470,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
   p->width = num_of(d, "IOSurfaceWidth");
   p->height = num_of(d, "IOSurfaceHeight");
   p->bytes_per_row = num_of(d, "IOSurfaceBytesPerRow");
+  p->offset = num_of(d, "IOSurfaceOffset");
   p->alloc_size = num_of(d, "IOSurfaceAllocSize");
   p->pixel_format = static_cast<uint32_t>(num_of(d, "IOSurfacePixelFormat"));
   p->cache_mode = static_cast<uint32_t>(num_of(d, "IOSurfaceCacheMode"));
@@ -2420,8 +2483,10 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
       iosurface::Plane& o = p->planes[p->plane_count++];
       o.width = num_of(pl, "IOSurfacePlaneWidth");
       o.height = num_of(pl, "IOSurfacePlaneHeight");
-      o.has_base = pl.get("IOSurfacePlaneBase") != nullptr;
-      o.base = num_of(pl, "IOSurfacePlaneBase");
+      if (const Value* bv = pl.get("IOSurfacePlaneBase"); bv && bv->t == Value::kNumber) {
+        o.base = bv->integer();
+        o.has_base = true;
+      }
       o.offset = num_of(pl, "IOSurfacePlaneOffset");
       o.bytes_per_row = num_of(pl, "IOSurfacePlaneBytesPerRow");
       o.size = num_of(pl, "IOSurfacePlaneSize");
@@ -2487,9 +2552,9 @@ bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev) {
 uint64_t user_client_trap(const uint64_t* a) {
   load();
   uint64_t data = 0;
-  if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != Kobj::kIoConnect || data >= g_conns.size())
-    return static_cast<uint32_t>(kIOReturnBadArgument);
-  const std::string& cls = g_nodes[g_conns[data].node].cls;
+  const Connection* conn = ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) == Kobj::kIoConnect ? g_conns.at(data) : nullptr;
+  if (!conn) return static_cast<uint32_t>(kIOReturnBadArgument);
+  const std::string& cls = g_nodes[conn->node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
   return static_cast<uint32_t>(kIOReturnUnsupported);
@@ -2500,6 +2565,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
+  Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
+  Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -2534,15 +2601,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2802: {  // io_iterator_next
       int item = -1;
-      if (kind == Kobj::kIoIterator && rq.kobj_data < g_iters.size()) {
-        Iterator& it = g_iters[rq.kobj_data];
-        if (it.pos < it.items.size()) item = it.items[it.pos++];
+      if (iter) {
+        const size_t i = iter->pos.fetch_add(1, std::memory_order_relaxed);
+        if (i < iter->items.size()) item = iter->items[i];
       }
       out.ports.push_back(object_port(item));
       return true;
     }
     case 2803:  // io_iterator_reset
-      if (kind == Kobj::kIoIterator && rq.kobj_data < g_iters.size()) g_iters[rq.kobj_data].pos = 0;
+      if (iter) iter->pos.store(0, std::memory_order_relaxed);
       return true;
     case 2834:  // io_iterator_is_valid
       out.u32(1);
@@ -2746,8 +2813,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
-      Value all = g_nodes[node].props;
-      if (node == g_battery) read_battery(all);
+      Value snapshot;
+      Value all = node_properties(node, snapshot);
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {
@@ -2777,11 +2844,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
-      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size()) {
+      if (!conn) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      Connection& c = g_conns[rq.kobj_data];
+      Connection& c = *conn;
       const Node& n = g_nodes[c.node];
       uint32_t mtype = rd.u32();
       if (c.type == kHidFastPathClientType) {
@@ -2835,7 +2902,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       // The event queue.
       std::lock_guard<std::mutex> hold(g_hid_lock);
-      HidService* h = hid_service(g_conns[rq.kobj_data].node);
+      HidService* h = hid_service(c.node);
       if (!h->queue) {
         uint64_t addr = 0;
         if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
@@ -2850,33 +2917,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2864:  // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) release_fast_path(g_conns[rq.kobj_data]);
+      if (conn) release_fast_path(*conn);
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService")) {
+      if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(g_conns[rq.kobj_data].node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          g_nodes[g_conns[rq.kobj_data].node].cls == "IOHIDResource") {
-        Connection& cn = g_conns[rq.kobj_data];
-        if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
-        cn.report_queue = 0;
-        cn.home_button = false;
+      if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IOHIDResource") {
+        if (conn->report_queue) vm::deallocate(conn->report_queue, kHidQueueBytes);
+        conn->report_queue = 0;
+        conn->home_button = false;
       }
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
-        if (conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass)) gpu::close(g_conns[rq.kobj_data].type);
-        release_fast_path(g_conns[rq.kobj_data]);
+      if (rq.id == 2816 && conn) {
+        if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
+        release_fast_path(*conn);
       }
       if (rq.id == 2828 || rq.id == 2821) {
-        const int n = rq.id == 2828 ? node
-                      : (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) ? g_conns[rq.kobj_data].node
-                                                                                    : -1;
+        const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
         out.u32(0);  // result
       }
@@ -2905,7 +2967,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], gpu::kServiceClass)) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
-      g_conns.push_back({node, type});
+      const uint64_t opened = g_conns.add(node, type);
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -2923,7 +2985,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
-      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
+      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
       return true;
     }
@@ -2931,28 +2993,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // The GPU bundle asks its own connection whether a port it was handed is a shared
       // event's port of the accelerator's, before it calls on it.
       uint64_t data = 0;
-      const bool ours = kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-                        g_conns[rq.kobj_data].type == gpu::kBundleClient &&
-                        conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass);
+      const bool ours = conn && conn->type == gpu::kBundleClient &&
+                        conforms(g_nodes[conn->node], gpu::kServiceClass);
       if (!ours || !rq.nports || ipc::kobject_of(rq.ports[0], &data) != Kobj::kIoConnect ||
           !(data & gpu::kEventPortTag))
         out.ret = kIOReturnBadArgument;
       return true;
     }
     case 2817: {  // io_connect_get_service
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size())
-        out.ports.push_back(object_port(g_conns[rq.kobj_data].node));
+      if (conn) out.ports.push_back(object_port(conn->node));
       else out.ret = kIOReturnBadArgument;
       return true;
     }
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
       // The GPU bundle's calls are every frame's: in the log only with the traps.
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
-      const bool gpu_call = (event_port || (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-                                            g_conns[rq.kobj_data].type == gpu::kBundleClient &&
-                                            conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))) &&
+      const bool gpu_call = (event_port || (conn && conn->type == gpu::kBundleClient &&
+                                            conforms(g_nodes[conn->node], gpu::kServiceClass))) &&
                             !log_on(Log::kTrap);
-      if (kind != Kobj::kIoConnect || (!event_port && rq.kobj_data >= g_conns.size())) {
+      if (!event_port && !conn) {
         out.ret = kIOReturnBadArgument;
         return true;
       }
@@ -2990,7 +3049,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(0);  // ool_output_size
         return true;
       }
-      const Connection cn = g_conns[rq.kobj_data];
+      const Connection cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
       // So are the display's calls of a swap and a method of IOSurface's that is not here,
       // which the compositor calls four times a frame: seven calls a frame, a hundred and
@@ -3011,7 +3070,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "IOHIDResource") {
-        out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
+        out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
@@ -3073,10 +3132,30 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = r;
           return true;
         }
-        if (so.size() > inband_out) so.resize(inband_out);
-        if (!so.empty() || selector == 0 || selector == 4 || selector == 13 || selector == 34) {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
+        if (ool_addr && ool_out) {
+          if (so.size() > ool_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (!so.empty()) {
+            if (!vm::range_in_guest(ool_addr, so.size())) {
+              out.ret = kIOReturnBadArgument;
+              return true;
+            }
+            memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          }
+          ool_written = so.size();
+          inband_out = 0;
+        } else {
+          if ((selector == 10 || selector == 14) && so.size() > inband_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (so.size() > inband_out) so.resize(inband_out);
+          if (!so.empty() || selector == 0 || selector == 4 || selector == 13 || selector == 34) {
+            obytes = so;
+            inband_out = static_cast<uint32_t>(so.size());
+          }
         }
       } else if (cls == "IOMobileFramebufferShim") {
         // The panel geometry (CLI --panel override or identity::get()). Everything else answers

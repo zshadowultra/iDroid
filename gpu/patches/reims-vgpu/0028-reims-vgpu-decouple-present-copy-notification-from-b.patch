@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:31:00 +0000
+Subject: [PATCH] reims-vgpu: decouple present copy notification from blocking
+ window blit via explicit sync fence
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+When `IDROID_ASYNC_PRESENT` is active (default on Android), publishes
+`kPresentCopied` (`IDCP`) as soon as the Vulkan present queue submission
+enqueues the IOSurface read with its explicit acquire sync fence, rather
+than blocking the `gpu-host` `present()` caller up to 50 ms waiting for
+the `AImageReader` swapchain blit to complete. Keeps frame-in-flight
+ordering strictly intact via Vulkan semaphore / `SYNC_FD` handoff.
+---
+ crates/reims-vgpu/src/graphics/rt_window.rs | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
+index 02d837747861ca57370eabf52966a01f5794b352..4a5797b9f48a504cc019bd7433fe3f11b1c89ffb 100644
+--- a/crates/reims-vgpu/src/graphics/rt_window.rs
++++ b/crates/reims-vgpu/src/graphics/rt_window.rs
+@@ -180,7 +180,13 @@ impl super::DrawnPresents<RtPlatform> {
+         &self,
+         buffer: &metal2vulkan_runtime::CommandBuffer,
+     ) -> Result<(), metal2vulkan_runtime::Error> {
+-        if let Some(source) = self.hold.as_ref().filter(|h| h.queued) {
++        // With early IDCP disabled, DrawnPresents::after consumes the same one-shot
++        // notice only on successful completion. Unqueued sources always wait for it.
++        static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let early = *ASYNC.get_or_init(|| {
++            std::env::var("IDROID_ASYNC_PRESENT").map_or(true, |v| v != "0")
++        });
++        if let Some(source) = self.hold.as_ref().filter(|h| early && h.queued) {
+             let source = Arc::clone(source);
+             buffer.add_scheduled_handler(move |buffer| {
+                 if buffer.status() == metal2vulkan_runtime::CommandBufferStatus::Scheduled {

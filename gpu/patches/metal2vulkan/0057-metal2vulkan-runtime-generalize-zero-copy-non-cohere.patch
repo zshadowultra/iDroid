@@ -21,54 +21,49 @@ Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
    negotiated TBDR pool policy, Liquid Glass live scale, typed null
    descriptors, and Larp v1.3.0 scoped cache.
 ---
- crates/metal2vulkan-runtime/src/device.rs | 25 +++++++++++++++++------
- 1 file changed, 19 insertions(+), 6 deletions(-)
+ crates/metal2vulkan-runtime/src/device.rs | 16 ++++++++++------
+ 1 file changed, 10 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 283413eea289e8967ae24e2a23bdd94c8109bde6..91a4f7c2b03d5e6841c92a7b8e1f03d6a2c48912 100644
+index a16b540f79d289043db583d952ee15a8c34c668d..604b1ed4c441ba54e13bb74bbf79d005c2bb0d50 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -290,6 +290,9 @@ pub(crate) struct Core {
-     /// `floor::Capabilities::tile_image_color_read`: dynamic rendering uses coherent
-     /// `VK_EXT_shader_tile_image` reads for in-place color fetches without interrupting rendering.
-     pub(crate) tile_image_color_read: bool,
-+    /// Unified mobile tier state (TBDR AFBC pools, live Liquid Glass scale, typed null pool,
-+    /// Larp v1.3.0 scoped cache & idle prewarmer).
+@@ -276,6 +276,7 @@ pub(crate) struct Core {
+     /// such as Arm Mali-G610 Valhall (`crate::mali_compat`).
+     optional_caps: crate::mali_compat::OptionalCaps,
+     attachment_read_mode: crate::mali_compat::AttachmentReadMode,
 +    pub(crate) mobile_tier: crate::mobile_tier::MobileRuntimeState,
-     /// `core.shader_clip_distance` enabled on this device.
-     pub(crate) shader_clip_distance: bool,
-@@ -979,14 +982,19 @@ impl Device {
-         // Qualcomm's driver, every version: the one measured is the only one known, and a fill
-         // recorded the other way writes the same bytes on a driver without the fault.
-         let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+@@ -1001,14 +1002,16 @@ impl Device {
+                 adreno_two_subpasses
+             );
+         }
 -        // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
 -        // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
 -        // all virtual aliases of the same physical page (including cross-process memfd mappings),
 -        // and vkMapMemory maps HOST_ALLOCATION_EXT imports in-place at the caller's pointer
 -        // (verified dynamically in `memory::import`). Keep HOST_COHERENT-only everywhere else.
-+        // On aarch64 Android, data caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4)
-+        // across all mobile GPU vendors (Mali, PowerVR, Xclipse, Adreno), so cache maintenance to
-+        // Point of Coherency covers every virtual alias of the same physical page (including
-+        // cross-process memfd mappings). `memory::import` dynamically verifies that `vkMapMemory`
-+        // maps HOST_ALLOCATION_EXT imports in-place at the exact caller pointer and rejects any
-+        // driver that creates a separate bounce mapping.
++        // memory::import requires an in-place mapping. Cache maintenance must also be
++        // available before a non-coherent Android import can be used on any driver.
          imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
              && coherence.is_some()
 -            && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
-+            && std::env::var("IDROID_ALLOW_NON_COHERENT_IMPORT").map(|v| v != "0").unwrap_or(true);
++            && std::env::var("IDROID_ALLOW_NON_COHERENT_IMPORT").map_or(true, |v| v != "0");
 +        let mobile_tier = crate::mobile_tier::MobileRuntimeState::new(
 +            vulkan12.driver_id,
 +            capabilities.optional_groups,
 +            capabilities.descriptor_budget,
 +        );
-         let resolve_modes = ResolveModes {
-             depth: vulkan12.supported_depth_resolve_modes,
-             stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -1033,6 +1041,7 @@ impl Device {
-             feedback_loop: capabilities.feedback_loop,
-             raster_order: capabilities.raster_order,
-             tile_image_color_read: capabilities.tile_image_color_read,
+         // Arm Mali Valhall (e.g., Mali-G610 MC4): derive dynamic optional capabilities and safe
+         // TBDR attachment-read policy without altering Adreno or desktop behavior.
+         let optional_caps = crate::mali_compat::OptionalCaps::from_driver_id(vulkan12.driver_id);
+@@ -1055,6 +1058,7 @@ impl Device {
+             adreno_two_subpasses,
+             optional_caps,
+             attachment_read_mode,
 +            mobile_tier,
-             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
-             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
-             render_passes,
+             counters,
+             ticks,
+             calibrated,

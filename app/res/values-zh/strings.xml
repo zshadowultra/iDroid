@@ -31,6 +31,8 @@
     <string name="device_kernel_bad_pac">未找到具有所需 PAC 功能的内核。</string>
     <string name="device_memory">内存</string>
     <string name="device_memory_ok">%1$s</string>
+    <string name="device_memory_supported">支持 %1$s，推荐 8 GB。</string>
+    <string name="device_memory_experimental">%1$s 仅提供实验性支持。若有内存扩展功能，建议开启。内存不足时，Android 可能会结束 iOS。</string>
     <string name="device_memory_low">%1$s：建议 8 GB。iOS 可能较慢，或被 Android 结束。</string>
     <string name="device_storage">可用存储</string>
     <string name="device_storage_ok">可用 %1$s</string>
@@ -53,6 +55,7 @@
     <string name="background_title">后台运行</string>
     <string name="background_body">iOS 由几百个进程组成。Android 会结束一个 App 超过 32 个的子进程（“幽灵进程”限制），除非解除这个限制，否则 iOS 会被结束。</string>
     <string name="phantom_item">子进程限制</string>
+    <string name="phantom_not_needed">这个 Android 版本没有这项限制。</string>
     <string name="phantom_off">已解除</string>
     <string name="phantom_adb_confirmed">已用 ADB 解除（按你的确认）</string>
     <string name="phantom_on">开启中：iOS 会被结束</string>
@@ -165,6 +168,13 @@
     <string name="settings_cap60">限制为 60 Hz</string>
     <string name="settings_cap60_on">每秒最多绘制 60 帧：画面更平稳，也更省电</string>
     <string name="settings_cap60_off">按此屏幕的刷新率绘制，最高 %1$d Hz</string>
+    <string name="settings_refresh">刷新率</string>
+    <string name="settings_refresh_auto">自动</string>
+    <string name="settings_refresh_auto_detail">自动：按此屏幕的刷新率绘制</string>
+    <string name="settings_refresh_60">60 Hz</string>
+    <string name="settings_refresh_60_detail">60 Hz：画面更平稳，也更省电</string>
+    <string name="settings_refresh_30">30 Hz（低配设备）</string>
+    <string name="settings_refresh_30_detail">30 Hz：对较慢的处理器负担最小</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
     <string name="settings_turnip_safe">安全模式（禁用 UBWC）</string>

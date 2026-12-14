@@ -15,13 +15,13 @@ alongside the four modules declared by 0042, and introduces
 probe diagnostics, dynamic bindless descriptor ceilings, and TBDR/cache
 wiring from a single clean-room entry point.
 ---
- crates/metal2vulkan-runtime/src/lib.rs        |   7 ++
+ crates/metal2vulkan-runtime/src/lib.rs        |   7 +
  .../metal2vulkan-runtime/src/mobile_tier.rs   | 138 ++++++++++++++++++
  2 files changed, 145 insertions(+)
  create mode 100644 crates/metal2vulkan-runtime/src/mobile_tier.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index c0b19475d039806a7e18729e7a55c13c5b80d8b1..7a4f9c2e81b6d3f1c8e2049b17d63f5a420e91cd 100644
+index c0b19475d039806a7e18729e7a55c13c5b80d8b1..674759f929d2e1d732ae6e8a057098e4d113aa05 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -28,6 +28,13 @@ mod depth_stencil;
@@ -40,7 +40,7 @@ index c0b19475d039806a7e18729e7a55c13c5b80d8b1..7a4f9c2e81b6d3f1c8e2049b17d63f5a
  mod pipeline_cache_persist;
 diff --git a/crates/metal2vulkan-runtime/src/mobile_tier.rs b/crates/metal2vulkan-runtime/src/mobile_tier.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f2d19c7e4b6a3052c91d4f6a7e83b219c04e5ab
+index 0000000000000000000000000000000000000000..867f0595540cbb48f5f252e96bd3a30281dc7cfc
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/mobile_tier.rs
 @@ -0,0 +1,138 @@
@@ -182,23 +182,3 @@ index 0000000000000000000000000000000000000000..8f2d19c7e4b6a3052c91d4f6a7e83b21
 +            needs_compute_storage_write,
 +            overwritten_each_pass,
 +            self.driver_id,
-+        )
-+    }
-+
-+    pub(crate) fn blur_policy(&self, is_intermediate_blur: bool) -> BlurAttachmentPolicy {
-+        liquid_glass::blur_attachment_policy(
-+            is_intermediate_blur,
-+            self.glass_config.transient_tile_attachments,
-+            self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
-+        )
-+    }
-+
-+    pub(crate) fn scale_glass_extent(&self, width: u32, height: u32) -> (u32, u32) {
-+        let live = liquid_glass_scale_permille();
-+        tbdr_pools::scale_liquid_glass_extent(width, height, live)
-+    }
-+
-+    pub(crate) fn prewarmer(&self) -> Option<IdlePsoPrewarmer> {
-+        self.cache_dir.as_ref().map(IdlePsoPrewarmer::new)
-+    }
-+}

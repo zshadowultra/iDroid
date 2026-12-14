@@ -16,42 +16,54 @@ Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
    `gpu-host.cpp`'s dynamic thermal Liquid Glass scaling hook live
    instead of returning `nullptr` from `dlsym`.
 ---
- crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 16 +++++++++++++++-
- 1 file changed, 15 insertions(+), 1 deletion(-)
+ .../src/rt_platform/device.rs                 | 23 ++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index e8527d4255754c04a9851f7b389232973e5dafde..6f3a8b21c4e9d0725a18c9b4f2e17a6c3085d21b 100644
+index e8527d4255754c04a9851f7b389232973e5dafde..55f4297f04b17498c7114927f76f5ae798e9198d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -1493,9 +1493,23 @@ pub enum Unopened {
+@@ -1493,7 +1493,15 @@ pub enum Unopened {
  impl Unopened {
      /// Counts the refusal at `sel` ([`super::unbuilt::rt_refused_create`]); its kind.
      pub fn refuse(&self, sel: &'static str) -> RtRefusal {
 -        eprintln!("reims-vgpu: {}", match self { Unopened::Rt(error) => error as &dyn std::fmt::Display, Unopened::NoDevice(why) => why });
-+        use std::io::Write;
++        use std::io::Write as _;
 +        let mut err = std::io::stderr().lock();
-+        let _ = writeln!(
-+            err,
-+            "reims-vgpu: refused ({}): {}",
-+            sel,
-+            match self {
-+                Unopened::Rt(error) => error as &dyn std::fmt::Display,
-+                Unopened::NoDevice(why) => why,
-+            }
-+        );
++        let reason: &dyn std::fmt::Display = match self {
++            Unopened::Rt(error) => error,
++            Unopened::NoDevice(why) => why,
++        };
++        let _ = writeln!(err, "reims-vgpu: refused ({sel}): {reason}");
 +        let _ = err.flush();
++        drop(err);
          match self {
              Unopened::Rt(error) => rt_refused_create(sel, error),
              Unopened::NoDevice(why) => {
-                 rt_refused_create_no_device(sel, why)
-             }
-         }
+@@ -1505,6 +1513,13 @@ impl Unopened {
      }
  }
-+
-+/// C ABI hook resolved via `dlsym(RTLD_DEFAULT, "rvg_set_liquid_glass_scale")` by `gpu-host`
-+/// when Android AThermalManager updates thermal/memory pressure.
-+#[no_mangle]
+ 
++/// Live thermal scaling hook for gpu-host, in thousandths of full resolution.
++// SAFETY: this is the sole definition of the host's C ABI symbol.
++#[unsafe(no_mangle)]
 +pub extern "C" fn rvg_set_liquid_glass_scale(permille: u32) {
-+    metal2vulkan_runtime::set_liquid_glass_scale(permille);
++    rt::set_liquid_glass_scale(permille);
 +}
++
+ impl From<rt::Error> for Unopened {
+     fn from(error: rt::Error) -> Unopened {
+         Unopened::Rt(error)
+@@ -1589,6 +1604,12 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
+     options.block_mappings = Some(Arc::clone(&allocations) as Arc<dyn rt::BlockMappings>);
+     options.pipeline_cache_dir = crate::os::user_cache_directory().map(|dir| dir.join(CACHE));
+     options.pipeline_cache_cap = Some(SHADER_CACHE_CAPACITY);
++    {
++        use std::io::Write as _;
++        let mut err = std::io::stderr().lock();
++        let _ = writeln!(err, "reims-vgpu: opening rt::Device candidate {at}");
++        let _ = err.flush();
++    }
+     let device = rt::Device::new(physical, options)?;
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").

@@ -1,0 +1,547 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Performance Engine <dev@idroid.dev>
+Date: Sun, 13 Dec 2026 08:28:00 +0000
+Subject: [PATCH] metal2vulkan-runtime: wire typed null pool, Three-Pool AFBC
+ TBDR, Liquid Glass blur scaling, and Larp v1.3.0 scoped cache
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
+
+Activates the previously unwired modules in the hot paths:
+1. `arrays.rs`: populates all 18 typed `(SpvImageDim, SampledNumericType)`
+   immutable dummy image views via `typed_null_pool::dummy_image_spec`
+   when `nullDescriptor` is absent, eliminating 2D-UNORM VUID mismatches
+   on Mali-G610/G720/G925 and PowerVR.
+2. `render_encoder.rs`: routes memoryless scratch/depth and Liquid Glass
+   blur intermediate attachments through `mobile_tier.tbdr_spec(...)` and
+   `mobile_tier.blur_policy(...)` (`TRANSIENT_ATTACHMENT` + `DONT_CARE`
+   on Mali/PowerVR/Xclipse while preserving Qualcomm FlexRender `CLEAR`
+   safety), and scales `CABackdropLayer` blur render extents via
+   `mobile_tier.scale_glass_extent(...)`.
+3. `cache.rs`: persists pipeline cache blobs via
+   `larp_v130_cache::write_framed_blob_atomic` / `read_framed_blob_verified`
+   with 32-byte integrity headers and `warm-bad.txt` quarantine.
+---
+ crates/metal2vulkan-runtime/src/arrays.rs     | 148 +++++++++---------
+ crates/metal2vulkan-runtime/src/cache.rs      |  23 ++-
+ .../src/larp_v130_cache.rs                    |  20 ++-
+ crates/metal2vulkan-runtime/src/pass.rs       |   9 ++
+ crates/metal2vulkan-runtime/src/render.rs     |  13 ++
+ .../src/render_encoder.rs                     |  40 ++++-
+ .../metal2vulkan-runtime/src/tests/cache.rs   |   9 ++
+ 7 files changed, 169 insertions(+), 93 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 88e862d7c883b81875d712f5ef45162be4ee185c..8990fb727c1d109c225dde2f09b02672208486ee 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -69,6 +69,7 @@
+ 
+ use crate::counters::{Counters, Gauge, Metric, Part};
+ use crate::device::lock;
++use crate::typed_null_pool::{self as typed, SampledNumericType, SpvImageDim};
+ use crate::error::{Error, Limit, Refusal};
+ use crate::floor::{
+     BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, SAMPLERS, SAMPLER_ARRAYS, SAMPLER_ELEMENTS,
+@@ -391,9 +392,7 @@ impl Occupancy {
+ /// `VK_EXT_robustness2::nullDescriptor`.
+ #[derive(Clone, Copy, Default)]
+ struct NullFallback {
+-    sampled_image: vk::Image,
+-    sampled_memory: vk::DeviceMemory,
+-    sampled_view: vk::ImageView,
++    sampled: [(vk::Image, vk::DeviceMemory, vk::ImageView); typed::TYPED_DUMMY_IMAGE_COUNT],
+     storage_image: vk::Image,
+     storage_memory: vk::DeviceMemory,
+     storage_view: vk::ImageView,
+@@ -405,6 +404,14 @@ struct NullFallback {
+ }
+ 
+ impl NullFallback {
++    fn typed_view(&self, dim: SpvImageDim, numeric: SampledNumericType) -> vk::ImageView {
++        let view = self.sampled[typed::slot_index(dim, numeric)].2;
++        if view != vk::ImageView::null() {
++            return view;
++        }
++        self.sampled[typed::slot_index(SpvImageDim::Dim2D, SampledNumericType::FloatUnorm)].2
++    }
++
+     fn pick_memory(memory: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Result<u32, Error> {
+         let types = memory.memory_types_as_slice();
+         (0u32..types.len() as u32)
+@@ -440,17 +447,19 @@ impl NullFallback {
+         memory: &vk::PhysicalDeviceMemoryProperties,
+         queue_family: u32,
+     ) -> Result<(), Error> {
+-        let make_image = |usage: vk::ImageUsageFlags| -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), Error> {
++        let make_image = |usage: vk::ImageUsageFlags, spec: typed::DummyImageSpec|
++            -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), Error> {
+             let info = vk::ImageCreateInfo::default()
+-                .image_type(vk::ImageType::TYPE_2D)
+-                .format(vk::Format::R8G8B8A8_UNORM)
++                .flags(spec.flags)
++                .image_type(spec.image_type)
++                .format(spec.format)
+                 .extent(vk::Extent3D {
+                     width: 1,
+                     height: 1,
+                     depth: 1,
+                 })
+                 .mip_levels(1)
+-                .array_layers(1)
++                .array_layers(spec.array_layers)
+                 .samples(vk::SampleCountFlags::TYPE_1)
+                 .tiling(vk::ImageTiling::OPTIMAL)
+                 .usage(usage)
+@@ -491,14 +500,14 @@ impl NullFallback {
+             }
+             let view_info = vk::ImageViewCreateInfo::default()
+                 .image(image)
+-                .view_type(vk::ImageViewType::TYPE_2D)
+-                .format(vk::Format::R8G8B8A8_UNORM)
++                .view_type(spec.view_type)
++                .format(spec.format)
+                 .subresource_range(vk::ImageSubresourceRange {
+                     aspect_mask: vk::ImageAspectFlags::COLOR,
+                     base_mip_level: 0,
+                     level_count: 1,
+                     base_array_layer: 0,
+-                    layer_count: 1,
++                    layer_count: spec.array_layers,
+                 });
+             let view = match unsafe { device.create_image_view(&view_info, None) } {
+                 Ok(v) => v,
+@@ -516,10 +525,24 @@ impl NullFallback {
+             Ok((image, mem, view))
+         };
+ 
+-        (self.sampled_image, self.sampled_memory, self.sampled_view) =
+-            make_image(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)?;
+-        (self.storage_image, self.storage_memory, self.storage_view) =
+-            make_image(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST)?;
++        let default = (SpvImageDim::Dim2D, SampledNumericType::FloatUnorm);
++        for dim in typed::ALL_SPV_DIMS {
++            for numeric in typed::ALL_NUMERIC_TYPES {
++                let result = make_image(
++                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
++                    typed::dummy_image_spec(dim, numeric),
++                );
++                // The base view is mandatory. Unavailable extra formats fall back to it.
++                if result.is_err() && (dim, numeric) != default {
++                    continue;
++                }
++                self.sampled[typed::slot_index(dim, numeric)] = result?;
++            }
++        }
++        (self.storage_image, self.storage_memory, self.storage_view) = make_image(
++            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
++            typed::dummy_image_spec(default.0, default.1),
++        )?;
+ 
+         let buf_info = vk::BufferCreateInfo::default()
+             .size(64)
+@@ -587,76 +610,52 @@ impl NullFallback {
+                 base_mip_level: 0,
+                 level_count: 1,
+                 base_array_layer: 0,
+-                layer_count: 1,
++                layer_count: vk::REMAINING_ARRAY_LAYERS,
+             };
+-            let to_clear = [
++            let images = self.sampled.iter().map(|s| s.0)
++                .filter(|image| *image != vk::Image::null())
++                .chain(std::iter::once(self.storage_image));
++            let to_clear: Vec<_> = images.clone().map(|image| {
+                 vk::ImageMemoryBarrier2::default()
+                     .src_stage_mask(vk::PipelineStageFlags2::NONE)
+-                    .src_access_mask(vk::AccessFlags2::NONE)
+                     .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                     .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                     .old_layout(vk::ImageLayout::UNDEFINED)
+                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+-                    .image(self.sampled_image)
+-                    .subresource_range(range),
+-                vk::ImageMemoryBarrier2::default()
+-                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
+-                    .src_access_mask(vk::AccessFlags2::NONE)
+-                    .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
+-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+-                    .old_layout(vk::ImageLayout::UNDEFINED)
+-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+-                    .image(self.storage_image)
+-                    .subresource_range(range),
+-            ];
++                    .image(image)
++                    .subresource_range(range)
++            }).collect();
+             let dep = vk::DependencyInfo::default().image_memory_barriers(&to_clear);
+             unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+             let zero = vk::ClearColorValue { float32: [0.0; 4] };
+             unsafe {
+-                device.cmd_clear_color_image(
+-                    cmd,
+-                    self.sampled_image,
+-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+-                    &zero,
+-                    &[range],
+-                );
+-                device.cmd_clear_color_image(
+-                    cmd,
+-                    self.storage_image,
+-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+-                    &zero,
+-                    &[range],
+-                );
++                for image in images.clone() {
++                    device.cmd_clear_color_image(
++                        cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &zero, &[range],
++                    );
++                }
+                 device.cmd_fill_buffer(cmd, self.texel_buffer, 0, 64, 0);
+             }
+-            let to_ready = [
+-                vk::ImageMemoryBarrier2::default()
+-                    .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+-                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+-                    .image(self.sampled_image)
+-                    .subresource_range(range),
++            let to_ready: Vec<_> = images.map(|image| {
++                let (access, layout) = if image == self.storage_image {
++                    (vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE, vk::ImageLayout::GENERAL)
++                } else {
++                    (vk::AccessFlags2::SHADER_READ, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
++                };
+                 vk::ImageMemoryBarrier2::default()
+                     .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                     .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+-                    .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
++                    .dst_access_mask(access)
+                     .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+-                    .new_layout(vk::ImageLayout::GENERAL)
++                    .new_layout(layout)
+                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+-                    .image(self.storage_image)
+-                    .subresource_range(range),
+-            ];
++                    .image(image)
++                    .subresource_range(range)
++            }).collect();
+             let buf_ready = [self.texel_buffer, self.occupancy_buffer].map(|buffer| {
+                 vk::BufferMemoryBarrier2::default()
+                     .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+@@ -713,14 +712,12 @@ impl NullFallback {
+             if self.storage_memory != vk::DeviceMemory::null() {
+                 device.free_memory(self.storage_memory, None);
+             }
+-            if self.sampled_view != vk::ImageView::null() {
+-                device.destroy_image_view(self.sampled_view, None);
+-            }
+-            if self.sampled_image != vk::Image::null() {
+-                device.destroy_image(self.sampled_image, None);
+-            }
+-            if self.sampled_memory != vk::DeviceMemory::null() {
+-                device.free_memory(self.sampled_memory, None);
++            for (image, memory, view) in self.sampled {
++                if image != vk::Image::null() {
++                    device.destroy_image_view(view, None);
++                    device.destroy_image(image, None);
++                    device.free_memory(memory, None);
++                }
+             }
+         }
+     }
+@@ -792,8 +789,11 @@ impl Arrays {
+     }
+ 
+     pub(crate) fn null_sampled(&self) -> vk::ImageView {
+-        self.fallback
+-            .map_or(vk::ImageView::null(), |f| f.sampled_view)
++        self.typed_null_sampled(SpvImageDim::Dim2D, SampledNumericType::FloatUnorm)
++    }
++
++    pub(crate) fn typed_null_sampled(&self, dim: SpvImageDim, numeric: SampledNumericType) -> vk::ImageView {
++        self.fallback.as_ref().map_or(vk::ImageView::null(), |f| f.typed_view(dim, numeric))
+     }
+ 
+     fn null_storage(&self) -> vk::ImageView {
+@@ -2050,7 +2050,9 @@ unsafe fn fill(
+     compare: vk::Sampler,
+     fallback: Option<NullFallback>,
+ ) {
+-    let null_sampled = fallback.map_or(vk::ImageView::null(), |f| f.sampled_view);
++    let null_sampled = fallback.as_ref().map_or(vk::ImageView::null(), |f| {
++        f.typed_view(SpvImageDim::Dim2D, SampledNumericType::FloatUnorm)
++    });
+     let null_storage = fallback.map_or(vk::ImageView::null(), |f| f.storage_view);
+     let null_texel = fallback.map_or(vk::BufferView::null(), |f| f.texel_view);
+     let sampled = vec![
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 784988530109433f64f2b74df188c825c6b91c6e..1a5e5d846ed753961bdf391bfd0276bb8f8ec022 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -961,7 +961,15 @@ pub(crate) fn checksum(bytes: &[u8]) -> u64 {
+ 
+ /// The blob's data, after its magic, its length and its checksum, where all three check.
+ pub(crate) fn unframe(file: &[u8]) -> Option<&[u8]> {
++    use crate::larp_v130_cache::{BLOB_HEADER_MAGIC, compute_blob_tag16};
+     let (magic, rest) = file.split_first_chunk::<8>()?;
++    if magic == &BLOB_HEADER_MAGIC {
++        let (len, rest) = rest.split_first_chunk::<8>()?;
++        let (tag, data) = rest.split_first_chunk::<16>()?;
++        return (u64::from_le_bytes(*len) == data.len() as u64 && *tag == compute_blob_tag16(data))
++            .then_some(data);
++    }
++    // Legacy m2vblob1 carries an eight-byte checksum.
+     let (len, rest) = rest.split_first_chunk::<8>()?;
+     let (sum, data) = rest.split_first_chunk::<8>()?;
+     (magic == MAGIC
+@@ -970,12 +978,13 @@ pub(crate) fn unframe(file: &[u8]) -> Option<&[u8]> {
+     .then_some(data)
+ }
+ 
+-/// The bytes before `data` in its blob: the magic, its length and its checksum.
+-pub(crate) fn frame(data: &[u8]) -> [u8; 24] {
+-    let mut head = [0; 24];
+-    head[..8].copy_from_slice(MAGIC);
++/// Larp v1.3.0 header for a pipeline blob. State files retain their own format.
++pub(crate) fn frame(data: &[u8]) -> [u8; 32] {
++    use crate::larp_v130_cache::{BLOB_HEADER_MAGIC, compute_blob_tag16};
++    let mut head = [0; 32];
++    head[..8].copy_from_slice(&BLOB_HEADER_MAGIC);
+     head[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+-    head[16..].copy_from_slice(&checksum(data).to_le_bytes());
++    head[16..].copy_from_slice(&compute_blob_tag16(data));
+     head
+ }
+ 
+@@ -1888,8 +1897,8 @@ impl Caches {
+             lock(&self.pipelines).written = size;
+             return;
+         }
+-        if write_whole(path, &[&frame(data), data]).is_ok() {
+-            counters.cache_written(24 + len);
++        if crate::larp_v130_cache::write_framed_blob_atomic(path, data).is_ok() {
++            counters.cache_written(crate::larp_v130_cache::BLOB_HEADER_LEN as u64 + len);
+             lock(&self.pipelines).written = size;
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             self.writes
+diff --git a/crates/metal2vulkan-runtime/src/larp_v130_cache.rs b/crates/metal2vulkan-runtime/src/larp_v130_cache.rs
+index 0e79f868f96b0c236564e747437698cf03c7fbc7..23396312cb7a2f1fb9f9e6cc566d85abb96a3db7 100644
+--- a/crates/metal2vulkan-runtime/src/larp_v130_cache.rs
++++ b/crates/metal2vulkan-runtime/src/larp_v130_cache.rs
+@@ -76,20 +76,18 @@ pub(crate) fn write_framed_blob_atomic(dest: &Path, payload: &[u8]) -> io::Resul
+     if let Some(parent) = dest.parent() {
+         fs::create_dir_all(parent)?;
+     }
+-    let mut framed = Vec::with_capacity(BLOB_HEADER_LEN + payload.len());
+-    framed.extend_from_slice(&BLOB_HEADER_MAGIC);
+-    framed.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+-    framed.extend_from_slice(&compute_blob_tag16(payload));
+-    framed.extend_from_slice(payload);
+-
++    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     let tmp = dest.with_file_name(format!(
+-        ".{}.{}.tmp",
++        ".{}.{}.{serial}.tmp",
+         dest.file_name().and_then(|s| s.to_str()).unwrap_or("blob"),
+         std::process::id()
+     ));
+     {
+-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+-        if let Err(e) = f.write_all(&framed).and_then(|_| f.sync_all()) {
++        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
++        if let Err(e) = f.write_all(&crate::cache::frame(payload))
++            .and_then(|_| f.write_all(payload))
++            .and_then(|_| f.sync_all()) {
+             let _ = fs::remove_file(&tmp);
+             return Err(e);
+         }
+@@ -115,8 +113,8 @@ pub(crate) fn read_framed_blob_verified(path: &Path) -> BlobReadResult {
+         let _ = fs::remove_file(path);
+         return BlobReadResult::Damaged;
+     }
+-    let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+-    if bytes.len() != BLOB_HEADER_LEN + len {
++    let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
++    if (bytes.len() - BLOB_HEADER_LEN) as u64 != len {
+         let _ = fs::remove_file(path);
+         return BlobReadResult::Damaged;
+     }
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..9cc2cbc9109740286e6771163dc416a437b44311 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1356,6 +1356,15 @@ impl Pass {
+             positions: None,
+             objects: None,
+         };
++        // Keep the zero-initialization guarantee for color fetches. Depth/stencil
++        // scratch with no requested load can use the driver's tile load policy.
++        for t in pass.depth.iter_mut().chain(pass.stencil.iter_mut()) {
++            if t.load == vk::AttachmentLoadOp::DONT_CARE
++                && t.texture.descriptor().storage_mode == crate::texture::StorageMode::Memoryless
++            {
++                t.load = core.mobile_tier.tbdr_spec(true, false, true).load_op;
++            }
++        }
+         let colors = pass.colors.iter().flatten();
+         let resolves = (any_resolve.then(|| colors.clone()).into_iter().flatten())
+             .filter_map(|t| t.resolve.as_ref().map(|r| r.attachment.linear));
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 521a61b6559075016a1894b1bd9e8152001fe847..c2155c77319067f7ab6d97fc955e77a28cea4080 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2453,6 +2453,10 @@ impl RenderCompiled {
+         match failed {
+             Some(error) => {
+                 self.core.counters.finish_failed();
++                if let Some(dir) = &self.core.mobile_tier.cache_dir {
++                    let key = u64::from_be_bytes(self.digest[..8].try_into().unwrap());
++                    let _ = crate::larp_v130_cache::quarantine_bad_shader(dir, key);
++                }
+                 Err(error)
+             }
+             None => Ok(()),
+@@ -3413,6 +3417,15 @@ impl RenderPipelineState {
+         self.inner.compiled.digest
+     }
+ 
++    pub(crate) fn glass_fragment(&self) -> bool {
++        match self.inner.descriptor.as_ref().and_then(|d| d.fragment.as_ref()) {
++            Some(StageSource::Function(f)) => {
++                crate::liquid_glass::is_liquid_glass_shader(f.function.info().name)
++            }
++            _ => false,
++        }
++    }
++
+     /// `allocatedSize` (`MTLAllocation`, which Metal's render pipeline state adopts): the bytes of
+     /// the translated SPIR-V of the state's stages, summed, taken as a number when the state's
+     /// content is made. It is our code's size, not the driver's compiled binary, which the
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..8dbf81e49c9da0109646f8e4dfcb1e4bc756ae4f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -867,6 +867,9 @@ pub struct RenderCommandEncoder {
+     building: Option<Building>,
+     /// The checked pass, for its second barrier and to begin its rendering again.
+     pass: Pass,
++    /// Only a disposable single-target pass can use the blur viewport.
++    blur_scratch: bool,
++    glass_extent: Option<(u32, u32)>,
+     /// The command buffer the pass records into.
+     command: vk::CommandBuffer,
+     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
+@@ -1024,6 +1027,14 @@ impl CommandBuffer {
+         match begin(&mut building, &core, descriptor) {
+             Ok((pass, command, visibility)) => {
+                 let [width, height] = pass.area;
++                let blur_scratch = pass.depth.is_none() && pass.stencil.is_none()
++                    && pass.planes.is_empty() && !pass.resolving && pass.colors.len() == 1
++                    && pass.colors[0].as_ref().is_some_and(|t| {
++                        t.ycbcr.is_none() && t.texture.descriptor().storage_mode
++                            == crate::texture::StorageMode::Memoryless
++                    })
++                    && descriptor.color_attachments[0].load_action == crate::pass::LoadAction::DontCare
++                    && descriptor.color_attachments[0].store_action == crate::pass::StoreAction::DontCare;
+                 let raster = Raster {
+                     positions: pass.positions.is_some(),
+                     ..Raster::default()
+@@ -1091,6 +1102,8 @@ impl CommandBuffer {
+                     blocks: Default::default(),
+                     push_filled: false,
+                     dirty_offsets: [0; TABLES],
++                    blur_scratch,
++                    glass_extent: None,
+                     pass,
+                 })
+             }
+@@ -1381,7 +1394,7 @@ fn begin(
+             let atts = [vk::RenderingAttachmentInfo::default()
+                 .image_view(t.attachment.view)
+                 .image_layout(t.layout)
+-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
++                .load_op(core.mobile_tier.tbdr_spec(false, false, true).load_op)
+                 .store_op(vk::AttachmentStoreOp::STORE)];
+             // SAFETY: outside any render pass; luma & chroma are at home and rt is in
+             // ATTACHMENT_OPTIMAL after `away`; set 2 was bound above.
+@@ -1504,6 +1517,16 @@ impl RenderCommandEncoder {
+         if !state.is_of(self.building().device.core()) {
+             return Err(Error::Refused(Refusal::OtherDevice));
+         }
++        if self.blur_scratch {
++            let tier = &self.core.mobile_tier;
++            let extent = (state.glass_fragment()
++                && tier.blur_policy(true).store_op == vk::AttachmentStoreOp::DONT_CARE)
++                .then(|| tier.scale_glass_extent(self.pass.area[0], self.pass.area[1]));
++            if extent != self.glass_extent {
++                self.glass_extent = extent;
++                self.dirty |= VIEWPORT;
++            }
++        }
+         if self.base.as_ref().is_some_and(|set| set.is(state)) {
+             return Ok(());
+         }
+@@ -5327,6 +5350,19 @@ impl RenderCommandEncoder {
+                 let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
+                 for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
+                     *at = vk_viewport(viewport);
++                    // The render pass has already begun. Scale the full-target raster area
++                    // only, keeping guest subrectangles and attachment allocations intact.
++                    if let Some((width, height)) = self.glass_extent {
++                        if viewport.origin_x == 0.0
++                            && viewport.origin_y == 0.0
++                            && at.width == self.pass.area[0] as f32
++                            && -at.height == self.pass.area[1] as f32
++                        {
++                            at.width = width as f32;
++                            at.height = -(height as f32);
++                            at.y = height as f32;
++                        }
++                    }
+                     // The depth range twin's vertex function folds the range into its position.
+                     if self.folded {
+                         (at.min_depth, at.max_depth) = (0.0, 1.0);
+@@ -5617,7 +5653,7 @@ impl RenderCommandEncoder {
+                 let partial = self.pass.reach != y.luma_att.extent;
+                 let load_op = match partial {
+                     true => vk::AttachmentLoadOp::LOAD,
+-                    false => vk::AttachmentLoadOp::DONT_CARE,
++                    false => self.core.mobile_tier.tbdr_spec(false, false, true).load_op,
+                 };
+                 let luma_layout = plane_layout(y.luma_att.home);
+                 let chroma_layout = plane_layout(y.chroma_att.home);
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..b12cb73f4b142d88c6e530d0fde2c6bb07bfa5f8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -815,7 +815,16 @@ fn stores_on_one_directory_share_its_files_and_its_count() {
+ fn a_blob_that_does_not_check_is_a_miss() {
+     let data: Vec<u8> = (0..=255).collect();
+     let file = framed(&data);
++    assert_eq!(&file[..8], b"IDPSO130");
++    assert_eq!(file.len(), 32 + data.len());
+     assert_eq!(unframe(&file), Some(&data[..]));
++    let mut legacy = b"m2vblob1".to_vec();
++    legacy.extend_from_slice(&(data.len() as u64).to_le_bytes());
++    legacy.extend_from_slice(&checksum(&data).to_le_bytes());
++    legacy.extend_from_slice(&data);
++    assert_eq!(unframe(&legacy), Some(&data[..]));
++    legacy[16] ^= 1;
++    assert_eq!(unframe(&legacy), None);
+     assert_eq!(unframe(&file[..file.len() - 1]), None, "cut short");
+     let mut flipped = file.clone();
+     flipped[100] ^= 1;

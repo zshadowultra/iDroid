@@ -18,10 +18,10 @@ import (
 // launchd.plist.orig on the next `fwprep data` or `fwprep job`. The stamp is
 // per profile: switching profiles re-prunes from .orig.
 const (
-	launchdPruneVersionStd       = "p1-2-v14-std\n"
-	launchdPruneVersionStdMin    = "p1-2-v11-std-min\n"
-	launchdPruneVersionLowRam    = "p1-2-v14-lowram\n"
-	launchdPruneVersionLowRamMin = "p1-2-v11-lowram-min\n"
+	launchdPruneVersionStd       = "p1-2-v16-std\n"
+	launchdPruneVersionStdMin    = "p1-2-v16-std-min\n"
+	launchdPruneVersionLowRam    = "p1-2-v16-lowram\n"
+	launchdPruneVersionLowRamMin = "p1-2-v16-lowram-min\n"
 )
 
 // launchdPruneVersion is the stamp a standard prune writes.
@@ -177,7 +177,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
-	"com.apple.duetexpertd",
 	"com.apple.suggestd",
 	"com.apple.siriknowledged",
 	"com.apple.modelcatalogd",
@@ -270,7 +269,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -348,6 +346,16 @@ var launchdDisabledLabels = []string{
 //	com.apple.generativeexperiencesd: Settings asks it for its providers and connects again
 //	without a pause where the service is missing: now and then Settings and launchd kept 1.7
 //	processors busy, also with Settings in the background.
+//	com.apple.amsaccountsd, com.apple.appstored, com.apple.itunesstored,
+//	com.apple.jetpackassetd: the App Store's. It looks up com.apple.xpc.amsaccountsd as it
+//	opens, and with these disabled the lookup fails ("No such process") and the store shows
+//	only that it cannot connect (issue #804). They start only when asked for.
+//	com.apple.duetexpertd: Settings' and the Lock Screen's wallpaper gallery (Add New
+//	Wallpaper) is the poster suggestions it serves: with the daemon gone the gallery waits on
+//	its spinner for good (issue #847).
+//	com.apple.mobileassetd: duetexpertd has it make the data vault of its
+//	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
+//	mobileassetd duetexpertd ends on a breakpoint each time it starts.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -365,6 +373,12 @@ var launchdReenabledLabels = []string{
 	"com.apple.linkd",
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
+	"com.apple.amsaccountsd",
+	"com.apple.appstored",
+	"com.apple.itunesstored",
+	"com.apple.jetpackassetd",
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -422,11 +436,6 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.pluginkit.pkd":                  true,
 	"com.apple.fonts.fontservicesd":            true,
 	"com.apple.filesystems.apfs_iosd":          true,
-	"com.apple.ClarityBoard":                   true,
-	"com.apple.checkerboard":                   true,
-	"com.apple.devicerecoveryassistant":        true,
-	"com.apple.dhcp6d":                         true,
-	"com.apple.sntpd":                          true,
 	"com.apple.bluetoothd":                     true,
 	"com.apple.wifid":                          true,
 	"com.apple.WirelessRadioManager":           true,
@@ -445,49 +454,73 @@ var launchdStdOnlyKeepLabels = map[string]bool{
 	"com.apple.sntpd":                   true,
 }
 
+func validBinaryPlist(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
+		return false
+	}
+	var doc map[string]any
+	_, err = plist.Unmarshal(raw, &doc)
+	return err == nil
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
 // keeping their MachServices intact so they still launch on demand.
-func pruneLaunchdCache(root string, lowRam, minimalServices bool) error {
+// With no profile flags, use the standard profile.
+func pruneLaunchdCache(root string, profile ...bool) error {
+	var lowRam, minimalServices bool
+	switch len(profile) {
+	case 0:
+	case 2:
+		lowRam, minimalServices = profile[0], profile[1]
+	default:
+		return fmt.Errorf("pruneLaunchdCache expects both low-ram and minimal-services flags")
+	}
 	wantStamp := pruneVersionFor(lowRam, minimalServices)
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
 
-	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
+	_, cacheErr := os.Stat(cachePath)
+	_, origErr := os.Stat(origPath)
+	if os.IsNotExist(cacheErr) && os.IsNotExist(origErr) {
 		return nil
 	}
-	if _, err := os.Stat(origPath); err == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == wantStamp {
+	var raw []byte
+	var doc map[string]any
+	if origErr == nil {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
 			return nil
 		}
-	} else if os.IsNotExist(err) {
-		origBytes, err := os.ReadFile(cachePath)
+		var err error
+		raw, err = os.ReadFile(origPath)
+		if err != nil {
+			return fmt.Errorf("read launchd.plist.orig: %w", err)
+		}
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		}
+	} else if os.IsNotExist(origErr) {
+		if cacheErr != nil {
+			return cacheErr
+		}
+		var err error
+		raw, err = os.ReadFile(cachePath)
 		if err != nil {
 			return fmt.Errorf("read launchd.plist: %w", err)
 		}
-		tmp := origPath + ".tmp"
-		if err := os.WriteFile(tmp, origBytes, 0o644); err != nil {
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		}
+		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
-		if err := os.Rename(tmp, origPath); err != nil {
-			os.Remove(tmp)
-			return fmt.Errorf("commit launchd.plist.orig: %w", err)
-		}
 	} else {
-		return err
-	}
-
-	raw, err := os.ReadFile(origPath)
-	if err != nil {
-		return fmt.Errorf("read launchd.plist.orig: %w", err)
-	}
-	var doc map[string]any
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		return origErr
 	}
 
 	watch := isWatch(root)
@@ -709,8 +742,9 @@ func jobCmd(args []string) error {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
-	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, and the
-	// login background and password hint for older roots.
+	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge
+	// job (after cache repairs, which may re-prune launchd from .orig), and the login
+	// background and password hint for older roots.
 	if isMac(*root) {
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
@@ -718,19 +752,26 @@ func jobCmd(args []string) error {
 		if err := refreshMacCachePatches(*root); err != nil {
 			return err
 		}
+		if err := ensureMacDNSJob(*root); err != nil {
+			return err
+		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}
-		return refreshMacLoginHint(*root)
+		if err := refreshMacLoginHint(*root); err != nil {
+			return err
+		}
+		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
 	if *applyProfile {
-		// A stamp from another profile (or this version) would make the prune a
-		// no-op: drop it so the cache is made again from .orig with these flags.
-		os.Remove(filepath.Join(*root, "System/Library/xpc", ".launchd.pruned"))
+		// Force a rebuild from .orig even if the current profile stamp matches.
+		if err := os.Remove(filepath.Join(*root, "System/Library/xpc", ".launchd.pruned")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), *lowRam, *minimalServices); err != nil {
 		return err

@@ -125,6 +125,15 @@ final class Kernel {
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
+            // Use the resolved scale, including Battery Saver and command-line overrides.
+            // A pre-upgrade installation may have an untracked cache at either scale.
+            int scale = display == null ? 3 : display.scale;
+            int previous = prefs.getInt("boot-scale", 0);
+            if (previous != scale) {
+                if (PhoneDisplay.refreshScale(new File(home, "root"), previous, scale))
+                    prefs.edit().putInt("boot-scale", scale).commit();
+                else Log.w(TAG, "could not refresh MobileGestalt scale");
+            }
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
@@ -143,6 +152,15 @@ final class Kernel {
             Thread.currentThread().interrupt();
         }
         cmd.addAll(gpu);
+        if (gpu.isEmpty()) {
+            // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
+            // rate is passed here, so that it holds for either way of drawing.
+            int limited = Gpu.limitedRate(c);
+            if (limited > 0) {
+                cmd.add("--refresh");
+                cmd.add(String.valueOf(limited));
+            }
+        }
         if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under

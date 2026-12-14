@@ -33,6 +33,8 @@
     <string name="device_kernel_bad_pac">A kernel with the required PAC features was not found.</string>
     <string name="device_memory">Memory</string>
     <string name="device_memory_ok">%1$s</string>
+    <string name="device_memory_supported">%1$s is supported. We recommend 8 GB.</string>
+    <string name="device_memory_experimental">Support for %1$s is experimental. Enable memory expansion if available. Android may stop iOS when memory runs low.</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>
     <string name="device_storage">Free storage</string>
     <string name="device_storage_ok">%1$s free</string>
@@ -55,6 +57,7 @@
     <string name="background_title">Running in the background</string>
     <string name="background_body">iOS is hundreds of processes. Android stops the extra processes of an app beyond 32 (the “phantom process” limit) unless the limit is lifted, and that would stop iOS.</string>
     <string name="phantom_item">Child process limit</string>
+    <string name="phantom_not_needed">This Android version has no such limit.</string>
     <string name="phantom_off">Lifted</string>
     <string name="phantom_adb_confirmed">Lifted with ADB (as you said)</string>
     <string name="phantom_on">On: iOS would be stopped</string>
@@ -109,6 +112,14 @@
     <string name="time_left">about %1$s left</string>
     <string name="notification_title_install">Preparing the iOS firmware</string>
     <string name="firmware_delete">Delete the download</string>
+
+    <string name="notice_title">Expect a slow iPhone</string>
+    <string name="notice_banner_title">This device is below what iDroid recommends</string>
+    <string name="notice_banner_body">iOS will start and can be used, but it will be slow in places. That is expected on this device.</string>
+    <string name="notice_cpu">iOS draws on the processor instead of the GPU: animations and scrolling will stutter, and some screens or apps may not draw correctly.</string>
+    <string name="notice_memory">%1$s. 8 GB is recommended: apps may close when several are open, and Android may stop iOS when memory runs low.</string>
+    <string name="notice_expected">These are expected on this device, not bugs. If you report a problem, mention the device\'s model and memory, so that a real bug can be told apart from them.</string>
+    <string name="notice_continue">I understand</string>
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
@@ -167,6 +178,13 @@
     <string name="settings_cap60">Limit to 60 Hz</string>
     <string name="settings_cap60_on">Draws up to 60 frames a second: steadier motion and less battery use</string>
     <string name="settings_cap60_off">Draws as fast as this screen refreshes, up to %1$d Hz</string>
+    <string name="settings_refresh">Refresh rate</string>
+    <string name="settings_refresh_auto">Auto</string>
+    <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
+    <string name="settings_refresh_60">60 Hz</string>
+    <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
+    <string name="settings_refresh_30">30 Hz (low-end devices)</string>
+    <string name="settings_refresh_30_detail">30 Hz: the least work for a slow processor</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>

@@ -3,8 +3,10 @@
 package dev.idroid.panel;
 
 import android.os.Build;
+import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceControl;
+import android.view.SurfaceView;
 
 /**
  * The panel's pictures with no copy (app/jni/display.c, kernel/display_link.h): the buffers the
@@ -31,15 +33,24 @@ final class DisplayLink {
 
     /** The surface the layer lies on, or null when there is none. */
     static synchronized void surface(PanelView view, Surface surface) {
+        surface(view, view, surface);
+    }
+
+    /**
+     * The surface the layer lies on, drawn by target: the panel's own view, or another
+     * SurfaceView that shows the panel elsewhere (an external display). The panel view stays
+     * the owner either way; the layer's parent is the target's, so it lands on that display.
+     */
+    static synchronized void surface(PanelView view, SurfaceView target, Surface surface) {
         if (!LOADED || (surface == null && owner != view)) return;
         owner = surface == null ? null : view;
         try {
             // The canvas buffer can still be cropped to the cover screen after unfolding.
-            // Parent the GPU layer to the view alongside the canvas, not inside that crop.
+            // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
             SurfaceControl parent = null;
-            if (surface != null && view != null && Build.VERSION.SDK_INT >= 34) {
+            if (surface != null && target != null && Build.VERSION.SDK_INT >= 34) {
                 try {
-                    SurfaceControl sc = view.getSurfaceControl();
+                    SurfaceControl sc = target.getSurfaceControl();
                     if (sc != null && sc.isValid()) parent = sc;
                 } catch (RuntimeException ignored) { }
             }
@@ -129,6 +140,18 @@ final class DisplayLink {
             return 0;
         }
     }
+
+    /** At most half a display period after a flick; none while a finger is down. */
+    static synchronized void fling(PanelView view, boolean start) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = start ? view.getDisplay() : null;
+        // Use the screen's rate at lift, not the guest's (which can be higher).
+        try {
+            setFling(d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate())) / 2);
+        } catch (UnsatisfiedLinkError ignored) { }
+    }
+
+    private static native void setFling(long waitNanos);
 
     private static native void setSurface(Surface surface, SurfaceControl parent);
 

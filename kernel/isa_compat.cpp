@@ -4,7 +4,6 @@
 
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
-#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -15,8 +14,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <new>
 
+#include "lock.h"
 #include "log.h"
+#include "plain_forms.h"
 #include "vm.h"
 
 namespace idroid::isa_compat {
@@ -26,7 +28,6 @@ bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<int> g_hwcap_state{0};
 std::atomic<uint64_t> g_keep_lo{0};
 std::atomic<uint64_t> g_keep_hi{0};
-std::atomic_flag g_patch_lock = ATOMIC_FLAG_INIT;
 std::array<uint64_t, 2> g_generic_key;
 
 void ensure_hwcap() {
@@ -38,38 +39,6 @@ void ensure_hwcap() {
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
   g_hwcap_state.store(1, std::memory_order_release);
-}
-
-bool is_plain_replacement(uint32_t insn) {
-  return insn == 0xD503201Fu ||                           // NOP
-         insn == 0xD65F03C0u ||                           // RET
-         (insn & 0xFFDFF81Fu) == 0xD61F0000u ||           // BR / BLR
-         (insn & 0xFFFFFFE0u) == 0xD53BE040u ||           // mrs xN, CNTVCT_EL0
-         (insn & 0x3FFFFC00u) == 0x08DFFC00u ||           // LDAR{B,H}
-         (insn & 0xFFC00000u) == 0xF9400000u ||           // LDR unsigned imm
-         (insn & 0xFFE00C00u) == 0xF8400000u ||           // LDUR
-         (insn & 0xFFE00C00u) == 0xF8400C00u;             // LDR pre-index
-}
-
-void try_self_patch(uint64_t pc, uint32_t expected_old, uint32_t replacement) {
-  if ((pc & 3u) != 0 || !vm::range_in_guest(pc, sizeof(uint32_t))) return;
-  const uint64_t klo = g_keep_lo.load(std::memory_order_relaxed);
-  const uint64_t khi = g_keep_hi.load(std::memory_order_relaxed);
-  if (klo < khi && pc >= klo && pc < khi) return;
-
-  while (g_patch_lock.test_and_set(std::memory_order_acquire)) {}
-  auto* target = reinterpret_cast<uint32_t*>(pc);
-  if (__atomic_load_n(target, __ATOMIC_RELAXED) == expected_old) {
-    const uint64_t page = vm::round_down(pc);
-    void* at = reinterpret_cast<void*>(page);
-    if (mprotect(at, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-      __atomic_store_n(target, replacement, __ATOMIC_RELEASE);
-      __builtin___clear_cache(reinterpret_cast<char*>(pc),
-                              reinterpret_cast<char*>(pc + sizeof(uint32_t)));
-      mprotect(at, vm::kPage, PROT_READ | PROT_EXEC);
-    }
-  }
-  g_patch_lock.clear(std::memory_order_release);
 }
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -159,6 +128,54 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
   v2 ^= 0xff;
   for (unsigned i = 0; i < 4; ++i) round();
   return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
+}
+
+// ---- traps replaced by plain instructions ----
+//
+// Each instruction the processor lacks costs a signal and its return, some microseconds, every
+// time. The shared cache has its plain forms already (tools/fwprep/cache.go); the programs, their
+// frameworks and the GPU's Metal bundle have not, and nearly every function of theirs returns with
+// one. So the first trap in a page of such an image rewrites the page: only the pages that run are
+// copied, and only what the Mach-O header calls instructions is looked at. PACGA and FJCVTZS have no
+// plain form and go on being done in software.
+plain_forms::CodeRanges g_ranges;
+Lock g_ranges_lock;
+
+plain_forms::Lacks lacks() { return {g_address_pac, g_rcpc}; }
+
+// The trap at pc: true when its page has been rewritten and the instruction is to run again.
+bool rewrite_page(uint64_t pc) {
+  static uint32_t words[vm::kPage / 4];  // (under the lock)
+  Hold hold(g_ranges_lock);
+  if (!g_ranges.contains(pc)) return false;
+  const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
+  const uint64_t keep_hi = g_keep_hi.load(std::memory_order_acquire);
+  const uint64_t keep_lo = g_keep_lo.load(std::memory_order_relaxed);
+  if (keep_lo < keep_hi && page < keep_hi && page_end > keep_lo) return false;
+  // Runs of sections are written each for itself: what lies between them may not even be mapped.
+  bool done = false;
+  for (int i = 0; i < g_ranges.count; ++i) {
+    const auto& r = g_ranges.ranges[i];
+    const uint64_t lo = r.lo > page ? r.lo : page;
+    const uint64_t hi = r.hi < page_end ? r.hi : page_end;
+    if (lo >= hi) continue;
+    const size_t count = (hi - lo) / 4;
+    memcpy(words, reinterpret_cast<const void*>(lo), count * 4);
+    bool changed = false;
+    for (size_t k = 0; k < count; ++k)
+      if (const uint32_t p = plain_instruction(words[k])) words[k] = p, changed = true;
+    if (!changed) continue;
+    if (!vm::write_code(lo, words, count * 4)) continue;
+    if (pc >= lo && pc < hi) done = true;
+  }
+  return done;
+}
+
+// The trap at pc was taken before another thread rewrote its page: the word is plain by now.
+bool rewritten_meanwhile(uint64_t pc) {
+  if (!g_address_pac && !g_rcpc) return false;
+  Hold hold(g_ranges_lock);
+  return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
 
 // The cache already contains unsigned addresses and ikernel disables guest
@@ -305,37 +322,7 @@ uint32_t plain_instruction(uint32_t insn) {
   if ((insn & 0xFFFFFFE0u) == 0xD53BE020u) {
     return 0xD53BE040u | (insn & 31u);  // mrs xN, CNTPCT_EL0 -> CNTVCT_EL0
   }
-  if (g_address_pac) {
-    if (insn == 0xD65F0BFFu || insn == 0xD65F0FFFu) return 0xD65F03C0u;  // RETAA/RETAB -> RET
-    const uint32_t branch = insn & 0xFFDFF800u;
-    if (branch == 0xD71F0800u || (branch == 0xD61F0800u && (insn & 31u) == 31u)) {
-      return 0xD61F0000u | (insn & (1u << 21)) | (insn & (31u << 5));  // BR/BLR
-    }
-    const uint32_t op = insn & 0xFFFFE000u;
-    const uint32_t unary = insn & 0xFFFFFFE0u;
-    if (op == 0xDAC10000u || (op == 0xDAC12000u && ((insn >> 5) & 31u) == 31u) ||
-        unary == 0xDAC147E0u || unary == 0xDAC143E0u) {
-      return 0xD503201Fu;  // PAC/AUT/XPACD/XPACI -> NOP
-    }
-    if ((insn & 0xFF200400u) == 0xF8200400u) {
-      const uint32_t rn = (insn >> 5) & 31u;
-      const uint32_t rt = insn & 31u;
-      const int32_t off = (static_cast<int32_t>((insn >> 12) & 0x1FFu) -
-                           static_cast<int32_t>((insn >> 13) & 0x200u)) * 8;
-      if (insn & (1u << 11)) {
-        if (rn != rt && off >= -256 && off <= 255)
-          return 0xF8400C00u | ((static_cast<uint32_t>(off) & 0x1FFu) << 12) | (rn << 5) | rt;
-      } else if (off >= 0) {
-        return 0xF9400000u | (static_cast<uint32_t>(off / 8) << 10) | (rn << 5) | rt;
-      } else if (off >= -256) {
-        return 0xF8400000u | ((static_cast<uint32_t>(off) & 0x1FFu) << 12) | (rn << 5) | rt;
-      }
-    }
-  }
-  if (g_rcpc && (insn & 0x3FFFFC00u) == 0x38BFC000u) {
-    return 0x08DFFC00u | (insn & 0xC00003FFu);  // LDAPR{B,H} -> LDAR{B,H}
-  }
-  return 0;
+  return plain_forms::plain_form(insn, lacks());
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -354,13 +341,35 @@ static uint64_t host_frequency() {
   return f;
 }
 
+void note_image(uint64_t header, uint64_t len) {
+  ensure_hwcap();
+  Hold hold(g_ranges_lock);
+  g_ranges.forget(header, header + len);
+  plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
+}
+
+void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
+  Hold hold(g_ranges_lock);
+  g_ranges.copy(src, dst, len);
+}
+
+void forget(uint64_t addr, uint64_t len) {
+  Hold hold(g_ranges_lock);
+  g_ranges.forget(addr, addr + len);
+}
+
+void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+
+void forget_all() {
+  reset_after_fork();
+  g_ranges.count = 0;
+}
+
 bool emulate(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
-  if (const uint32_t plain = plain_instruction(insn)) {
-    try_self_patch(m.pc, insn, plain);
-  }
+  if (plain_instruction(insn) && rewrite_page(m.pc)) return true;
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
@@ -371,6 +380,7 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
@@ -385,16 +395,8 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
-  if (g_address_pac && address_pac(m, insn))
-    return true;
-  if (is_plain_replacement(insn)) {
-    // Another thread patched this word in D-cache while our I-cache still held the trap.
-    __builtin___clear_cache(reinterpret_cast<char*>(m.pc),
-                            reinterpret_cast<char*>(m.pc + sizeof(uint32_t)));
-    asm volatile("isb");
-    return true;
-  }
-  return false;
+  if (g_address_pac && address_pac(m, insn)) return true;
+  return rewritten_meanwhile(m.pc);
 }
 
 }  // namespace idroid::isa_compat
