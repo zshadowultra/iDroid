@@ -96,6 +96,7 @@ struct Input {
   float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
   uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint64_t* digitizer_queued_us;  // optional result for the synchronous diagnostics sample
 };
 using InputSink = void (*)(const Input&);
 

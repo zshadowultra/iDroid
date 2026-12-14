@@ -39,8 +39,10 @@ public final class IdroidApp extends Application {
 
     @Override
     public void onCreate() {
+        long observedUs = System.nanoTime() / 1000;
         super.onCreate();
         if (isCrashProcess()) return;
+        B1Session.appObserved(observedUs);
         final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) ->
                 handleUncaught(thread, throwable, previous));

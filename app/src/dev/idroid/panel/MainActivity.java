@@ -29,6 +29,7 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
     private PanelLink link;
+    private B1Session.ActivityStart activityStart;
     private final MicLink mic = new MicLink(this);
     private AudioLink sound;
     private CameraLink camera;
@@ -82,6 +83,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        activityStart = new B1Session.ActivityStart();
         super.onCreate(savedInstanceState);
         UpdateActivity.opened(this);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
@@ -121,7 +123,7 @@ public final class MainActivity extends Activity {
         setRequestedOrientation(mac
                 ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-        panel = new PanelView(this);
+        panel = new PanelView(this, activityStart);
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
@@ -546,6 +548,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
+        if (activityStart != null) activityStart.foreground(resumed && !small);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         mic.focus(!small && resumed && hasWindowFocus());
         if (panel == null) return;
@@ -570,6 +573,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        activityStart.foreground(!isInPictureInPictureMode());
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
@@ -587,6 +591,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        activityStart.foreground(false);
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         mic.focus(false);
@@ -658,15 +663,18 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
+            Kernel.State state = Kernel.boot(app, activityStart);
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             int port = Kernel.panelPort;
+            B1Session session = state != Kernel.State.FAILED && port > 0
+                    ? B1Session.forBoot(current, port) : null;
             if (state != Kernel.State.FAILED && port > 0) {
-                startLink.start(port);
+                activityStart.observe(session);
+                startLink.start(port, session);
                 startSound.start(port + 1, DeviceProfile.load(app).nativeAaudio);
             }
-            if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
+            if (homeReady != null) homeReady.start(session);  // after the boot: a new one has removed what the last said
             if (state == Kernel.State.FAILED)
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
                         app.getString(R.string.status_failed_detail));

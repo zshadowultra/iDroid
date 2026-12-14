@@ -22,8 +22,9 @@ final class HomeReady {
     }
 
     /** A new system is about to boot: what the last one said goes. */
-    static void forget(Context c) {
-        new File(dir(c), NAME).delete();
+    static boolean forget(Context c) {
+        File marker = new File(dir(c), NAME);
+        return marker.delete() || !marker.exists();
     }
 
     private final Context app;
@@ -39,6 +40,7 @@ final class HomeReady {
     private final PanelView panel;
     private FileObserver observer;
     private boolean idleTriggered;
+    private volatile B1Session session;
 
     HomeReady(Context c, PanelView panel) {
         this.app = c.getApplicationContext();
@@ -48,8 +50,9 @@ final class HomeReady {
 
     /** Tells the panel now, and when the file comes. */
     @SuppressWarnings("deprecation")  // FileObserver(File, int) is Android 10's
-    synchronized void start() {
+    synchronized void start(B1Session session) {
         stop();
+        this.session = session;
         dir.mkdirs();
         observer = new FileObserver(dir.getPath(), FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE) {
             @Override
@@ -64,10 +67,13 @@ final class HomeReady {
     synchronized void stop() {
         if (observer != null) observer.stopWatching();
         observer = null;
+        session = null;
     }
 
     private void check() {
+        B1Session observedSession = session;
         boolean ready = new File(dir, NAME).exists();
+        if (ready && observedSession != null) observedSession.homeMarkerObserved();
         panel.onReady(ready);
         if (ready && !idleTriggered) {
             idleTriggered = true;

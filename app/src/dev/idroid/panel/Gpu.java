@@ -87,22 +87,25 @@ final class Gpu {
      * where there is no host to start (a package built without it, a file `no-gpu` beside
      * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
      * last boot's host had is tried first, then the other, where the package carries Turnip.
-     * A watch's system asks less of a GPU than a phone's: where no driver's device is over
-     * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
-     * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
+     * PHONE and WATCH retry with M2V_SMALL_FLOOR after a failed first pass. Both passes
+     * already request the tiered floor. The retry draws for the apps alone, the window
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home, PhoneDisplay display) {
+    static List<String> start(Context c, File home, PhoneDisplay display, B1Session session) {
         DeviceProfile.Config cfg = DeviceProfile.load(c);
+        B1Renderer record = new B1Renderer(home, B1Renderer.RUNTIME, session.launchId.toString(),
+                session.buildVersionCode + "/" + session.buildVersionName + " revision=" + session.buildRevision);
+        record.settings(cfg, display);
         if (DeviceProfile.GPU_CPU.equals(cfg.gpuMode)) {
             Log.i(TAG, "GPU disabled by profile (CPU Safe Mode)");
-            return Collections.emptyList();
+            return record.cpu("configured_cpu");
         }
-        if (!supportsHost()) return Collections.emptyList();
+        if (!supportsHost()) return record.cpu("unsupported_sdk");
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        if (!host.exists()) return record.cpu("host_missing");
+        if (new File(home, "no-gpu").exists()) return record.cpu("no_gpu_file");
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         File cacheDir = DeviceProfile.gpuCacheDir(c);
         File shadersDir = DeviceProfile.shadersOverrideDir(c);
@@ -123,9 +126,12 @@ final class Gpu {
             if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
-                if (!hasMacBundle) return Collections.emptyList();
+                if (!hasMacBundle) return record.cpu("bundle_unavailable");
             }
-            List<Boolean> order = drivers(c, home);
+            if (priorRollback.rolledBack) {
+                record.note("driver_rollback=prior_crash");
+                record.settings(cfg, display);
+            }
             log.delete();
             if (activeDriver != null) DriverManager.armCanary(c, activeDriver);
             // A custom Vulkan driver gets one retry on System Stock if it never brings
@@ -137,6 +143,8 @@ final class Gpu {
                     DriverManager.recordBootFailure(c, "gpu-host did not reach listening state with custom Vulkan driver");
                     Log.w(TAG, "Retrying gpu-host once with System Stock Vulkan after custom driver failure");
                     cfg = DeviceProfile.load(c);
+                    record.note("driver_rollback=custom_not_ready");
+                    record.settings(cfg, display);
                 }
                 boolean watch = Device.current(c) == Device.WATCH;
                 boolean twoPass = watch || device == Device.PHONE;
@@ -186,9 +194,16 @@ final class Gpu {
                     // Positional SOCKET must be placed after all options.
                     cmd.add(SOCKET);
                     long from = log.length();
+                    session.gpuRuntimeAttempt();
+                    session.nativeMetrics.exportEnvironment(gpuEnv);
+                    record.begin(gpuEnv, small, turnip, roundDriver != null);
                     Process p = launch(cmd, dir, log, small, gpuEnv);
+                    session.gpuChildStarted(p);
                     // It listens once it has its device: a moment where there is one.
-                    if (listens(p, log, from, SOCKET)) {
+                    B1Probe.State state = awaitReadiness(p, log, from, SOCKET);
+                    if (state == B1Probe.State.READY) {
+                        record.outcome(log, from, p, state);
+                        record.ready(p, small);
                         if (roundDriver != null) DriverManager.confirmBootHealthy(c);
                         Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                                 + (small ? ", for the apps alone" : "") + ")");
@@ -198,6 +213,7 @@ final class Gpu {
                         return o;
                     }
                     boolean ended = end(p);
+                    record.outcome(log, from, p, state);
                     Log.w(TAG, "the GPU's host did not start with " + (turnip ? "Turnip" : "the device's driver"));
                     // One that has not ended may still hold the socket: no other is tried.
                     if (!ended) { stuck = true; break; }
@@ -207,8 +223,11 @@ final class Gpu {
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
+            record.note("launch=" + (e instanceof IOException ? "failed" : "interrupted")
+                    + " error=" + e.getClass().getSimpleName());
+            return record.cpu(e instanceof IOException ? "launch_failed" : "interrupted");
         }
-        return Collections.emptyList();
+        return record.cpu("host_not_ready");
     }
 
 
@@ -254,25 +273,58 @@ final class Gpu {
     /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
     enum Probe { YES, APPS, NO_HOST, REFUSED }
 
+    /** Result and evidence share the same lifetime in Setup's process-local cache. */
+    static final class ProbeResult {
+        final Probe outcome;
+        final B1Probe evidence;
+
+        ProbeResult(Probe outcome, B1Probe evidence) {
+            this.outcome = outcome;
+            this.evidence = evidence;
+        }
+    }
+
+    private static B1Probe probeEvidence(Context c) {
+        long utcMs = System.currentTimeMillis(), monoNs = System.nanoTime();
+        String code = "unavailable", name = null;
+        try {
+            android.content.pm.PackageInfo info = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
+            code = Long.toString(Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode);
+            name = info.versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException e) {
+            Log.w(TAG, "gpu-probe: build identity unavailable (" + e.getClass().getSimpleName() + ")");
+        }
+        return new B1Probe(new File(Kernel.home(c), B1Probe.PARENT_ENTRY), code, name, utcMs, monoNs,
+                e -> Log.w(TAG, "gpu-probe: cannot persist parent evidence (" + e.getClass().getSimpleName() + ")"));
+    }
+
     /**
      * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
      * the display, on a socket of its own) and asked nothing: it listens once the library
      * has taken the device. With the device's driver, then with Turnip where the package
      * carries it. A few seconds; not on the main thread.
      */
-    static Probe probe(Context c) {
-        if (!supportsHost()) return Probe.NO_HOST;
-        File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
-        if (!host.exists()) return Probe.NO_HOST;
-        File home = Kernel.home(c);
-        File cacheDir = DeviceProfile.gpuCacheDir(c);
-        File shadersDir = DeviceProfile.shadersOverrideDir(c);
-        DeviceProfile.Config cfg = DeviceProfile.load(c);
-        File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
-        new File(dir, "tmp").mkdirs();
-        cacheDir.mkdirs();
-        log.delete();
+    static ProbeResult probe(Context c) {
+        B1Probe evidence = probeEvidence(c);
+        B1Renderer record = new B1Renderer(Kernel.home(c), B1Renderer.PROBE, evidence.attemptId(), "see_probe_parent");
+        B1Probe.Child child = null;
+        Process p = null;
+        B1Probe.State readiness = null;
         try {
+            if (!supportsHost()) return finishProbe(evidence, Probe.NO_HOST, "unsupported_sdk");
+            File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
+            if (!host.exists()) return finishProbe(evidence, Probe.NO_HOST, "host_missing");
+            File home = Kernel.home(c);
+            File cacheDir = DeviceProfile.gpuCacheDir(c);
+            File shadersDir = DeviceProfile.shadersOverrideDir(c);
+            DeviceProfile.Config cfg = DeviceProfile.load(c);
+            record.settings(cfg, null);
+            File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
+            new File(dir, "tmp").mkdirs();
+            cacheDir.mkdirs();
+            // Setup serializes fresh probes. A prior child can still hold the unlinked inode.
+            boolean cleanOutput = log.delete() || !log.exists();
+            if (!cleanOutput) evidence.outputResetFailed();
             Device probeDev = Device.current(c);
             boolean watch = probeDev == Device.WATCH;
             boolean twoPass = watch || probeDev == Device.PHONE;
@@ -292,23 +344,75 @@ final class Gpu {
                         "--probe-bench",
                         "--cache-dir", cacheDir.getPath(),
                         SOCKET + "-probe");
+                p = null;
+                readiness = null;
+                child = evidence.beforeLaunch(turnip, pass == 1, System.nanoTime());
                 long from = log.length();
-                Process p = launch(cmd, dir, log, pass == 1, probeEnv);
-                boolean up = listens(p, log, from, SOCKET + "-probe");
+                record.begin(probeEnv, pass == 1, turnip, false);
+                p = launch(cmd, dir, log, pass == 1, probeEnv);
+                if (cleanOutput) bindProbeOutput(evidence, log);
+                evidence.started(child);
+                readiness = awaitReadiness(p, log, from, SOCKET + "-probe");
                 int exitCode = !p.isAlive() ? p.exitValue() : -1;
                 boolean ended = end(p);
-                if (up) {
+                recordChild(evidence, child, p, readiness, readiness, ended, null);
+                record.outcome(log, from, p, readiness);
+                child = null;
+                if (readiness == B1Probe.State.READY) {
                     remember(c, home, turnip);
-                    return pass == 1 ? Probe.APPS : Probe.YES;
+                    return finishProbe(evidence, pass == 1 ? Probe.APPS : Probe.YES, "host_ready");
                 }
                 appendProbeStatus(log, turnip, pass == 1, exitCode, ended);
                 if (!ended) { stuck = true; break; }
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
         } catch (IOException | InterruptedException e) {
+            String reason = recordProbeFailure(evidence, child, p, readiness, e);
             Log.w(TAG, "the GPU's host did not start", e);
+            return finishProbe(evidence, Probe.REFUSED, reason);
+        } catch (RuntimeException e) {
+            String reason = recordProbeFailure(evidence, child, p, readiness, e);
+            evidence.finish("unavailable", reason, System.nanoTime());
+            throw e;
         }
-        return Probe.REFUSED;
+        return finishProbe(evidence, Probe.REFUSED, "host_not_ready");
+    }
+
+    private static String recordProbeFailure(B1Probe evidence, B1Probe.Child child, Process p,
+                                             B1Probe.State readiness, Exception e) {
+        if (child == null) return B1Probe.State.UNKNOWN.label;
+        B1Probe.State state;
+        if (p == null) state = B1Probe.State.LAUNCH_FAILED;
+        else if (e instanceof InterruptedException) state = B1Probe.State.INTERRUPTED;
+        else state = B1Probe.State.WAIT_FAILED;
+        Boolean ended = null;
+        if (p != null) ended = !p.isAlive();
+        recordChild(evidence, child, p, state, readiness, ended, e);
+        return state.label;
+    }
+
+    private static void recordChild(B1Probe evidence, B1Probe.Child child, Process p, B1Probe.State state,
+                                    B1Probe.State readiness, Boolean ended, Exception failure) {
+        long nowNs = System.nanoTime();
+        Integer exit = null;
+        if (Boolean.TRUE.equals(ended)) exit = p.exitValue();
+        evidence.observe(child, state, readiness, nowNs, ended, exit, failure);
+    }
+
+    private static void bindProbeOutput(B1Probe evidence, File log) {
+        evidence.bindOutput(log, fd -> {
+            try {
+                android.system.StructStat stat = android.system.Os.fstat(fd);
+                return stat.st_dev + ":" + stat.st_ino;
+            } catch (android.system.ErrnoException e) {
+                throw new IOException(e);
+            }
+        });
+    }
+
+    private static ProbeResult finishProbe(B1Probe evidence, Probe result, String reason) {
+        evidence.finish(result.name(), reason, System.nanoTime());
+        return new ProbeResult(result, evidence);
     }
 
     private static void appendProbeStatus(File log, boolean turnip, boolean small, int exitCode, boolean ended) {
@@ -428,17 +532,17 @@ final class Gpu {
      * refuses (which it says, and then ends), is no. `from`: the log's length before the host
      * started, so that only its own output counts, however fast it comes.
      */
-    private static boolean listens(Process p, File log, long from, String socket)
+    private static B1Probe.State awaitReadiness(Process p, File log, long from, String socket)
             throws InterruptedException {
         String ready = "gpu-host: listening on " + socket + "\n";
         for (int i = 0; i < 150; i++) {
             // Its line first, then whether it runs: a host that ends after the line is no.
             boolean said = says(log, from, ready);
-            if (!p.isAlive()) return false;
-            if (said) return true;
+            if (!p.isAlive()) return B1Probe.State.EXITED;
+            if (said) return B1Probe.State.READY;
             Thread.sleep(100);
         }
-        return false;
+        return B1Probe.State.TIMED_OUT;
     }
 
     /**
@@ -458,55 +562,11 @@ final class Gpu {
         return w > 0 && h > 0 ? new int[]{w, h} : null;
     }
 
-    /** The probe's own log, kept short enough to read and paste from the setup screen. */
-    static String probeDetail(Context c, Probe outcome) {
-        StringBuilder detail = new StringBuilder();
-        java.util.ArrayDeque<String> rawTail = new java.util.ArrayDeque<>(16);
-        // NO_HOST did not run the host or replace a log left by an earlier probe.
-        if (outcome != Probe.NO_HOST) {
-            File log = new File(Kernel.home(c), "gpu-probe.log");
-            try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
-                long len = r.length();
-                if (len > 65536) r.seek(len - 65536);
-                byte[] b = new byte[(int) Math.min(len, 65536)];
-                r.readFully(b);
-                boolean hasRootCauseLine = false;
-                for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
-                    line = line.trim();
-                    if (line.isEmpty()) continue;
-                    if (rawTail.size() >= 24) rawTail.removeFirst();
-                    rawTail.addLast(line);
-                    boolean isRootCause = line.contains("the device is below the runtime floor: it lacks")
-                            || line.contains("the device is below the runtime's floor: it lacks")
-                            || line.startsWith("reims-vgpu:")
-                            || line.startsWith("metal2vulkan:")
-                            || line.contains("device-profile:")
-                            || line.contains("probe[")
-                            || line.contains("probe-start:")
-                            || line.contains("probe-failed:")
-                            || line.contains("CANNOT LINK EXECUTABLE")
-                            || line.contains("VK_ERROR");
-                    boolean isHostStatus = line.startsWith("gpu-host:") || line.startsWith("usage:");
-                    if (!isRootCause && !isHostStatus) continue;
-                    if (isRootCause) hasRootCauseLine = true;
-                    appendDetailLine(detail, line);
-                    if (detail.length() >= 4096) break;
-                }
-                // Fallback: if only generic synthetic status lines matched (no driver/runtime line),
-                // append the unfiltered log tail so driver panics or missing symbols are visible.
-                if (!hasRootCauseLine && !rawTail.isEmpty()) {
-                    for (String line : rawTail) {
-                        if (detail.indexOf(line) >= 0) continue;
-                        appendDetailLine(detail, line);
-                        if (detail.length() >= 4096) break;
-                    }
-                }
-            } catch (IOException e) {
-                // A missing or unreadable log is a finding too, not another probe.
-            }
-        }
-        return outcome.name() + "\n" + (detail.length() == 0
-                ? c.getString(R.string.gpu_detail_missing) : detail.toString());
+    /** The selected probe's bounded evidence, kept short enough to read and paste. */
+    static String probeDetail(Context c, ProbeResult result) {
+        String detail = result.evidence.detail();
+        return result.outcome.name() + (detail.isEmpty()
+                ? "\n" + c.getString(R.string.gpu_detail_missing) : detail);
     }
 
     /** Full step-by-step gpu-probe.log (up to 32 KiB) for Setup diagnostics & clipboard copy without ADB. */

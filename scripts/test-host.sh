@@ -75,9 +75,9 @@ uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_
 }
 }
 CPP
-build_test torchtest -Wl,-z,separate-code kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp
+build_test torchtest kernel/diagnostics/b1p_shared.cpp -Wl,-z,separate-code kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp
 build_test signtest
-build_test proctest kernel/proc.cpp kernel/commpage.cpp kernel/fileport.cpp kernel/aio.cpp \
+build_test proctest kernel/diagnostics/b1p_shared.cpp kernel/proc.cpp kernel/commpage.cpp kernel/fileport.cpp kernel/aio.cpp \
   kernel/torch.cpp kernel/bsd_net.cpp kernel/bsd_if.cpp $path_sources -x c++ - <<'CPP'
 #include "kernel/hostlink.h"
 #include "kernel/ipc.h"
@@ -101,7 +101,7 @@ build_test msgtest kernel/ipc.cpp kernel/shm.cpp -x c++ - <<'CPP'
 int32_t idroid::proc::self_pid() { return getpid(); }
 CPP
 build_test memobjtest kernel/memobj.cpp kernel/shm.cpp
-build_test iokittest kernel/iokit.cpp kernel/darwin.cpp kernel/log.cpp $path_sources
+build_test iokittest kernel/diagnostics/b1p_shared.cpp kernel/iokit.cpp kernel/darwin.cpp kernel/log.cpp $path_sources
 build_test exctest kernel/exc.cpp
 build_test scalertest kernel/scaler.cpp kernel/log.cpp
 build_test iosurfacetest kernel/iosurface.cpp
@@ -118,7 +118,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
     tests/host/workqtest.cpp kernel/entry.S $sources -o build/host/workqtest
 fi
 if [ "$TARGET" = local ]; then tests="$tests workqtest"; fi
-build_test locktest kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp
+build_test locktest kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp
 [ "$1" = build ] && exit 0
 set --
 for name in $tests; do set -- "$@" "build/host/$name"; done

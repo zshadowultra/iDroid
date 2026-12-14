@@ -27,6 +27,8 @@
 
 #include "battery.h"
 #include "commpage.h"
+#include "diagnostics/b1p_frame.h"
+#include "diagnostics/b1p_shared.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -1265,15 +1267,15 @@ std::atomic<bool> g_front_on_host{false};
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
-void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0) {
+bool present(uint32_t swap_id, uint32_t surface_id, bool by_host, bool* copied, uint64_t since_ns,
+             bool sampled, uint64_t& bridge_begin_us, uint64_t& bridge_end_us) {
   if (copied) *copied = false;
   if (surface_id != g_front.id) {
     iosurface::Props lay;
     void* base = nullptr;
     if (!iosurface::hold(surface_id, &lay, &base)) {
       ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
-      return;
+      return false;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
     const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
@@ -1293,7 +1295,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
            static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
            lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
       iosurface::unhold(surface_id);
-      return;
+      return false;
     }
     uint32_t old;
     {
@@ -1307,9 +1309,13 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
+  if (sampled && by_host) bridge_begin_us = b1p::monotonic_us();
+  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns, sampled);
+  if (sampled && by_host) bridge_end_us = b1p::monotonic_us();
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
+  if (by_host && !on_host) b1p::gpu_display_fallback();
+  return true;
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -1341,6 +1347,9 @@ struct Swap {
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
+  uint64_t sample_key = 0;
+  uint64_t swap_end_us = b1p::missing_time;
+  bool hardware_renderer = false;
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
   bool held = false;       // temporary IOSurface ref held across queue wait for eventless swaps
 };
@@ -1461,6 +1470,22 @@ class Composer {
 };
 Composer g_composer;
 
+void show_swap(const Swap& swap, bool by_host = false, bool* copied = nullptr) {
+  const bool composition = b1p::enabled() && Composer::composes(swap);
+  const bool measure_composition = swap.sample_key && composition;
+  const uint64_t composition_begin = measure_composition ? b1p::monotonic_us() : b1p::missing_time;
+  const uint32_t surface = g_composer.shown(swap);
+  const uint64_t composition_end = measure_composition ? b1p::monotonic_us() : b1p::missing_time;
+  uint64_t bridge_begin = b1p::missing_time, bridge_end = b1p::missing_time;
+  const bool published = surface && present(swap.id, surface, by_host, copied, swap.queued_ns,
+                                            swap.sample_key && swap.hardware_renderer,
+                                            bridge_begin, bridge_end);
+  b1p::frame_eligible(swap.hardware_renderer, composition, surface && by_host && swap.hardware_renderer);
+  if (swap.sample_key)
+    b1p::frame_publish(swap.sample_key, swap.swap_end_us, composition_begin, composition_end,
+                       bridge_begin, bridge_end, b1p::monotonic_us(), swap.hardware_renderer, published);
+}
+
 std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
@@ -1543,7 +1568,7 @@ void* show_swaps(void*) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
     }
-    if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown, true, &copied, swap.queued_ns);
+    show_swap(swap, true, &copied);
     copied = copied || composed;
     if (swap.held) iosurface::unhold(swap.surface);
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
@@ -1592,7 +1617,7 @@ void swap_end(Swap swap) {
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      show_swap(swap);
       return;
     }
     g_swaps.clear();
@@ -1600,7 +1625,7 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      show_swap(swap);
       return;
     }
     pthread_detach(thread);
@@ -1762,7 +1787,8 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
-void hid_enqueue(HidService& d, const void* data, uint32_t size) {
+void hid_enqueue(HidService& d, const void* data, uint32_t size,
+                 const hostlink::Input* panel_touch = nullptr) {
   if (!d.queue || !d.notify_port) {
     // Its client has not mapped the queue (or given the port it is sent to) yet: a motion
     // sensor's samples are all dropped until it does. Say so once in a while.
@@ -1797,6 +1823,11 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
+  if (panel_touch && b1p::enabled()) {
+    if (panel_touch->digitizer_queued_us) *panel_touch->digitizer_queued_us = b1p::monotonic_us();
+    if (b1p::add(b1p::input_events_delivered) == 0)
+      b1p::declare(b1p::input_events_delivered, b1p::State::measured, b1p::Reason::panel_digitizer_queue_only);
+  }
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
@@ -1851,7 +1882,8 @@ constexpr uint32_t kHidOptAbsolute = 1;
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
-void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
+void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns,
+                     const hostlink::Input* panel_touch = nullptr) {
   if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
@@ -1921,7 +1953,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
-  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)), panel_touch);
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -2216,7 +2248,7 @@ void input_from_host(const hostlink::Input& in) {
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
       } else if (f.source != in.source) return;
-      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns, &in);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
       // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.
@@ -3180,8 +3212,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[0] = g_panel_on->load(std::memory_order_acquire);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
-          oscal[0] = ++swap_id;
+          const uint32_t id = ++swap_id;
+          oscal[0] = id;
+          if (b1p::enabled()) {
+            b1p::add(b1p::frame_swap_begins);
+            if (b1p::sample_swap(id)) b1p::frame_begin(b1p::swap_key(proc::self_pid(), id), b1p::monotonic_us());
+          }
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
+          uint64_t sample_key = 0, swap_end_us = b1p::missing_time;
+          if (b1p::enabled()) {
+            uint32_t id;
+            memcpy(&id, inband.data() + 0x98, sizeof id);
+            b1p::add(b1p::frame_swap_ends);
+            if (b1p::sample_swap(id)) {
+              swap_end_us = b1p::monotonic_us();
+              sample_key = b1p::swap_key(proc::self_pid(), id);
+            }
+          }
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).
             char line[1024];
@@ -3202,6 +3249,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
+          swap.sample_key = sample_key;
+          swap.swap_end_us = swap_end_us;
+          if (b1p::enabled()) {
+            swap.hardware_renderer = gpu::present() && !gpu::kept_from_here();
+            b1p::renderer_frame(swap.hardware_renderer);
+          }
           for (int l = 1; l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (l > 1) {

@@ -45,6 +45,7 @@ enum class AttachmentReadMode : uint32_t {
 
 struct VulkanCapsProbe {
   bool probed = false;
+  bool core_features_queried = false, extended_features_queried = false;
   uint32_t vendor_id = 0;        // 0x5143 Qualcomm, 0x13B5 Arm Mali, 0x1010 PowerVR, 0x1002/0x144D Xclipse
   uint32_t device_id = 0;
   uint32_t driver_id = 0;        // VkDriverId

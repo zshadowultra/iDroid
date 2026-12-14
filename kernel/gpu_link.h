@@ -64,6 +64,7 @@ enum Op : uint32_t {
   // is when the compositor gave the swap (its SwapEnd, CLOCK_MONOTONIC nanoseconds) and in[2]
   // the panel's refresh period in nanoseconds: the host times its part of the frame, the swap
   // to the window's picture of it, against the refresh (gpu/host/frame_hint.hpp).
+  // Optional in[3] marks a diagnostic sample. It does not participate in presentation.
   kPresent = 11,
 
   // Surfaces in place: the GPU works on an IOSurface's own pages (reims-vgpu's surface blocks,
