@@ -4,6 +4,7 @@
 
 #include "battery.h"
 #include "aio.h"
+#include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -11,6 +12,7 @@
 #include "iokit.h"
 #include "iosurface.h"
 #include "torch.h"
+#include "wifi.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -19,6 +21,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -55,6 +58,7 @@ void net_after_fork(bool child);
 
 namespace idroid::proc {
 const char* g_guest_env[16];
+bool g_guest_env_all[16];
 int g_nguest_env = 0;
 const char* g_panel_env = nullptr;
 namespace {
@@ -70,6 +74,8 @@ pid_t fork_guest() {
   trap::net_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  wifi::before_fork();
+  hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
   pid_t child = ::fork();
@@ -77,6 +83,8 @@ pid_t fork_guest() {
   if (child == 0) path::fork_child();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
+  hostlink::wifi_after_fork(child == 0);
+  wifi::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   trap::net_after_fork(child == 0);
@@ -138,6 +146,19 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// Where iOS has the apps that are installed, its own and others', each with its extensions.
+constexpr char kAppsDir[] = "/var/containers/Bundle/Application/";
+
+// Whether the Sandbox policy lets this process make another one (XNU asks it in fork1(), for
+// fork() and for posix_spawn()). The profile of apps does not. They rely on it: many call fork()
+// to see whether it fails, and a child that was made all the same cannot use the frameworks of its
+// parent and ends on a fault. An app whose signature asks for no sandbox may.
+bool may_fork() {
+  if (!strstr(self().path, kAppsDir)) return true;
+  char value[16];
+  return trap::entitlement(self().path, "com.apple.private.security.no-sandbox", value, sizeof value);
+}
 
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
@@ -260,22 +281,23 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --guest-env
-// ones, or none of them when --only names other programs (some daemons do not survive a
-// changed environment), and the panel's, which every program gets. Returns how many.
+// The strings added to a program's environment, into `out` (room for 17): the --system-env
+// ones, the --guest-env ones unless --only names other programs (some daemons do not survive
+// a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
-  if (only_matches(gpath))
-    for (int i = 0; i < g_nguest_env; ++i) {
-      // A later --guest-env of the same name replaces this one (ikernel.args, which follows
-      // the app's options, overrides them): a guest's getenv finds the first of a name.
-      const char* eq = strchr(g_guest_env[i], '=');
-      size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
-      bool replaced = false;
-      for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
-        replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-      if (!replaced) out[n++] = g_guest_env[i];
-    }
+  const bool traced = only_matches(gpath);
+  for (int i = 0; i < g_nguest_env; ++i) {
+    if (!g_guest_env_all[i] && !traced) continue;
+    // A later one of the same name that this program gets replaces this one (ikernel.args,
+    // which follows the app's options, overrides them): a guest's getenv finds the first.
+    const char* eq = strchr(g_guest_env[i], '=');
+    size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
+    bool replaced = false;
+    for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
+      replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
+    if (!replaced) out[n++] = g_guest_env[i];
+  }
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
 }
@@ -542,6 +564,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   profile::apply_for_path(path_buf);
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -553,12 +576,12 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     _exit(127);
   }
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
-  // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
+  // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
   static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
                                              "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = strstr(path_buf, "/var/containers/Bundle/Application/") != nullptr;
+  bool profile = strstr(path_buf, kAppsDir) != nullptr;
   char value[128];
   for (const char* key : kProfileKeys)
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
@@ -606,7 +629,22 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   idroid_enter_guest_regs(&r.x[0]);
 }
 
+// The host thread that ends this process, 0 while it lives. What on_exit() takes apart, the other
+// threads still use until the host has ended them: a wait of theirs would return that its semaphore
+// is gone, and libdispatch ends on a breakpoint of its own then, so that the log showed that crash
+// in place of the process's own end, or the parent was told of a signal for an exit. On XNU none
+// of them gets back to its program once exit() has begun.
+static std::atomic<int> g_ending{0};
+
+void stay_if_ending() {
+  const int by = g_ending.load(std::memory_order_acquire);
+  if (by == 0 || by == gettid()) return;
+  while (true) pause();  // (until the host ends the process)
+}
+
 void on_exit(int status) {
+  int none = 0;
+  if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (!g) return;
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
@@ -636,6 +674,37 @@ void on_exit(int status) {
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+bool host_mem_available_bytes(uint64_t* out) {
+  if (!out) return false;
+  long avail_kb = 0, free_kb = 0;
+  bool have_avail = false, have_free = false;
+  if (FILE* f = fopen("/proc/meminfo", "re")) {
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) {
+        have_avail = true;
+        break;
+      }
+      if (sscanf(line, "MemFree: %ld", &free_kb) == 1) have_free = true;
+    }
+    fclose(f);
+  }
+  if (have_avail) {
+    *out = avail_kb > 0 ? static_cast<uint64_t>(avail_kb) * 1024ull : 0;
+    return true;
+  }
+  if (have_free) {
+    *out = free_kb > 0 ? static_cast<uint64_t>(free_kb) * 1024ull : 0;
+    return true;
+  }
+  struct sysinfo si{};
+  if (sysinfo(&si) == 0) {
+    *out = static_cast<uint64_t>(si.freeram) * si.mem_unit;
+    return true;
+  }
+  return false;
+}
 
 bool is_protected_daemon(const char* path) {
   if (!path || !*path) return false;
@@ -831,6 +900,14 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  if (!may_fork()) {
+    // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
+    // (psa_flags, as below) no process is made.
+    const uint64_t attr = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[1] : 0;
+    short psa_flags = 0;
+    if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
+    if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
+  }
   char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
@@ -1092,6 +1169,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     ipc::become_task(slot);
     threads::reset_after_fork();
+    g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
@@ -1192,6 +1270,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
 trap::Sys fork() {
   b1p::add(b1p::guest_birth_attempts);
+  if (!may_fork()) return trap::Sys::fail(d::EPERM_);
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
@@ -1252,6 +1331,7 @@ trap::Sys fork() {
   }
   ipc::become_task(slot);
   threads::reset_after_fork();
+  g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
@@ -1282,6 +1362,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
+  stay_if_ending();
   threads::kill_others();
   aio::before_exec();
   threads::reset_after_fork();

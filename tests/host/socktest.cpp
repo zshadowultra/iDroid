@@ -83,6 +83,11 @@ namespace torch {
 bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
+namespace wifi {
+bool enabled() { return false; }
+int open_kev_socket() { return -1; }
+void on_fd_closed(int) {}
+}  // namespace wifi
 namespace commpage {
 uint64_t absolute_time() { return 1000; }
 }  // namespace commpage
@@ -115,6 +120,16 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 uint32_t net_ipv4_source() { return route_addr; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  memcpy(dst, reinterpret_cast<void*>(src), n);
+  return true;
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
+}
 }
 
 using namespace idroid;

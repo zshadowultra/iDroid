@@ -22,6 +22,7 @@
 #include "gpu.h"
 #include "ipc.h"
 #include "log.h"
+#include "memobj.h"
 #include "path.h"
 #include "shm.h"
 #include "vm.h"
@@ -44,7 +45,8 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 // State every client reads through the pointer at reply + 8 (offsets from
 // IOSurface.framework's accessors).
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
-                   kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d;
+                   kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
+                   kStBulk = 0x34;  // the bulk attachments: kBulkAttachments bytes
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -96,10 +98,6 @@ void file_of(uint32_t id, char* out, size_t cap) {
 
 void kv_file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u-kv", path::shm_dir(), id);
-}
-
-void bulk_file_of(uint32_t id, char* out, size_t cap) {
-  snprintf(out, cap, "%s/ios-%u-bulk", path::shm_dir(), id);
 }
 
 // Full OSSerializeBinary value tree so object references (type 12) can be resolved
@@ -310,7 +308,6 @@ void oss_build_dict(const std::vector<KvEntry>& entries, std::vector<uint8_t>& o
 }
 
 constexpr size_t kMaxKvStoreBytes = 4u << 20;
-constexpr size_t kMaxBulkBytes = 1u << 20;
 
 bool write_all_fd(int fd, const uint8_t* data, size_t len) {
   size_t off = 0;
@@ -539,6 +536,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
+  memobj::bump_maps_gen();
   g_local.push_back({id, addr, len, 1, in_ram, ram_at});
   *out = g_local.back();
   return true;
@@ -572,8 +570,6 @@ void drop_global(uint32_t id) {
   {
     char aux[path::kMax + 64];
     kv_file_of(id, aux, sizeof aux);
-    unlink(aux);
-    bulk_file_of(id, aux, sizeof aux);
     unlink(aux);
   }
   if (!in_ram) {
@@ -915,6 +911,32 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
        n == limit ? " (no more of these from this process)" : "");
 }
 
+// Which bytes each bit of a change stands for, as IOSurface.framework compares them to make the
+// mask it sends (the fields have no public names; 0x4000, the byte at 100, is whether the colour
+// is not multiplied by its alpha).
+void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint64_t changed) {
+  static constexpr struct { uint8_t offset, size; } kFields[] = {
+      {0, 32},  {32, 16}, {48, 8},  {56, 1},  {57, 1},  {58, 1},  {59, 1},   {60, 1},
+      {61, 1},  {62, 1},  {63, 1},  {64, 24}, {88, 4},  {92, 8},  {100, 1},  {104, 8},
+      {112, 4}, {101, 1}, {102, 1}, {116, 12}, {128, 2}, {130, 2}};
+  for (size_t bit = 0; bit < sizeof kFields / sizeof kFields[0]; ++bit) {
+    const auto& f = kFields[bit];
+    if (!(changed >> bit & 1) || f.offset + uint64_t{f.size} > have) continue;
+    if (from) memcpy(at + f.offset, from + f.offset, f.size);
+    else memset(at + f.offset, 0, f.size);
+  }
+}
+
+// The same in the state page of surface id, where every client reads them.
+static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_t have, uint64_t changed) {
+  if (have > kBulkAttachments) return kIOReturnBadArgument;
+  Local l;
+  if (!local(id, &l)) return kIOReturnNotFound;
+  shm::Hold h(g->lock);  // two processes changing different ones
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + kStBulk), from, have, changed);
+  return 0;
+}
+
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
@@ -1132,61 +1154,22 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(struct_out.data(), &seed, 4);
       return 0;
     }
-    case 12: {  // set_bulk_attachments
-      if (struct_in.size() < 4 || struct_in.size() > kMaxBulkBytes) return kIOReturnBadArgument;
-      uint32_t id = 0;
-      memcpy(&id, struct_in.data(), 4);
-      shm::Hold h(g->lock);
-      if (!find(id)) return kIOReturnNotFound;
-      mkdir(path::shm_dir(), 0777);
-      char f[path::kMax + 64];
-      bulk_file_of(id, f, sizeof f);
-      if (!write_file_atomic(f, reinterpret_cast<const uint8_t*>(struct_in.data()), struct_in.size())) {
-        return kIOReturnNoMemory;
-      }
-      return 0;
-    }
-    case 14: {  // get_bulk_attachments
-      uint32_t id = 0;
-      if (struct_in.size() >= 4) memcpy(&id, struct_in.data(), 4);
-      else if (!in.empty()) id = static_cast<uint32_t>(in[0]);
-      else return kIOReturnBadArgument;
-      shm::Hold h(g->lock);
-      if (!find(id)) return kIOReturnNotFound;
-      char f[path::kMax + 64];
-      bulk_file_of(id, f, sizeof f);
-      int fd = open(f, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) return kIOReturnNotFound;
-      struct stat st{};
-      if (fstat(fd, &st) != 0 || st.st_size <= 0 || static_cast<size_t>(st.st_size) > kMaxBulkBytes) {
-        close(fd);
-        return kIOReturnNoMemory;
-      }
-      const size_t total = static_cast<size_t>(st.st_size);
-      struct_out.resize(total);
-      size_t got = 0;
-      while (got < total) {
-        ssize_t n = read(fd, struct_out.data() + got, total - got);
-        if (n < 0) {
-          if (errno == EINTR) continue;
-          close(fd);
-          struct_out.clear();
-          return kIOReturnNoMemory;
-        }
-        if (n == 0) break;
-        got += static_cast<size_t>(n);
-      }
-      close(fd);
-      if (got != total) {
-        struct_out.clear();
-        return kIOReturnNoMemory;
-      }
-      return 0;
+    case 27: {  // set bulk attachments
+      // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments): the attachments, how
+      // many of their bytes the caller has at 0x88, which of them changed at 0x90, the surface at
+      // 0x98. There is no call to read them: every client does so in the state page.
+      if (struct_in.size() < 0xa0) return kIOReturnBadArgument;
+      uint64_t have, changed;
+      uint32_t id;
+      memcpy(&have, struct_in.data() + 0x88, 8);
+      memcpy(&changed, struct_in.data() + 0x90, 8);
+      memcpy(&id, struct_in.data() + 0x98, 4);
+      return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
     }
     // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
     // timestamps, accelerator binding, notifications.
-    case 5: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+    case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
+    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
       ILOG(kMissing, "IOSurface: unsupported selector %u (in=%zu struct_in=%zu)", selector, in.size(), struct_in.size());
@@ -1233,14 +1216,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       drop_global(id);
       return 0;
     }
-    case 8: case 9: {  // remove bridged values / bulk attachments
-      shm::Hold h(g->lock);
-      if (!find(id)) return static_cast<uint32_t>(kIOReturnNotFound);
-      char f[path::kMax + 64];
-      bulk_file_of(id, f, sizeof f);
-      if (unlink(f) != 0 && errno != ENOENT) return static_cast<uint32_t>(kIOReturnError);
+    case 8:  // remove bridged values
       return 0;
-    }
+    case 9:  // remove bulk attachments (id, which: the mask of method 27)
+      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
     default:
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);

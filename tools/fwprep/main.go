@@ -54,6 +54,8 @@ func main() {
 		err = jobCmd(os.Args[2:])
 	case "locale":
 		err = localeCmd(os.Args[2:])
+	case "wifi":
+		err = wifiCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -75,6 +77,7 @@ func usage() {
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen] [-low-ram] [-minimal-services]
        fwprep job -root DIR [-low-ram] [-minimal-services] [-apply-profile]
-       fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]`)
+       fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
+       fwprep wifi -root DIR [-remove]`)
 	os.Exit(2)
 }

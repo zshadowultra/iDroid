@@ -40,7 +40,7 @@ public final class SetupActivity extends Activity {
     private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, NOTICE, FIRST_BOOT }
 
     private Ui ui;
-    private int WHITE, GREY, GREEN, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
+    private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
 
     private Step step = Step.WELCOME;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -68,6 +68,7 @@ public final class SetupActivity extends Activity {
         WHITE = ui.textPrimary;
         GREY = ui.textSecondary;
         GREEN = ui.ok;
+        BLUE = ui.info;
         AMBER = ui.warn;
         RED = ui.error;
         CARD = ui.card;
@@ -400,7 +401,7 @@ public final class SetupActivity extends Activity {
     /** Whether iOS will draw on the CPU; null while the GPU has not answered for this device. */
     private Boolean cpuRendering() {
         if (gpu == null || gpuFor != Device.current(this)) return null;
-        return gpu.outcome == Gpu.Probe.NO_HOST || gpu.outcome == Gpu.Probe.REFUSED;
+        return gpu.outcome.cpuRendering();
     }
 
     /** Asks the GPU for its answer, as the GPU step does, where it has not been asked for this device. */
@@ -428,6 +429,7 @@ public final class SetupActivity extends Activity {
         text(body, getString(R.string.gpu_body), 16, WHITE);
         if (!Gpu.supportsHost()) {
             item(R.string.gpu_title, getString(R.string.gpu_old_android), AMBER);
+            if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             return;
         }
         askGpu();
@@ -442,10 +444,16 @@ public final class SetupActivity extends Activity {
         }
         Gpu.Probe outcome = gpu.outcome;
         if (!freshResult) gpu.evidence.cached(java.util.concurrent.ForkJoinPool.commonPool());
-        int what = outcome == Gpu.Probe.YES ? R.string.gpu_ok : outcome == Gpu.Probe.APPS ? R.string.gpu_apps
+        int what = outcome == Gpu.Probe.YES ? R.string.gpu_ok
+                : outcome == Gpu.Probe.EXPERIMENTAL ? R.string.gpu_experimental
+                : outcome == Gpu.Probe.APPS ? R.string.gpu_apps
+                : outcome == Gpu.Probe.SERVICES ? R.string.gpu_services
                 : outcome == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
-        item(R.string.gpu_title, getString(what), outcome == Gpu.Probe.YES || outcome == Gpu.Probe.APPS ? GREEN : AMBER);
-        if (outcome != Gpu.Probe.YES && outcome != Gpu.Probe.APPS) {
+        int color = outcome == Gpu.Probe.YES || outcome == Gpu.Probe.APPS ? GREEN
+                : outcome == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;
+        item(R.string.gpu_title, getString(what), color);
+        if (outcome == Gpu.Probe.NO_HOST || outcome == Gpu.Probe.REFUSED) {
+            if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             String detail = Gpu.probeDetail(this, gpu);
             String fullLog = Gpu.probeFullLog(this, outcome);
             text(body, detail, 14, WHITE);

@@ -36,7 +36,7 @@ build_test() {
     return 0
   else
     case "$name" in
-      locktest|pathtest|waittest|stattest|proctest|torchtest|iokittest|scalertest)
+      locktest|pathtest|waittest|stattest|proctest|torchtest|iokittest|scalertest|threadinfotest)
         echo "test-host.sh: no NDK ($NDK) and missing $out" >&2
         exit 1 ;;
     esac
@@ -47,17 +47,17 @@ build_test() {
     "tests/host/$name.cpp" "$@" -o "$out"
 }
 
-path_sources="kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp"
+path_sources="kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp"
 build_test machotest
-build_test aiotest kernel/aio.cpp kernel/darwin.cpp $path_sources
+build_test aiotest kernel/aio.cpp kernel/bsd_aio.cpp kernel/darwin.cpp $path_sources
 build_test pathtest kernel/darwin.cpp $path_sources
 build_test fdtest kernel/bsd_fd.cpp kernel/darwin.cpp $path_sources
 build_test iotest kernel/bsd_io.cpp kernel/darwin.cpp $path_sources
-build_test waittest kernel/shm.cpp
+build_test waittest kernel/shm.cpp kernel/counter.cpp
 
 # Extend each isolated test's existing doubles for the merged kernel interfaces.
 # Compile them as separate translation units only in the corresponding test.
-build_test socktest kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -x c++ - <<'CPP'
+build_test socktest kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -x c++ - <<'CPP'
 #include "kernel/kevent.h"
 namespace idroid::kevent {
 void socket_listening(int fd) { socket_ready(fd); }
@@ -65,7 +65,7 @@ void socket_listening(int fd) { socket_ready(fd); }
 CPP
 build_test stattest kernel/darwin.cpp $path_sources
 build_test xattrtest kernel/darwin.cpp $path_sources
-build_test keventtest kernel/kevent.cpp kernel/darwin.cpp kernel/shm.cpp \
+build_test keventtest kernel/kevent.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp \
   kernel/bsd_net.cpp kernel/bsd_if.cpp -x c++ - <<'CPP'
 #include "kernel/ipc.h"
 namespace idroid::ipc {
@@ -75,7 +75,7 @@ uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_
 }
 }
 CPP
-build_test torchtest kernel/diagnostics/b1p_shared.cpp -Wl,-z,separate-code kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp
+build_test torchtest kernel/diagnostics/b1p_shared.cpp -Wl,-z,separate-code kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp kernel/counter.cpp
 build_test signtest
 build_test proctest kernel/diagnostics/b1p_shared.cpp kernel/proc.cpp kernel/commpage.cpp kernel/fileport.cpp kernel/aio.cpp \
   kernel/torch.cpp kernel/bsd_net.cpp kernel/bsd_if.cpp $path_sources -x c++ - <<'CPP'
@@ -94,13 +94,13 @@ bool kevent::watch_network(int) { return false; }
 void ipc::task_destroy(int, int32_t) {}
 }
 CPP
-build_test fileporttest -Wl,-z,separate-code kernel/fileport.cpp kernel/ipc.cpp kernel/shm.cpp kernel/log.cpp
-build_test msgtest kernel/ipc.cpp kernel/shm.cpp -x c++ - <<'CPP'
+build_test fileporttest -Wl,-z,separate-code kernel/fileport.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp
+build_test msgtest kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -x c++ - <<'CPP'
 #include <unistd.h>
 #include "kernel/proc.h"
 int32_t idroid::proc::self_pid() { return getpid(); }
 CPP
-build_test memobjtest kernel/memobj.cpp kernel/shm.cpp
+build_test memobjtest kernel/memobj.cpp kernel/shm.cpp kernel/counter.cpp
 build_test iokittest kernel/diagnostics/b1p_shared.cpp kernel/iokit.cpp kernel/darwin.cpp kernel/log.cpp $path_sources
 build_test exctest kernel/exc.cpp
 build_test scalertest kernel/scaler.cpp kernel/log.cpp
@@ -108,6 +108,11 @@ build_test iosurfacetest kernel/iosurface.cpp
 build_test framehinttest -ldl
 build_test plainformtest
 build_test regiontest
+build_test wifitest -Wl,-z,separate-code kernel/wifi.cpp kernel/hostlink.cpp kernel/shm.cpp kernel/counter.cpp
+build_test sensorstest kernel/sensors.cpp kernel/shm.cpp kernel/counter.cpp
+build_test commpagetest kernel/commpage.cpp kernel/counter.cpp
+build_test shareabletest kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp
+build_test threadinfotest kernel/mig.cpp kernel/signals.cpp
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   sources=
@@ -118,7 +123,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
     tests/host/workqtest.cpp kernel/entry.S $sources -o build/host/workqtest
 fi
 if [ "$TARGET" = local ]; then tests="$tests workqtest"; fi
-build_test locktest kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp
+build_test locktest kernel/diagnostics/b1p_shared.cpp kernel/commpage.cpp kernel/shm.cpp kernel/counter.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp
 [ "$1" = build ] && exit 0
 set --
 for name in $tests; do set -- "$@" "build/host/$name"; done

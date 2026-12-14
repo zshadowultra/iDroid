@@ -9,7 +9,6 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * The client end of ikernel's panel link (kernel/hostlink.h): frames, the panel's power
@@ -24,6 +23,7 @@ final class PanelLink {
     private static final int DIRTY_ENABLE = 0x52444449;  // 'IDDR'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
@@ -32,11 +32,18 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
+    private static final int STYLUS = 0x4E504449;         // 'IDPN'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+    static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
+            STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
     static final int POINTER_ABSOLUTE = 1;
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
+    static final int USAGE_RETURN = 0x28;  // Keyboard Return (Enter)
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
@@ -61,22 +68,17 @@ final class PanelLink {
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
-    private final LinkedBlockingQueue<Object> outgoing = new LinkedBlockingQueue<>();
-
-    private static final class TimedTouch {
-        final byte[] bytes;
-        final long token;
-
-        TimedTouch(byte[] bytes, long token) {
-            this.bytes = bytes;
-            this.token = token;
-        }
-    }
+    private volatile int displayQuarterTurns;
+    private final Object queueLock = new Object();
+    private final PanelOutbox outbox = new PanelOutbox();
+    // B1 input tokens for touches queued in the outbox, in wire order (guarded by queueLock);
+    // the writer dequeues each as its packet leaves in a drained batch.
+    private final java.util.ArrayDeque<Long> pendingTouchTokens = new java.util.ArrayDeque<>();
+    private int pendingTouches;  // touches queued in the outbox, B1 or not (guarded by queueLock)
     private volatile boolean running = true;
     private boolean started;
     private int port = PORT;
     private volatile Socket socket;
-    private long touchTime;  // the time the server has for the touches and samples that follow
     private boolean firstTouch;
     private B1Session benchmark;  // assigned before starting the reader
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
@@ -94,6 +96,7 @@ final class PanelLink {
         this.benchmark = benchmark;
         started = true;
         sensors = new MotionSensors(context, this);
+        sensors.setDisplayQuarterTurns(displayQuarterTurns);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -111,11 +114,20 @@ final class PanelLink {
             w = writer;
             ms = sensors;
         }
+        synchronized (queueLock) {
+            queueLock.notifyAll();
+        }
+        if (s != null && w != null && w.isAlive() && w != Thread.currentThread()) {
+            try { w.join(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
         if (r != null) r.interrupt();
         if (w != null) w.interrupt();
+        synchronized (queueLock) {
+            queueLock.notifyAll();
+        }
         if (ms != null) ms.quit();
     }
 
@@ -127,63 +139,100 @@ final class PanelLink {
         touch(nanos, finger, phase, x, y, -1, false);
     }
 
-    synchronized void touch(long nanos, int finger, int phase, float x, float y,
-                            long receivedUptimeMs, boolean history) {
+    void touch(long nanos, int finger, int phase, float x, float y, boolean trackpad) {
+        touchImpl(nanos, finger, phase, x, y, trackpad, -1, false);
+    }
+
+    void touch(long nanos, int finger, int phase, float x, float y,
+               long receivedUptimeMs, boolean history) {
+        touchImpl(nanos, finger, phase, x, y, false, receivedUptimeMs, history);
+    }
+
+    private void touchImpl(long nanos, int finger, int phase, float x, float y, boolean trackpad,
+                           long receivedUptimeMs, boolean history) {
         // iOS can miss the first orientation during startup. Without a fresh sample,
         // AssistiveTouch can wait for the phone to turn before opening its menu.
-        if (firstTouch && phase == DOWN) {
-            firstTouch = false;
-            sensors.refreshOrientation();
+        boolean refresh = false;
+        if (!trackpad && phase == DOWN) {
+            synchronized (queueLock) {
+                if (firstTouch) {
+                    firstTouch = false;
+                    refresh = true;
+                }
+            }
         }
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
-        }
-        byte[] bytes = packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y).array();
-        boolean connected = socket != null;
+        if (refresh) sensors.refreshOrientation();
+        byte[] bytes = packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase)
+                .putFloat(x).putFloat(y).array();
+        boolean connected;
+        synchronized (queueLock) { connected = running && socket != null; }
         long now = benchmark == null ? 0 : B1Session.nowUs();
         boolean trackedGesture = benchmark != null && connected && receivedUptimeMs >= 0 && phase != MOVE;
         if (trackedGesture && phase == DOWN) benchmark.panelGesture(this, finger, phase, now);
         long token = benchmark == null ? 0 : benchmark.input.enqueue(this, connected,
                 phase == MOVE, phase == CANCEL, history, nanos, receivedUptimeMs, now);
-        if (connected) outgoing.offer(token == 0 ? bytes : new TimedTouch(bytes, token));
+        synchronized (queueLock) {
+            if (running && socket != null) {
+                outbox.enqueueInput(true, nanos, bytes);
+                ++pendingTouches;
+                if (token != 0) pendingTouchTokens.addLast(token);
+                queueLock.notify();
+            }
+        }
         if (trackedGesture && phase != DOWN) benchmark.panelGesture(this, finger, phase, now);
     }
 
-    /** True when outgoing input packets are backed up; callers may drop intermediate historical MOVE samples. */
+    /** True when outgoing touches are backed up; callers may drop intermediate historical MOVE samples. */
     boolean isMoveBacklogged() {
-        return outgoing.size() > 4;
+        synchronized (queueLock) {
+            return pendingTouches > 4;
+        }
     }
 
+    /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
+    void stylus(long nanos, int phase, int flags, float x, float y,
+                float pressure, float tiltRad, float azimuthRad) {
+        // Pack STYLUS_ATTR + STYLUS into one input payload so PanelOutbox emits TIME, pose,
+        // and report contiguously in wire order without splitting across batches or threads.
+        ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(STYLUS_ATTR).putFloat(pressure).putFloat(tiltRad).putFloat(azimuthRad).putInt(flags)
+                .putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
+        sendInput(true, nanos, b);
+    }
+
+    /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
+    void setDisplayQuarterTurns(int quarterTurns) {
+        displayQuarterTurns = quarterTurns & 3;
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+    }
+
+    /** Re-emits the current display orientation once iOS's Home Screen is up. */
+    void resyncOrientation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.resyncOrientation();
+    }
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
-    synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
-        time(nanos);
-        send(packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
+    void pointer(long nanos, int buttons, int flags, float x, float y) {
+        sendInput(true, nanos, packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
-    synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
+    void sensor(long nanos, int sensor, float x, float y, float z) {
         // Drop frequent samples when the writer falls behind touches. Keep orientation
         // events since the next one may not arrive until the phone turns.
-        if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
-        time(nanos);
-        send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
+        ByteBuffer b = packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
+        if (sensor == MotionSensors.ORIENTATION) sendInput(true, nanos, b);
+        else sendSensor(nanos, b);
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
-    synchronized void deviceMotion(long nanos, float[] m) {
-        if (outgoing.size() > 8) return;
-        time(nanos);
+    void deviceMotion(long nanos, float[] m) {
         ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
         for (float v : m) b.putFloat(v);
-        send(b.putInt(0));
-    }
-
-    private void time(long nanos) {
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
-        }
+        sendSensor(nanos, b.putInt(0));
     }
 
     void key(int usage, boolean down) {
@@ -221,7 +270,24 @@ final class PanelLink {
     }
 
     private void send(ByteBuffer packet) {
-        if (socket != null) outgoing.offer(packet.array());
+        sendInput(false, 0, packet);
+    }
+
+    private void sendInput(boolean hasTime, long nanos, ByteBuffer packet) {
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            outbox.enqueueInput(hasTime, nanos, packet.array());
+            queueLock.notify();
+        }
+    }
+
+    private void sendSensor(long nanos, ByteBuffer packet) {
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            if (outbox.enqueueSensor(nanos, packet.array())) {
+                queueLock.notify();
+            }
+        }
     }
 
     private void readLoop() {
@@ -235,17 +301,21 @@ final class PanelLink {
                 s.setTcpNoDelay(true);
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
-                    outgoing.clear();
+                    synchronized (queueLock) {
+                        outbox.reset();
+                        pendingTouchTokens.clear();
+                        pendingTouches = 0;
+                        firstTouch = true;
+                        socket = s;
+                    }
                     if (benchmark != null) benchmark.input.discard(this);
-                    touchTime = 0;
-                    firstTouch = true;
-                    socket = s;
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 // Opt into dirty-strip frame updates ('IDFD') so partial UI updates skip unchanged rows.
                 send(packet(DIRTY_ENABLE).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
+                sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
@@ -294,7 +364,12 @@ final class PanelLink {
             } finally {
                 sensors.off();
                 synchronized (this) {
-                    socket = null;
+                    synchronized (queueLock) {
+                        socket = null;
+                        outbox.reset();
+                        pendingTouchTokens.clear();
+                        pendingTouches = 0;
+                    }
                     if (benchmark != null) {
                         benchmark.input.disconnect(this, B1Session.nowUs());
                         benchmark.panelDisconnected(this);
@@ -310,48 +385,52 @@ final class PanelLink {
         }
     }
 
-    private byte[] packetBytes(Object item) {
-        if (!(item instanceof TimedTouch)) return (byte[]) item;
-        TimedTouch timed = (TimedTouch) item;
-        benchmark.input.dequeue(timed.token, B1Session.nowUs());
-        return timed.bytes;
+    /** B1: mark each touch in a drained batch dequeued, in the order they were queued. Holds queueLock. */
+    private void dequeueTouchTokens(byte[] batch, int len) {
+        if (pendingTouches == 0) return;
+        for (int at = 0; at + 4 <= len; ) {
+            int magic = ByteBuffer.wrap(batch, at, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            if (magic == TOUCH || magic == TRACKPAD) {
+                if (pendingTouches > 0) --pendingTouches;
+                if (benchmark != null && !pendingTouchTokens.isEmpty())
+                    benchmark.input.dequeue(pendingTouchTokens.pollFirst(), B1Session.nowUs());
+            }
+            at += magic == DEVICE_MOTION ? 48 : 20;
+        }
     }
 
     private void writeLoop() {
         try {
-            byte[] batch = new byte[4096];
-            while (running) {
-                try {
-                    byte[] first = packetBytes(outgoing.take());
-                    Socket s = socket;
-                    if (s == null) continue;
-                    OutputStream out = s.getOutputStream();
-                    int len = 0;
-                    byte[] next = first;
-                    while (next != null) {
-                        if (len + next.length > batch.length) {
-                            if (len > 0) {
-                                out.write(batch, 0, len);
-                                len = 0;
-                            }
-                            if (next.length > batch.length) {
-                                out.write(next);
-                                next = packetBytes(outgoing.poll());
-                                continue;
-                            }
-                        }
-                        System.arraycopy(next, 0, batch, len, next.length);
-                        len += next.length;
-                        next = packetBytes(outgoing.poll());
+        byte[] batch = new byte[4096];
+        while (true) {
+            int len;
+            Socket s;
+            synchronized (queueLock) {
+                while (running && (socket == null || outbox.isEmpty())) {
+                    try {
+                        queueLock.wait();
+                    } catch (InterruptedException e) {
+                        return;
                     }
-                    if (len > 0) out.write(batch, 0, len);
-                    out.flush();
-                } catch (InterruptedException e) {
-                    return;
-                } catch (IOException e) {
-                    // The reader notices the broken connection and reconnects.
                 }
+                s = socket;
+                if (s == null || outbox.isEmpty()) {
+                    if (!running) return;
+                    continue;
+                }
+                len = outbox.drainBatch(batch);
+                dequeueTouchTokens(batch, len);
             }
+            if (len == 0) continue;
+            try {
+                OutputStream out = s.getOutputStream();
+                out.write(batch, 0, len);
+                out.flush();
+            } catch (IOException e) {
+                if (!running) return;
+                // The reader notices the broken connection and reconnects.
+            }
+        }
         } finally {
             if (benchmark != null) benchmark.input.discard(this);
         }
