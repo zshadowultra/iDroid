@@ -31,6 +31,7 @@ import static dev.idroid.panel.B1Report.ENTRY;
  */
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
+    private static final long REPORT_TAIL = 64L << 10;
     private static final int CRASH_REPORTS = 30;
     private static final String[] LOGS = {B1Renderer.RUNTIME, B1Renderer.PROBE, "ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
@@ -40,8 +41,8 @@ final class LogShare {
 
     private LogShare() {}
 
-    /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
-    static File collect(Context c, B1Session.ShareRequest benchmark) throws IOException {
+    /** Build identity for the summary: version, package, ABI and component availability. */
+    static B1Report.Identity identity(Context c) {
         long versionCode = -1;
         String versionName = null;
         try {
@@ -49,24 +50,102 @@ final class LogShare {
             versionCode = android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
             versionName = info.versionName;
         } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException ignored) { }
-        B1Report.Identity identity = new B1Report.Identity(versionCode, versionName, B1Session.revisionOf(versionName),
+        return new B1Report.Identity(versionCode, versionName, B1Session.revisionOf(versionName),
                 android.os.Build.MANUFACTURER, android.os.Build.MODEL, android.os.Build.DEVICE,
-                android.os.Build.VERSION.SDK_INT);
+                android.os.Build.VERSION.SDK_INT, c.getPackageName(), DeviceProfile.primaryAbi(),
+                DeviceProfile.componentAvailability(c));
+    }
+
+    /**
+     * Captures the performance summary and persists it (latest/previous rotation) before any
+     * ZIP or share step, so cancelling the share sheet or a failed archive cannot lose it.
+     * A persist failure is recorded as the last collection error but does not discard the
+     * captured text, which the caller can still copy or save.
+     */
+    static String captureSummary(Context c, B1Session.ShareRequest benchmark) {
+        File home = Kernel.home(c);
+        String performance = B1Report.capture(identity(c), B1Probe.snapshot(home), benchmark);
+        try {
+            DiagnosticsStore.persistSummary(home, performance);
+            DiagnosticsStore.clearError(home);
+        } catch (IOException | RuntimeException e) {
+            DiagnosticsStore.recordError(home, "persist_summary", String.valueOf(e.getMessage()));
+        }
+        return performance;
+    }
+
+    /**
+     * The standalone diagnostic report for copy/save, independent of ZIP creation: device and
+     * build identity, the persisted performance summary, and bounded renderer/probe records.
+     */
+    static String reportText(Context c, B1Session.ShareRequest benchmark) {
+        File home = Kernel.home(c);
+        StringBuilder s = new StringBuilder();
+        s.append("A droid diagnostic report\nCollected ").append(new Date()).append("\n\n");
+        s.append(SettingsActivity.device(c));
+        s.append("- Package: ").append(c.getPackageName()).append("\n");
+        s.append("- ABI: ").append(DeviceProfile.primaryAbi()).append("\n");
+        s.append("- Components: ").append(DeviceProfile.componentAvailability(c)).append("\n");
+        String error = DiagnosticsStore.readError(home);
+        if (error != null) s.append("- Last collection error: ").append(error.replace("\n", "; ")).append("\n");
+        s.append("\n== ").append(ENTRY).append(" ==\n").append(captureSummary(c, benchmark));
+        appendRecord(s, home, B1Renderer.RUNTIME);
+        appendRecord(s, home, B1Renderer.PROBE);
+        appendRecord(s, home, PARENT_ENTRY);
+        return s.toString();
+    }
+
+    private static void appendRecord(StringBuilder s, File home, String name) {
+        File f = new File(home, name);
+        s.append("\n== ").append(name).append(" ==\n");
+        if (!f.isFile()) {
+            s.append("(not present)\n");
+            return;
+        }
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+            long len = r.length(), from = Math.max(0, len - REPORT_TAIL);
+            if (from > 0) s.append("[the first ").append(from).append(" of ").append(len).append(" bytes are left out]\n");
+            r.seek(from);
+            byte[] buf = new byte[(int) (len - from)];
+            r.readFully(buf);
+            s.append(new String(buf, "UTF-8"));
+            if (buf.length == 0 || buf[buf.length - 1] != '\n') s.append('\n');
+        } catch (IOException e) {
+            s.append("(unreadable: ").append(e.getMessage()).append(")\n");
+        }
+    }
+
+    /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
+    static File collect(Context c, B1Session.ShareRequest benchmark) throws IOException {
         File home = Kernel.home(c);
         B1Probe.Snapshot probe = B1Probe.snapshot(home);
-        String performance = B1Report.capture(identity, probe, benchmark);
+        String performance = B1Report.capture(identity(c), probe, benchmark);
+        // Persist first: if archive creation or the share sheet fails or is cancelled, the
+        // summary is still recoverable in-app and through the collection script.
+        try {
+            DiagnosticsStore.persistSummary(home, performance);
+        } catch (IOException | RuntimeException e) {
+            DiagnosticsStore.recordError(home, "persist_summary", String.valueOf(e.getMessage()));
+        }
         File dir = LogProvider.dir(c);
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
-        File[] old = dir.listFiles();
-        if (old != null) for (File f : old) f.delete();  // an archive is shared once
+        try {
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
+            File[] old = dir.listFiles();
+            if (old != null) for (File f : old) if (f.getName().endsWith(".zip")) f.delete();  // an archive is shared once
 
-        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
-        writeArchive(zip, home, "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
-                + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
-                + "\n\n" + listing(home),
-                performance, probe, LogShare::logcat);
-        return zip;
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+            File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
+            writeArchive(zip, home, "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
+                    + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + "\n\n" + listing(home),
+                    performance, probe, LogShare::logcat);
+            DiagnosticsStore.clearError(home);
+            return zip;
+        } catch (IOException | RuntimeException e) {
+            DiagnosticsStore.recordError(home, "create_archive", String.valueOf(e.getMessage()));
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException(String.valueOf(e.getMessage()), e);
+        }
     }
 
     interface LogcatWriter {
@@ -78,6 +157,10 @@ final class LogShare {
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, PARENT_ENTRY, probe.archiveText());
             text(out, ENTRY, report);
+            for (String name : new String[] {DiagnosticsStore.LATEST, DiagnosticsStore.PREVIOUS,
+                    DiagnosticsStore.LAST_ERROR})
+                tail(out, DiagnosticsStore.DIR + "/" + name,
+                        new File(DiagnosticsStore.dir(home), name), DiagnosticsStore.MAX_SUMMARY_BYTES);
             text(out, "device.txt", device);
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);

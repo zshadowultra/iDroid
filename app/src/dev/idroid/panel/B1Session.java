@@ -118,6 +118,7 @@ final class B1Session {
         if (active != null) {
             active.finish("superseded_by_guest_launch");
             retainCompleted(active);
+            active.persistSummary();
         }
         session.guestLaunched(child, childStartedUs);
         session.boot = boot;
@@ -139,6 +140,9 @@ final class B1Session {
         session.nativeMetrics.discard();
         failedLaunch = session;
         pending = null;
+        // Persist now, while the failure is fresh: a later boot or a cancelled share must
+        // not be able to erase the only evidence of why this launch failed.
+        session.persistSummary();
     }
 
     static synchronized void exited(B1Session session) {
@@ -146,6 +150,7 @@ final class B1Session {
         session.finish("guest_child_exit_observed");
         retainCompleted(session);
         active = null;
+        session.persistSummary();
     }
 
     private static void retainCompleted(B1Session session) {
@@ -196,6 +201,8 @@ final class B1Session {
     }
 
     final UUID launchId = UUID.randomUUID();
+    private final Context appContext;
+    private boolean summaryPersisted;
     final B1NativeMetrics nativeMetrics;
     private String setupProbeAttemptId;
     private boolean setupProbeRefused;
@@ -225,6 +232,7 @@ final class B1Session {
     private long animationEndMs;
 
     private B1Session(Context context, long requestedUs) {
+        appContext = context.getApplicationContext();
         long versionCode = -1;
         String versionName = null;
         try {
@@ -465,6 +473,27 @@ final class B1Session {
         DIAGNOSTICS_TIMER.removeCallbacks(diagnosticsTick);
         foregroundOwner = null;
         endReason = reason;
+    }
+
+    /**
+     * Atomically persists this session's summary (rotating the prior one to previous) once,
+     * when the session ends. Synchronous on the ending thread: a background write could be
+     * lost if the process is killed right after a failed launch. Failures are recorded as
+     * the last collection error instead of disturbing boot or exit handling.
+     */
+    private void persistSummary() {
+        synchronized (this) {
+            if (summaryPersisted) return;
+            summaryPersisted = true;
+        }
+        try {
+            LogShare.captureSummary(appContext, requestShare());
+        } catch (RuntimeException | LinkageError e) {
+            try {
+                DiagnosticsStore.recordError(Kernel.home(appContext), "persist_session_summary",
+                        String.valueOf(e.getMessage()));
+            } catch (RuntimeException ignored) { }
+        }
     }
 
     private synchronized Timeline snapshot(ShareRequest request) {

@@ -684,11 +684,46 @@ final class DeviceProfile {
         return n;
     }
 
+    /**
+     * Which packaged components this install actually carries, as name=present|missing pairs:
+     * the native libraries the boot and GPU paths execute, plus the guest Metal bundle asset.
+     * A build can package without some of them; the summary must say so instead of implying
+     * a GPU refusal (plan 2.3). Availability only: no paths, hashes, or user data.
+     */
+    static String componentAvailability(Context c) {
+        String[] libs = {"libikernel.so", "libidroidpanel.so", "libidroidrelay.so", "libgpuhost.so",
+                "libreims_vgpu.so", "libreims_vgpu_compile.so", "libidroid_vulkan.so",
+                "libvulkan_freedreno.so", "libvulkan_panfrost.so"};
+        String dir = c.getApplicationInfo().nativeLibraryDir;
+        StringBuilder sb = new StringBuilder();
+        for (String lib : libs) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(lib).append('=').append(dir != null && new File(dir, lib).isFile() ? "present" : "missing");
+        }
+        boolean bundle;
+        try {
+            String[] entries = c.getAssets().list("gpu/reims-graphics.bundle");
+            bundle = entries != null && entries.length > 0;
+        } catch (Exception e) {
+            bundle = false;
+        }
+        sb.append(",reims-graphics.bundle=").append(bundle ? "present" : "missing");
+        return sb.toString();
+    }
+
+    static String primaryAbi() {
+        String[] abis = Build.SUPPORTED_ABIS;
+        return abis != null && abis.length > 0 ? abis[0] : null;
+    }
+
     static String diagnosticReport(Context c) {
         HardwareInfo hw = probeHardware(c);
         Config cfg = load(c);
         StringBuilder sb = new StringBuilder();
-        sb.append("iDroid Diagnostic Report\n");
+        sb.append("A droid Diagnostic Report\n");
+        sb.append("Package: ").append(c.getPackageName())
+                .append(" | ABI: ").append(primaryAbi()).append("\n");
+        sb.append("Components: ").append(componentAvailability(c)).append("\n");
         sb.append("Device: ").append(hw.deviceName).append(" (Android ").append(Build.VERSION.RELEASE)
                 .append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("GPU: ").append(hw.gpuRenderer).append(" [").append(hw.gpuVendor).append("] -> ")

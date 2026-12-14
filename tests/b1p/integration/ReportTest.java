@@ -523,6 +523,71 @@ public final class ReportTest {
         }
     }
 
+    /** Plan package 2: summaries persist atomically with rotation, errors are recoverable. */
+    private void diagnosticsStore() throws IOException {
+        File home = folder();
+        check(DiagnosticsStore.readLatest(home) == null, "no summary before first persist");
+        check(DiagnosticsStore.readError(home) == null, "no error before first failure");
+        DiagnosticsStore.persistSummary(home, "summary-one\n");
+        check("summary-one\n".equals(DiagnosticsStore.readLatest(home)), "latest persisted");
+        check(DiagnosticsStore.readPrevious(home) == null, "no previous after first persist");
+        DiagnosticsStore.persistSummary(home, "summary-two\n");
+        check("summary-two\n".equals(DiagnosticsStore.readLatest(home)), "latest rotated in");
+        check("summary-one\n".equals(DiagnosticsStore.readPrevious(home)),
+                "previous survives the next persist (next boot)");
+        File dir = DiagnosticsStore.dir(home);
+        String[] names = dir.list();
+        check(names != null && names.length == 2, "atomic writes leave no temp files");
+        // A crash that loses latest still recovers the previous summary.
+        check(DiagnosticsStore.latestFile(home).delete(), "fixture removes latest");
+        check("summary-one\n".equals(DiagnosticsStore.readLatest(home)), "latest falls back to previous");
+        DiagnosticsStore.persistSummary(home, "summary-three\n");
+        check("summary-three\n".equals(DiagnosticsStore.readLatest(home)), "persist after fallback");
+        // Bounded: an oversized summary is truncated with a marker, never stored whole.
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < 2 * DiagnosticsStore.MAX_SUMMARY_BYTES; i++) big.append('x');
+        DiagnosticsStore.persistSummary(home, big.toString());
+        String stored = DiagnosticsStore.readLatest(home);
+        check(stored.getBytes(StandardCharsets.UTF_8).length <= DiagnosticsStore.MAX_SUMMARY_BYTES
+                && stored.contains("[truncated:"), "oversized summary bounded with marker");
+        check("summary-three\n".equals(DiagnosticsStore.readPrevious(home)), "rotation before truncation");
+        // Collection errors: stage + message recorded, readable, cleared on success.
+        DiagnosticsStore.recordError(home, "create_archive", "disk full\nsecond line");
+        String error = DiagnosticsStore.readError(home);
+        check(error != null && error.contains("stage=create_archive") && error.contains("disk full second line"),
+                "last collection error recorded on one line");
+        DiagnosticsStore.clearError(home);
+        check(DiagnosticsStore.readError(home) == null, "error cleared after success");
+        // Identity + memory coverage fields reach the summary itself.
+        B1Report.Identity identity = new B1Report.Identity(10, VERSION, "abc123", "synthetic", "fixture",
+                "test", 36, "dev.adroid", "arm64-v8a", "libgpuhost.so=missing,libikernel.so=present");
+        Map<String, String> fields = parse(B1Report.format(identity, B1Probe.snapshot(home),
+                slot -> null, s -> source(null)));
+        field(fields, "identity.package", "dev.adroid");
+        field(fields, "identity.abi", "arm64-v8a");
+        contains(fields, "identity.components", "libgpuhost.so=missing");
+        check(fields.containsKey("memory.coverage.state") || fields.containsKey("memory.state"),
+                "memory coverage or unavailable state present");
+        // The archive carries the persisted diagnostics beside the legacy entries.
+        DiagnosticsStore.persistSummary(home, "archived-summary\n");
+        DiagnosticsStore.recordError(home, "save_logs", "fixture");
+        File archive = new File(home, "synthetic-diagnostics.zip");
+        B1Probe.Snapshot probe = B1Probe.snapshot(home);
+        LogShare.writeArchive(archive, home, "synthetic fixture\n", "summary\n", probe, out -> {
+            out.putNextEntry(new ZipEntry("logcat.txt"));
+            out.closeEntry();
+        });
+        try (ZipFile zip = new ZipFile(archive)) {
+            check("archived-summary\n".equals(new String(
+                    read(zip, "diagnostics/latest-summary.txt"), StandardCharsets.UTF_8)),
+                    "archive carries latest summary");
+            check(zip.getEntry("diagnostics/previous-summary.txt") != null, "archive carries previous");
+            check(new String(read(zip, "diagnostics/last-collection-error.txt"), StandardCharsets.UTF_8)
+                    .contains("stage=save_logs"), "archive carries last error");
+            fixtures++;
+        }
+    }
+
     private static void invalidClassifications() {
         String report = B1Report.format(new B1Session.Timeline[4]);
         Map<String, String> fields = parse(report);
@@ -548,6 +613,7 @@ public final class ReportTest {
         test.phasesAndMemory();
         test.staleAndPressure();
         test.missingLogs();
+        test.diagnosticsStore();
         invalidClassifications();
         System.out.println("B1-P synthetic ZIP fixtures passed (" + test.fixtures + " archives; invalid classifications rejected)");
     }

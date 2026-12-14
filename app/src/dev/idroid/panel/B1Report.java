@@ -28,8 +28,15 @@ final class B1Report {
         final long code;
         final String name, revision, manufacturer, model, device;
         final int sdk;
+        /** Package, primary ABI and component availability (name=present|missing, comma-joined). */
+        final String packageName, abi, components;
 
         Identity(long code, String name, String revision, String manufacturer, String model, String device, int sdk) {
+            this(code, name, revision, manufacturer, model, device, sdk, null, null, null);
+        }
+
+        Identity(long code, String name, String revision, String manufacturer, String model, String device, int sdk,
+                 String packageName, String abi, String components) {
             this.code = code;
             this.name = name;
             this.revision = revision;
@@ -37,6 +44,9 @@ final class B1Report {
             this.model = model;
             this.device = device;
             this.sdk = sdk;
+            this.packageName = packageName;
+            this.abi = abi;
+            this.components = components;
         }
     }
 
@@ -83,6 +93,9 @@ final class B1Report {
         out.put("device_model", identity.model);
         out.put("device", identity.device);
         out.put("android_sdk", value(identity.sdk));
+        out.put("package", identity.packageName);
+        out.put("abi", identity.abi);
+        out.put("components", identity.components);
         B1Session.Timeline selected = null;
         String selectedSlot = null;
         if (read == null) out.sourceFailures++;
@@ -439,6 +452,11 @@ final class B1Report {
                         : session.sessionId == null ? NOT_EXERCISED : INCOMPLETE,
                 m.totals.samples > 0 ? "per_sample_process_coverage" : m.failedCollections > 0
                         ? "memory_collection_failed" : "no_completed_memory_collection");
+        state("coverage.", m.coverageState(), m.coverageReason());
+        put("coverage.expected_process_reads", m.totals.expectedReads);
+        put("coverage.pss_process_reads", m.totals.pssReads);
+        put("coverage.unreadable_process_reads", m.totals.unreadableReads);
+        put("unavailable_reason", m.totals.samples > 0 ? null : m.coverageReason());
         put("overwritten_samples", m.overwritten);
         put("failed_collections", m.failedCollections);
         put("last_collection_failure", session.memoryFailure);

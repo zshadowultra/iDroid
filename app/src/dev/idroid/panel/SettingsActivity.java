@@ -64,6 +64,8 @@ public final class SettingsActivity extends Activity {
     private static final int REQ_IMPORT_DRIVER = 301;
     private static final int REQ_IMPORT_SHADER_PACK = 302;
     private static final int REQ_IMPORT_CALIBRATION = 303;
+    private static final int REQ_SAVE_REPORT = 304;
+    private static final int REQ_SAVE_LOGS = 305;
     private static final int EMERALD = 0xFF3DDC84;
 
     private static final int CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
@@ -132,6 +134,8 @@ public final class SettingsActivity extends Activity {
         super.onStop();
     }
     private boolean checking, collecting;
+    /** Cache file awaiting the save-document picker; survives recreation via saved state. */
+    private String pendingSaveName;
 
     // Performance profiles (the fork's Settings & Profiles UI, as the PROFILES page).
     private static final int PCARD = 0xFF141715, PCARD_STROKE = 0xFF252A27,
@@ -216,6 +220,7 @@ public final class SettingsActivity extends Activity {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");
             showDesktopSetup = saved.getBoolean("desktop_setup", false);
+            pendingSaveName = saved.getString("pending_save");
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
@@ -238,6 +243,7 @@ public final class SettingsActivity extends Activity {
         out.putString("page", page.name());
         out.putString("text", textAsset);
         out.putBoolean("desktop_setup", showDesktopSetup);
+        out.putString("pending_save", pendingSaveName);
     }
 
     @android.annotation.TargetApi(33)
@@ -477,6 +483,17 @@ public final class SettingsActivity extends Activity {
                 R.string.settings_logs_help, v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         g = group(getString(R.string.settings_developer_diagnostics));
+        row(g, getString(R.string.settings_copy_summary), getString(R.string.settings_copy_summary_detail),
+                v -> copySummary());
+        row(g, getString(R.string.settings_save_report), getString(R.string.settings_save_report_detail),
+                v -> saveReport());
+        row(g, getString(R.string.settings_save_logs), getString(R.string.settings_save_logs_detail),
+                v -> saveLogs());
+        String lastError = DiagnosticsStore.readError(Kernel.home(this));
+        row(g, getString(R.string.settings_last_error),
+                lastError == null ? getString(R.string.settings_last_error_none)
+                        : getString(R.string.settings_last_error_detail, lastError.replace("\n", "; ")),
+                v -> showLastError());
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
@@ -1328,13 +1345,172 @@ public final class SettingsActivity extends Activity {
             runOnUiThread(() -> {
                 collecting = false;
                 if (isFinishing() || isDestroyed()) return;
-                if (logsDetail != null) {
-                    logsDetail.setText(z != null ? getString(R.string.settings_logs_detail) : getString(R.string.logs_failed, err));
-                    logsDetail.setTextColor(z != null ? GREY : RED);
-                }
+                if (z == null) Toast.makeText(this, getString(R.string.logs_failed, err), Toast.LENGTH_LONG).show();
+                render();  // refresh the last-collection-error row either way
                 if (z != null) LogShare.share(this, z);
             });
         }, "logs").start();
+    }
+
+    /** The persisted summary on the clipboard; no ZIP or share sheet involved. */
+    private void copySummary() {
+        if (collecting) return;
+        collecting = true;
+        B1Session.ShareRequest benchmark;
+        try { benchmark = B1Session.requestShare(); }
+        catch (RuntimeException | LinkageError ignored) { benchmark = null; }
+        final B1Session.ShareRequest request = benchmark;
+        final android.content.Context app = getApplicationContext();
+        Toast.makeText(this, R.string.logs_collecting_summary, Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String summary = null, error = null;
+            try { summary = LogShare.captureSummary(app, request); }
+            catch (RuntimeException e) { error = String.valueOf(e.getMessage()); }
+            final String text = summary, err = error;
+            runOnUiThread(() -> {
+                collecting = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (text == null) {
+                    DiagnosticsStore.recordError(Kernel.home(app), "copy_summary", err);
+                    Toast.makeText(this, getString(R.string.logs_failed, err), Toast.LENGTH_LONG).show();
+                    render();
+                    return;
+                }
+                ClipboardManager cm = getSystemService(ClipboardManager.class);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("A droid performance summary", text));
+                    Toast.makeText(this, R.string.logs_summary_copied, Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "copy-summary").start();
+    }
+
+    /** Report text to a document the user picks; nothing is written to public storage before that. */
+    private void saveReport() {
+        if (collecting) return;
+        collecting = true;
+        B1Session.ShareRequest benchmark;
+        try { benchmark = B1Session.requestShare(); }
+        catch (RuntimeException | LinkageError ignored) { benchmark = null; }
+        final B1Session.ShareRequest request = benchmark;
+        final android.content.Context app = getApplicationContext();
+        Toast.makeText(this, R.string.logs_collecting_summary, Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            java.io.File pending = null;
+            String error = null;
+            try {
+                String report = LogShare.reportText(app, request);
+                java.io.File dir = LogProvider.dir(app);
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
+                pending = new java.io.File(dir, "adroid-diagnostic-report.txt");
+                java.nio.file.Files.write(pending.toPath(), report.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException | RuntimeException e) {
+                error = String.valueOf(e.getMessage());
+            }
+            final java.io.File file = pending;
+            final String err = error;
+            runOnUiThread(() -> {
+                collecting = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (file == null) {
+                    DiagnosticsStore.recordError(Kernel.home(app), "save_report", err);
+                    Toast.makeText(this, getString(R.string.logs_failed, err), Toast.LENGTH_LONG).show();
+                    render();
+                    return;
+                }
+                launchSaveDocument(REQ_SAVE_REPORT, "text/plain", file);
+            });
+        }, "save-report").start();
+    }
+
+    /** The logs ZIP to a document the user picks, instead of the share sheet. */
+    private void saveLogs() {
+        if (collecting) return;
+        collecting = true;
+        B1Session.ShareRequest benchmark;
+        try { benchmark = B1Session.requestShare(); }
+        catch (RuntimeException | LinkageError ignored) { benchmark = null; }
+        final B1Session.ShareRequest request = benchmark;
+        final android.content.Context app = getApplicationContext();
+        if (logsDetail != null) {
+            logsDetail.setText(R.string.logs_collecting);
+            logsDetail.setTextColor(GREY);
+        }
+        new Thread(() -> {
+            java.io.File zip = null;
+            String error = null;
+            try { zip = LogShare.collect(app, request); }
+            catch (IOException | RuntimeException e) { error = String.valueOf(e.getMessage()); }
+            final java.io.File file = zip;
+            final String err = error;
+            runOnUiThread(() -> {
+                collecting = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (file == null) {
+                    Toast.makeText(this, getString(R.string.logs_failed, err), Toast.LENGTH_LONG).show();
+                    render();
+                    return;
+                }
+                launchSaveDocument(REQ_SAVE_LOGS, "application/zip", file);
+            });
+        }, "save-logs").start();
+    }
+
+    private void launchSaveDocument(int requestCode, String type, java.io.File pending) {
+        pendingSaveName = pending.getName();
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(type)
+                .putExtra(Intent.EXTRA_TITLE, pending.getName());
+        try {
+            startActivityForResult(intent, requestCode);
+        } catch (ActivityNotFoundException e) {
+            DiagnosticsStore.recordError(Kernel.home(this), "save_document",
+                    String.valueOf(e.getMessage()));
+            Toast.makeText(this, getString(R.string.logs_save_failed, e.getMessage()),
+                    Toast.LENGTH_LONG).show();
+            render();
+        }
+    }
+
+    private void writePendingSave(Uri uri, String stage) {
+        final String name = pendingSaveName;
+        pendingSaveName = null;
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            String error = null;
+            try {
+                if (name == null) throw new IOException("no pending file");
+                java.io.File pending = new java.io.File(LogProvider.dir(app), name);
+                try (java.io.InputStream in = new java.io.FileInputStream(pending);
+                     java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    if (out == null) throw new IOException("cannot open the chosen document");
+                    byte[] buf = new byte[64 << 10];
+                    for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                }
+            } catch (IOException | RuntimeException e) {
+                error = String.valueOf(e.getMessage());
+            }
+            final String err = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (err == null) {
+                    DiagnosticsStore.clearError(Kernel.home(app));
+                    Toast.makeText(this, R.string.logs_saved, Toast.LENGTH_SHORT).show();
+                } else {
+                    DiagnosticsStore.recordError(Kernel.home(app), stage, err);
+                    Toast.makeText(this, getString(R.string.logs_save_failed, err), Toast.LENGTH_LONG).show();
+                }
+                render();
+            });
+        }, "write-save").start();
+    }
+
+    private void showLastError() {
+        String error = DiagnosticsStore.readError(Kernel.home(this));
+        new AlertDialog.Builder(this).setTitle(R.string.settings_last_error)
+                .setMessage(error == null ? getString(R.string.settings_last_error_none) : error)
+                .setPositiveButton(android.R.string.ok, null).show();
     }
 
     /**
@@ -1806,8 +1982,13 @@ public final class SettingsActivity extends Activity {
         // 6. Diagnostics, Calibration & Switchable Logs
         LinearLayout diagCard = card(getString(R.string.settings_diag_header));
         addSegmentedRow(diagCard, getString(R.string.setting_log_viewer, activeLogFile),
-                new String[] {"gpu-host", "gpu-probe", "ikernel", "profile.json", "calibration"},
-                new String[] {"gpu-host.log", "gpu-probe.log", "ikernel.log", "device-profile.json", "calibration-override.json"},
+                new String[] {"gpu-host", "gpu-probe", "ikernel", "renderer", "renderer-probe", "probe-parent",
+                        "summary", "previous", "last-error", "profile.json", "calibration"},
+                new String[] {"gpu-host.log", "gpu-probe.log", "ikernel.log", B1Renderer.RUNTIME, B1Renderer.PROBE,
+                        B1Probe.PARENT_ENTRY, DiagnosticsStore.DIR + "/" + DiagnosticsStore.LATEST,
+                        DiagnosticsStore.DIR + "/" + DiagnosticsStore.PREVIOUS,
+                        DiagnosticsStore.DIR + "/" + DiagnosticsStore.LAST_ERROR,
+                        "device-profile.json", "calibration-override.json"},
                 activeLogFile, val -> {
                     activeLogFile = val;
                     if (logView != null) logView.setText(readLogTail(activeLogFile));
@@ -1840,7 +2021,7 @@ public final class SettingsActivity extends Activity {
             String report = DeviceProfile.diagnosticReport(this);
             ClipboardManager cm = getSystemService(ClipboardManager.class);
             if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("iDroid Diagnostics", report));
+                cm.setPrimaryClip(ClipData.newPlainText("A droid Diagnostics", report));
                 Toast.makeText(this, R.string.phantom_copied, Toast.LENGTH_SHORT).show();
             }
         });
@@ -1885,6 +2066,13 @@ public final class SettingsActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         InstallActivity.picked(this, requestCode, resultCode, data);
+        if (requestCode == REQ_SAVE_REPORT || requestCode == REQ_SAVE_LOGS) {
+            // Cancelled picker: the summary stays persisted and the pending file stays in
+            // cache; nothing was written anywhere public.
+            if (resultCode == RESULT_OK && data != null && data.getData() != null)
+                writePendingSave(data.getData(), requestCode == REQ_SAVE_LOGS ? "save_logs" : "save_report");
+            return;
+        }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         final Uri uri = data.getData();
         if (requestCode == REQ_IMPORT_DRIVER) {
