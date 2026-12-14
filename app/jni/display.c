@@ -45,7 +45,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include "../../kernel/display_link.h"
+#include "display_queue.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -628,7 +628,7 @@ static void on_commit(void* context, ASurfaceTransactionStats* stats) {
 }
 
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
-static int superseded(int fd) {
+static int superseded(int fd, struct DisplayPacket* timing) {
   pthread_mutex_lock(&g_pace);
   if (!g_fling_end) {
     pthread_mutex_unlock(&g_pace);
@@ -649,11 +649,14 @@ static int superseded(int fd) {
   if (mono_ns() >= g_fling_end) g_fling_end = 0;
   int pacing = g_fling_end != 0;
   pthread_mutex_unlock(&g_pace);
-  // If the next packet is another frame, take the fresher one instead. Never discard
-  // the last frame, and leave buffer handles and acquire fences to recvmsg below.
-  struct DisplayPacket next;
-  return pacing && recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
-         next.magic == kDisplayFrame;
+  return pacing && newer_frame_queued(fd, timing);
+}
+
+static void report_frame_timing(struct DisplayPacket p) {
+  int64_t work_ns = (int64_t)(((uint64_t)p.b << 32) | p.a);
+  pthread_mutex_lock(&g_lock);
+  adpf_report_display_locked(work_ns, p.c);
+  pthread_mutex_unlock(&g_lock);
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
@@ -802,7 +805,8 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         break;
       }
-      int skip = superseded(fd);
+      struct DisplayPacket timing = {0};
+      int skip = superseded(fd, &timing);
       int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
@@ -829,13 +833,10 @@ static void serve(int fd) {
         pthread_mutex_unlock(&g_lock);
       }
       if (resized) tell_frame_size();
+      if (timing.magic == kDisplayFrameTiming) report_frame_timing(timing);
     } else if (p.magic == kDisplayFrameTiming) {
       if (fence >= 0) close(fence);
-      int64_t work_ns = (int64_t)(((uint64_t)p.b << 32) | p.a);
-      int64_t target_ns = (int64_t)p.c;
-      pthread_mutex_lock(&g_lock);
-      adpf_report_display_locked(work_ns, target_ns);
-      pthread_mutex_unlock(&g_lock);
+      report_frame_timing(p);
     } else {
       if (fence >= 0) close(fence);
       break;
