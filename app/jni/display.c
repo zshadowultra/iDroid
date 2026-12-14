@@ -192,8 +192,11 @@ static uint32_t compute_effective_glass_permille(void) {  // g_lock held
   if (base < 250) base = 250;
   if (base > 1000) base = 1000;
   if (!g_glass_adaptive) return (uint32_t)base;
-  if (g_thermal_status >= 3 || g_trim_level >= 15) return base < 250 ? (uint32_t)base : 250u;
-  if (g_thermal_status == 2 || g_trim_level >= 10) return base < 375 ? (uint32_t)base : 375u;
+  // ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN (20) reports visibility. Android
+  // sends no matching unhide trim, so counting it as pressure pins blur at 0.25x.
+  int pressure = g_trim_level == 20 ? 0 : g_trim_level;
+  if (g_thermal_status >= 3 || pressure >= 15) return 250u;
+  if (g_thermal_status == 2 || pressure >= 10) return base < 375 ? (uint32_t)base : 375u;
   return (uint32_t)base;
 }
 
