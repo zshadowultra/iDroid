@@ -60,6 +60,13 @@ public class GpuDriverTest {
     public static void main(String[] args) throws Exception {
         checkAttempts();
         checkDiagnostics();
+        // Requested versus effective guest refresh (plan Package 5).
+        if (Gpu.effectiveRefreshHz(120f, 0, 0) != 120) throw new AssertionError("adaptive 120");
+        if (Gpu.effectiveRefreshHz(120f, 60, 0) != 60) throw new AssertionError("cap 60");
+        if (Gpu.effectiveRefreshHz(120f, 0, 30) != 30) throw new AssertionError("mode limit 30");
+        if (Gpu.effectiveRefreshHz(90f, 120, 60) != 60) throw new AssertionError("tightest limit");
+        if (Gpu.effectiveRefreshHz(0f, 0, 0) != 0) throw new AssertionError("no display");
+        if (Gpu.effectiveRefreshHz(59.94f, 0, 0) != 60) throw new AssertionError("rounding");
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()

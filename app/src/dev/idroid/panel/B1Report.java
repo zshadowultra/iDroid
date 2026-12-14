@@ -161,6 +161,36 @@ final class B1Report {
             out.put(label(id) + "_rate_hz", selected == null ? null : selected.animationRate(id));
         out.put("animation_produced_minus_submitted", selected == null ? null
                 : selected.animationDifference(ANIMATION_FRAMES_PRODUCED, ANIMATION_FRAMES_SUBMITTED));
+        out.section = Section.FRAMES;
+        B1Session.FrameAccounting frames = selected == null ? null : selected.frames;
+        out.put("frame_accounting.cpu_full_received", frames == null ? null : frames.cpuFullReceived);
+        out.put("frame_accounting.cpu_dirty_received", frames == null ? null : frames.cpuDirtyReceived);
+        out.put("frame_accounting.cpu_full_invalid", frames == null ? null : frames.cpuFullInvalid);
+        out.put("frame_accounting.cpu_dirty_invalid", frames == null ? null : frames.cpuDirtyInvalid);
+        out.metric("frame_accounting.cpu_full_conversion_us",
+                frames == null ? null : frames.cpuFullConversionUs, "android_snapshot_unavailable", false);
+        out.metric("frame_accounting.cpu_dirty_conversion_us",
+                frames == null ? null : frames.cpuDirtyConversionUs, "android_snapshot_unavailable", false);
+        long[] gpu = frames == null ? null : frames.gpuDisplay;
+        String[] gpuStages = {"received", "eligible", "skipped", "invalid", "no_layer", "submitted"};
+        for (int i = 0; i < gpuStages.length; i++)
+            out.put("frame_accounting.gpu_display_" + gpuStages[i], gpu == null ? null : gpu[i]);
+        boolean commitObservable = gpu != null && gpu[7] != 0;
+        out.put("frame_accounting.gpu_display_committed", commitObservable ? gpu[6] : null);
+        out.put("frame_accounting.gpu_display_commit_state",
+                gpu == null ? "unavailable" : commitObservable ? "measured" : "unavailable");
+        out.put("frame_accounting.gpu_display_commit_reason",
+                gpu == null ? "display_link_unavailable"
+                        : commitObservable ? "surface_transaction_commit_callback"
+                        : "commit_callback_unavailable");
+        // A commit is never physical presentation; that stage stays unavailable
+        // until SurfaceFlinger evidence is correlated externally (present.py).
+        out.state("frame_accounting.surface_presented.", UNAVAILABLE, "physical_display_unobservable");
+        out.put("frame_rates.guest_hz", frames == null || frames.guestHz == 0 ? null : frames.guestHz);
+        out.put("frame_rates.requested_display_hz",
+                frames == null || frames.requestedDisplayHz == 0 ? null : frames.requestedDisplayHz);
+        out.put("frame_rates.actual_display_millihz",
+                frames == null || frames.actualDisplayMillihz == 0 ? null : frames.actualDisplayMillihz);
         out.section = Section.INPUT;
         for (B1Stats.InputUnavailable id : B1Stats.InputUnavailable.values()) out.state(label(id) + '.', id.state(), id.reason());
         B1Input.Response response = selected == null ? null : selected.inputResponse;
@@ -171,6 +201,8 @@ final class B1Report {
         boolean proxyObserved = response != null && response.inputToNextObservedFrameUs.eligible() > 0;
         out.put("causal_unmatched", proxyObserved ? response.unmatched : null);
         out.put("proxy_expired", proxyObserved ? response.expired : null);
+        out.put("proxy_full_frames_received", response == null ? null : response.fullFramesReceived);
+        out.put("proxy_dirty_frames_received", response == null ? null : response.dirtyFramesReceived);
         out.section = Section.MEMORY;
         out.memory(selected);
         out.section = Section.TARGETS;
@@ -385,7 +417,7 @@ final class B1Report {
         if (slot < 32) return Section.ICONS;
         if (slot >= 48 && slot < 60) return Section.ANIMATION;
         if (slot >= 64 && slot < 68 || slot >= 115 && slot < 120) return Section.INPUT;
-        if (slot < 75) return Section.FRAMES;
+        if (slot < 75 || slot >= 128) return Section.FRAMES;
         if (slot >= 77 && slot < 96) return Section.GUEST;
         if (slot < 112) return Section.GPU_RUNTIME;
         if (slot < 115) return Section.MEMORY;

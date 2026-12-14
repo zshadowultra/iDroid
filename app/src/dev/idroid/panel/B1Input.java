@@ -10,6 +10,7 @@ final class B1Input {
     private final B1Stats.Metric nextFrame = B1Stats.standaloneMetric();
     private final FrameCandidate[] candidates = new FrameCandidate[B1Stats.CORRELATION_CAPACITY];
     private long expired;
+    private long fullFramesReceived, dirtyFramesReceived;
     private int framesPending;
     private final Pending[] pending = new Pending[B1Stats.CORRELATION_CAPACITY];
     private long moveOrdinal, nextToken;
@@ -87,6 +88,13 @@ final class B1Input {
     }
 
     synchronized void frameReceived(Object owner, long atUs) {
+        frameReceived(owner, atUs, false);
+    }
+
+    // Full and dirty-strip receipts are equivalent next-frame evidence; the
+    // type counts stay separate so coverage can be reported per frame type.
+    synchronized void frameReceived(Object owner, long atUs, boolean dirty) {
+        if (dirty) dirtyFramesReceived++; else fullFramesReceived++;
         if (closed || framesPending == 0) return;
         for (FrameCandidate candidate : candidates) {
             if (candidate.owner == null || atUs <= candidate.enqueuedUs) continue;
@@ -134,18 +142,22 @@ final class B1Input {
     }
 
     synchronized Response snapshotResponse() {
-        return new Response(nextFrame.snapshot(), expired, historical.counter());
+        return new Response(nextFrame.snapshot(), expired, historical.counter(),
+                fullFramesReceived, dirtyFramesReceived);
     }
 
     static final class Response {
         final B1Stats.Metric inputToNextObservedFrameUs;
-        final long unmatched, expired, coalesced;
+        final long unmatched, expired, coalesced, fullFramesReceived, dirtyFramesReceived;
 
-        Response(B1Stats.Metric nextFrame, long expired, long coalesced) {
+        Response(B1Stats.Metric nextFrame, long expired, long coalesced,
+                 long fullFramesReceived, long dirtyFramesReceived) {
             this.inputToNextObservedFrameUs = nextFrame;
             this.unmatched = nextFrame.eligible();  // No sampled input can be matched causally.
             this.expired = expired;
             this.coalesced = coalesced;
+            this.fullFramesReceived = fullFramesReceived;
+            this.dirtyFramesReceived = dirtyFramesReceived;
         }
     }
 

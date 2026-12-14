@@ -176,11 +176,49 @@ fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
+# Component manifest and build variant (plan Package 5): a full Phone GPU
+# build carries host, runtime, compile helper, guest bundle and the Vulkan
+# adapter/shim; anything less is a reduced build and is named as one.
+# IDROID_APK_VARIANT=full-gpu makes a missing GPU component fail the build;
+# =reduced forces the reduced name; unset (auto) decides from what staged.
+component_state() { [ -e "$O/$1" ] && echo present || echo missing; }
+GPU_COMPONENTS="libgpuhost.so libreims_vgpu.so libreims_vgpu_compile.so libidroid_vulkan.so"
+gpu_complete=1
+for lib in $GPU_COMPONENTS; do
+  [ -f "$O/lib/arm64-v8a/$lib" ] || gpu_complete=0
+done
+[ -d "$O/assets/gpu/reims-graphics.bundle" ] || gpu_complete=0
+case "${IDROID_APK_VARIANT:-auto}" in
+  full-gpu)
+    [ "$gpu_complete" = 1 ] || { echo "build-apk.sh: IDROID_APK_VARIANT=full-gpu but GPU components are missing" >&2; exit 1; }
+    APK_VARIANT=full-gpu ;;
+  reduced) APK_VARIANT=reduced ;;
+  auto) [ "$gpu_complete" = 1 ] && APK_VARIANT=full-gpu || APK_VARIANT=reduced ;;
+  *) echo "build-apk.sh: unknown IDROID_APK_VARIANT=$IDROID_APK_VARIANT" >&2; exit 2 ;;
+esac
+{
+  echo "variant=$APK_VARIANT"
+  for lib in libikernel.so libidroidpanel.so libidroidrelay.so $GPU_COMPONENTS \
+      libvulkan_freedreno.so libvulkan_panfrost.so libfwprep.so; do
+    echo "$lib=$(component_state "lib/arm64-v8a/$lib")"
+  done
+  echo "reims-graphics.bundle=$(component_state assets/gpu/reims-graphics.bundle)"
+} > "$O/assets/component-manifest.txt"
+(cd "$O" && zip -q base.apk assets/component-manifest.txt)
+echo "$APK_VARIANT" > "$O/variant.txt"
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
-ls -l "$O/idroid.apk"
+APK_OUT="$O/idroid.apk"
+if [ "$APK_VARIANT" = reduced ]; then
+  APK_OUT="$O/idroid-reduced.apk"
+  mv "$O/idroid.apk" "$APK_OUT"
+fi
+ls -l "$APK_OUT"
+echo "build-apk.sh: variant $APK_VARIANT"
+echo "build-apk.sh: apk $APK_OUT"
+scripts/verify-apk-components.sh --"$APK_VARIANT" "$APK_OUT"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"

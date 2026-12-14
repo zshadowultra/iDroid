@@ -75,7 +75,7 @@ final class DisplayLink {
         } catch (UnsatisfiedLinkError ignored) { }
     }
 
-    /** How many frames the layer has been given, all told (0 where there is no layer). */
+    /** Buffer transactions submitted to the layer, all told; skipped frames never count. */
     static long frames() {
         if (!LOADED) return 0;
         try {
@@ -187,7 +187,23 @@ final class DisplayLink {
 
     private static native void setAlpha(float alpha);
 
+    /**
+     * Frame delivery stages, cumulative for this process: received, eligible, skipped,
+     * invalid, no-layer, submitted, committed, commit-observable (1/0). Null where the
+     * native library is absent. Committed is not physical presentation.
+     */
+    static long[] frameAccounting() {
+        if (!LOADED) return null;
+        try {
+            return frameAccountingNative();
+        } catch (UnsatisfiedLinkError ignored) {
+            return null;
+        }
+    }
+
     private static native long frameCount();
+
+    private static native long[] frameAccountingNative();
 
     private static native long frameSizeNative();
 

@@ -423,7 +423,16 @@ void* serve_client(void* arg) {
         hdr[3] = (dirty_h << 16) | (y0 & 0xFFFFu);
         const size_t byte_off = static_cast<size_t>(y0) * w * 4;
         const size_t byte_len = static_cast<size_t>(dirty_h) * w * 4;
-        if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data() + byte_off, byte_len)) break;
+        // Dirty strips get the same send timing and egress accounting as full
+        // frames, under their own stage so the two costs stay distinguishable.
+        PanelService service(b1p::panel_egress_service);
+        const auto send_timing = b1p::display_frame_begin(Stage::panel_send_dirty);
+        bool sent = write_all(fd, hdr, sizeof hdr, true) &&
+                    write_all(fd, out.data() + byte_off, byte_len, true);
+        b1p::display_frame_end(Stage::panel_send_dirty, send_timing, sent);
+        service.finish(sent);
+        b1p::add(sent ? b1p::frame_cpu_dirty_sent : b1p::frame_cpu_dirty_send_failed);
+        if (!sent) break;
         sent_dirty = true;
       }
     }
@@ -441,6 +450,7 @@ void* serve_client(void* arg) {
       bool sent = write_all(fd, hdr, sizeof hdr, true) && write_all(fd, out.data(), out.size(), true);
       b1p::display_frame_end(Stage::panel_send, send_timing, sent);
       service.finish(sent);
+      b1p::add(sent ? b1p::frame_cpu_full_sent : b1p::frame_cpu_full_send_failed);
       if (!sent) break;
     }
   }

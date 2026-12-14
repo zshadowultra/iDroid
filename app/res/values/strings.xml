@@ -367,6 +367,7 @@
     <string name="setting_refresh_desc_adaptive">Adaptive ProMotion: boosts up to 120 Hz during touch &amp; motion, steps down to 60 Hz when idle or warm.</string>
     <string name="setting_refresh_desc_fixed">Locked up to %1$d Hz cap (respects display hardware &amp; battery saver).</string>
     <string name="setting_refresh_adaptive">Adaptive</string>
+    <string name="setting_refresh_effective">Guest refresh at next boot: up to %1$d Hz.</string>
     <string name="setting_vsync">Hardware VSync (AChoreographer)</string>
     <string name="setting_vsync_desc">Drive iOS CADisplayLink from hardware display VSync timestamps.</string>
     <string name="setting_adpf">ADPF Performance Hints</string>

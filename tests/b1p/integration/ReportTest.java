@@ -72,7 +72,7 @@ public final class ReportTest {
             }
         }
         check(sections == SECTIONS.length, "missing metric family");
-        field(fields, "identity.b1p_version", "1");
+        field(fields, "identity.b1p_version", "2");
         field(fields, "integrity.snapshot_scope", "stable_per_metric_no_common_native_android_cut");
         check(fields.containsKey("integrity.summary_truncated"), "missing final integrity fields");
         return fields;
@@ -378,11 +378,17 @@ public final class ReportTest {
 
         B1Stats.Metric proxy = B1Stats.standaloneMetric();
         timing(proxy, 20_000, ESTIMATED, NEXT_CPU_PANEL_FRAME_RECEIPT_ONLY);
-        B1Input.Response response = new B1Input.Response(proxy.snapshot(), 0, 0);
+        B1Input.Response response = new B1Input.Response(proxy.snapshot(), 0, 0, 4, 6);
         Map<String, String> next = fixture("13-next-frame-proxy", timeline(java, response, memory(), phases(java, READY), READY,
                 null, null, true), nativeStats);
         field(next, "input.input_to_next_observed_frame_us.state", "estimated");
         field(next, "input.causal_unmatched", "1");
+        field(next, "input.proxy_full_frames_received", "4");
+        field(next, "input.proxy_dirty_frames_received", "6");
+        // No frame accounting in this fixture: stages are unavailable, never zero.
+        field(next, "frames.frame_accounting.cpu_dirty_received", "unavailable");
+        field(next, "frames.frame_accounting.gpu_display_submitted", "unavailable");
+        field(next, "frames.frame_accounting.surface_presented.state", "unavailable");
         field(next, "input.causal_matches.state", "unavailable");
     }
 

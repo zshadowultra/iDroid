@@ -88,6 +88,14 @@ final class B1Session {
         synchronized void animationEvent(B1Stats.Id id, B1Stats.Reason reason, long count) {
             if (session != null) session.animationEvent(id, reason, count);
         }
+
+        synchronized void panelConversion(boolean dirty, long us) {
+            if (session != null) session.panelConversion(dirty, us);
+        }
+
+        synchronized void frameRates(int guestHz, int requestedHz, int actualMillihz) {
+            if (session != null) session.frameRates(guestHz, requestedHz, actualMillihz);
+        }
     }
 
     /** The completed setup probe handed off at Start, consumed once by the next matching launch. */
@@ -227,6 +235,12 @@ final class B1Session {
     private int port;
     private String endReason;
     private volatile boolean firstFrameReceived;
+    // CPU panel frame accounting, split by type (guarded by this).
+    private long cpuFullReceived, cpuDirtyReceived, cpuFullInvalid, cpuDirtyInvalid;
+    private final B1Stats.Metric cpuFullConversionUs = B1Stats.standaloneMetric();
+    private final B1Stats.Metric cpuDirtyConversionUs = B1Stats.standaloneMetric();
+    private int guestHz, requestedDisplayHz, actualDisplayMillihz;
+    private final long[] displayAccountingBaseline = DisplayLink.frameAccounting();
     private boolean homeMarkerEligible;
     private long animationStartMs = MISSING;
     private long animationEndMs;
@@ -374,8 +388,42 @@ final class B1Session {
         if (endReason == null && markers[marker.ordinal()] == MISSING) markers[marker.ordinal()] = atUs;
     }
 
-    void panelFrameReceived() {
+    void panelFrameReceived(boolean dirty) {
+        synchronized (this) {
+            if (dirty) cpuDirtyReceived++; else cpuFullReceived++;
+        }
         if (!firstFrameReceived) observeFirstPanelFrame();
+    }
+
+    synchronized void panelFrameInvalid(boolean dirty) {
+        if (dirty) cpuDirtyInvalid++; else cpuFullInvalid++;
+    }
+
+    /** Sampled bitmap conversion cost on the panel reader thread, by frame type. */
+    synchronized void panelConversion(boolean dirty, long us) {
+        if (endReason != null || us < 0) return;
+        B1Stats.Metric metric = dirty ? cpuDirtyConversionUs : cpuFullConversionUs;
+        metric.recordEligible();
+        metric.recordDuration(us);
+        metric.recordObserved();
+        metric.coverage(B1Stats.State.SAMPLED, B1Stats.Reason.CANVAS_POST_ONLY);
+    }
+
+    /** Guest, requested Android and actual Android refresh, as last observed together. */
+    synchronized void frameRates(int guest, int requested, int actualMillihz) {
+        if (guest > 0) guestHz = guest;
+        if (requested > 0) requestedDisplayHz = requested;
+        if (actualMillihz > 0) actualDisplayMillihz = actualMillihz;
+    }
+
+    /** This session's slice of the process-cumulative native display accounting. */
+    private long[] displayAccountingDelta() {
+        long[] now = DisplayLink.frameAccounting();
+        if (now == null || displayAccountingBaseline == null || now.length != 8) return null;
+        long[] delta = new long[8];
+        for (int i = 0; i < 7; i++) delta[i] = Math.max(0, now[i] - displayAccountingBaseline[i]);
+        delta[7] = now[7];
+        return delta;
     }
 
     private synchronized void observeFirstPanelFrame() {
@@ -521,8 +569,14 @@ final class B1Session {
             lastExport.end(doneUs, phaseCounters(doneUs), "bounded_benchmark_snapshot_copied", true);
         }
         B1Phases.Snapshot phaseView = phases.snapshot(atUs, counters, lastExport, warmAttachment);
+        FrameAccounting frames;
+        synchronized (this) {
+            frames = new FrameAccounting(cpuFullReceived, cpuDirtyReceived, cpuFullInvalid,
+                    cpuDirtyInvalid, cpuFullConversionUs.snapshot(), cpuDirtyConversionUs.snapshot(),
+                    guestHz, requestedDisplayHz, actualDisplayMillihz, displayAccountingDelta());
+        }
         return new Timeline(this, markers.clone(), endReason, copy.readOnlyView(), inputResponse, memoryView,
-                memoryFailure, phaseView);
+                memoryFailure, phaseView, frames);
     }
 
     static final class ClockCalibration {
@@ -553,6 +607,31 @@ final class B1Session {
 
     private static native long nativeClockMonotonicNs();
 
+    /** One session's frame delivery stages. GPU stages are null where unobservable. */
+    static final class FrameAccounting {
+        final long cpuFullReceived, cpuDirtyReceived, cpuFullInvalid, cpuDirtyInvalid;
+        final B1Stats.Metric cpuFullConversionUs, cpuDirtyConversionUs;
+        final int guestHz, requestedDisplayHz, actualDisplayMillihz;
+        /** received, eligible, skipped, invalid, no-layer, submitted, committed, commit-observable. */
+        final long[] gpuDisplay;
+
+        FrameAccounting(long cpuFullReceived, long cpuDirtyReceived, long cpuFullInvalid,
+                        long cpuDirtyInvalid, B1Stats.Metric cpuFullConversionUs,
+                        B1Stats.Metric cpuDirtyConversionUs, int guestHz, int requestedDisplayHz,
+                        int actualDisplayMillihz, long[] gpuDisplay) {
+            this.cpuFullReceived = cpuFullReceived;
+            this.cpuDirtyReceived = cpuDirtyReceived;
+            this.cpuFullInvalid = cpuFullInvalid;
+            this.cpuDirtyInvalid = cpuDirtyInvalid;
+            this.cpuFullConversionUs = cpuFullConversionUs;
+            this.cpuDirtyConversionUs = cpuDirtyConversionUs;
+            this.guestHz = guestHz;
+            this.requestedDisplayHz = requestedDisplayHz;
+            this.actualDisplayMillihz = actualDisplayMillihz;
+            this.gpuDisplay = gpuDisplay;
+        }
+    }
+
     /** Stable reporting view. Marker values are microseconds and are null for missing evidence. */
     static final class Timeline {
         final UUID sessionId, launchRequestId;
@@ -572,20 +651,30 @@ final class B1Session {
         final String memoryFailure;
         final B1Phases.Snapshot phases;
         final B1NativeMetrics nativeMetrics;
+        final FrameAccounting frames;
         private final long[] markers;
 
         private Timeline(B1Session session, long[] markers, String endReason, B1Stats stats,
                          B1Input.Response inputResponse, B1Memory.Snapshot memory, String memoryFailure,
-                         B1Phases.Snapshot phases) {
+                         B1Phases.Snapshot phases, FrameAccounting frames) {
             this(session.launchId, markers, endReason, session.setupProbeAttemptId, session.setupProbeRefused,
                     session.buildVersionCode, session.buildVersionName, session.buildRevision, session.clock,
-                    stats, inputResponse, memory, memoryFailure, phases, session.nativeMetrics);
+                    stats, inputResponse, memory, memoryFailure, phases, session.nativeMetrics, frames);
         }
 
         Timeline(UUID launchId, long[] markers, String endReason, String probeAttemptId, boolean setupProbeRefused,
                  long buildVersionCode, String buildVersionName, String buildRevision, ClockCalibration clock,
                  B1Stats stats, B1Input.Response inputResponse, B1Memory.Snapshot memory, String memoryFailure,
                  B1Phases.Snapshot phases, B1NativeMetrics nativeMetrics) {
+            this(launchId, markers, endReason, probeAttemptId, setupProbeRefused, buildVersionCode,
+                    buildVersionName, buildRevision, clock, stats, inputResponse, memory, memoryFailure,
+                    phases, nativeMetrics, null);
+        }
+
+        Timeline(UUID launchId, long[] markers, String endReason, String probeAttemptId, boolean setupProbeRefused,
+                 long buildVersionCode, String buildVersionName, String buildRevision, ClockCalibration clock,
+                 B1Stats stats, B1Input.Response inputResponse, B1Memory.Snapshot memory, String memoryFailure,
+                 B1Phases.Snapshot phases, B1NativeMetrics nativeMetrics, FrameAccounting frames) {
             boolean started = markers[Marker.GUEST_CHILD_STARTED.ordinal()] != MISSING;
             sessionId = started ? launchId : null;
             launchRequestId = started ? null : launchId;
@@ -605,6 +694,7 @@ final class B1Session {
             this.memoryFailure = memoryFailure;
             this.phases = phases;
             this.nativeMetrics = started ? nativeMetrics : null;
+            this.frames = frames;
             this.markers = markers;
         }
 

@@ -26,7 +26,7 @@ int b1p_read_inventory(const char* path, uint64_t msb, uint64_t lsb, void* dst, 
 namespace b1p {
 // Also consumed by the C++17 GPU host. The snapshot implementation stays C++20.
 enum class FrameStage { gpu_control_post, gpu_copy_ack, gpu_image_acquire, gpu_relay_send,
-                        panel_scan, panel_send };
+                        panel_scan, panel_send, panel_send_dirty };
 struct FrameTiming { bool chosen; uint64_t begin_us; };
 FrameTiming display_frame_begin(FrameStage stage);
 void display_frame_end(FrameStage stage, FrameTiming timing, bool observed = true);

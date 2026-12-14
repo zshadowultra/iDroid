@@ -18,6 +18,23 @@ public final class PhoneDisplayTest {
             for (java.nio.file.Path p = cache; p.startsWith(root); p = p.getParent())
                 java.nio.file.Files.deleteIfExists(p);
         }
+        // Shared resolution: fresh Tier 1 (prefer2x) boots and displays 2x;
+        // a stored choice always wins, with no forced migration either way.
+        PhoneDisplay freshTier1 = PhoneDisplay.resolve(390, null, true, false);
+        if (freshTier1.scale != 2 || freshTier1.storedQuality
+                || !freshTier1.mode().equals("780x1688")) throw new AssertionError("fresh tier1");
+        PhoneDisplay freshFull = PhoneDisplay.resolve(390, null, false, false);
+        if (freshFull.scale != 3 || freshFull.storedQuality || !freshFull.standard())
+            throw new AssertionError("fresh full");
+        PhoneDisplay stored3 = PhoneDisplay.resolve(390, 3, true, false);
+        if (stored3.scale != 3 || !stored3.storedQuality) throw new AssertionError("stored 3 kept");
+        PhoneDisplay stored2 = PhoneDisplay.resolve(390, 2, false, false);
+        if (stored2.scale != 2 || !stored2.storedQuality) throw new AssertionError("stored 2 kept");
+        PhoneDisplay storedAuto = PhoneDisplay.resolve(390, PhoneDisplay.AUTO, true, true);
+        if (storedAuto.quality != PhoneDisplay.AUTO || storedAuto.scale != 2 || !storedAuto.storedQuality)
+            throw new AssertionError("stored auto saver");
+        if (PhoneDisplay.defaultQuality(true) != 2 || PhoneDisplay.defaultQuality(false) != 3)
+            throw new AssertionError("default quality");
         if (!new PhoneDisplay(-1, 0).standard()) throw new AssertionError();
         if (!new PhoneDisplay(390, 3).mode().equals("1170x2532")) throw new AssertionError();
         if (!new PhoneDisplay(390, 2).mode().equals("780x1688")) throw new AssertionError();

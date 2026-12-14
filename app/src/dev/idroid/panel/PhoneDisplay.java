@@ -7,12 +7,18 @@ final class PhoneDisplay {
     static final int AUTO = -1;
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
     final int points, quality, scale, width, height;
+    /** Whether quality came from a stored user choice rather than the device default. */
+    final boolean storedQuality;
 
     PhoneDisplay(int requested, int quality) {
         this(requested, quality, false);
     }
 
     PhoneDisplay(int requested, int quality, boolean saving) {
+        this(requested, quality, saving, true);
+    }
+
+    private PhoneDisplay(int requested, int quality, boolean saving, boolean storedQuality) {
         int valid = 390;
         for (int w : WIDTHS) if (w == requested) valid = w;
         points = valid;
@@ -21,6 +27,23 @@ final class PhoneDisplay {
         width = points * scale;
         // Round in points first so both backing scales have the same layout and even pixels.
         height = 2 * Math.round(points * 422f / 390f) * scale;
+        this.storedQuality = storedQuality;
+    }
+
+    /** The quality a fresh install boots with on this hardware class. */
+    static int defaultQuality(boolean prefer2x) {
+        return prefer2x ? 2 : 3;
+    }
+
+    /**
+     * The one resolution selection Settings and Kernel share: a stored quality
+     * always wins (no forced migration), otherwise the hardware default applies.
+     * AUTO resolves against Battery Saver at boot. The result exposes the
+     * effective points, scale and guest pixel dimensions either way.
+     */
+    static PhoneDisplay resolve(int points, Integer storedQuality, boolean prefer2x, boolean saving) {
+        if (storedQuality != null) return new PhoneDisplay(points, storedQuality, saving, true);
+        return new PhoneDisplay(points, defaultQuality(prefer2x), saving, false);
     }
 
     String spec() { return mode() + "@" + scale; }

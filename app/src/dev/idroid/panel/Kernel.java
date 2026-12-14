@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.content.Context;
-import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -135,22 +134,12 @@ final class Kernel {
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            // On 8 GB / Tier 1 mobile GPUs (e.g. Mali-G610 MC4), default to @2x (780x1688@2)
-            // matching the lowest-resource iOS 27 iPhones (iPhone 11 / SE 3rd gen) unless the user
-            // explicitly chose a scale: 2.25x fewer pixels, 2.25x less IOSurface RAM, and 2.25x
-            // faster Liquid Glass / CPU fallback while preserving the identical 390x844 pt layout.
-            boolean prefer2x = cfg.lowRamMode
-                    || DeviceProfile.probeHardware(c).gpuTier == DeviceProfile.GpuTier.TIER_1_ENTRY
-                    || DeviceProfile.GPU_CPU.equals(cfg.gpuMode);
-            int defaultScale = prefer2x ? 2 : 3;
-            int quality = prefs.contains(PhoneDisplay.SCALE)
-                    ? prefs.getInt(PhoneDisplay.SCALE, defaultScale)
-                    : defaultScale;
+            // Shared with Settings (DeviceProfile.effectivePhoneDisplay): on 8 GB / Tier 1
+            // mobile GPUs (e.g. Mali-G610 MC4) a fresh install defaults to @2x (780x1688@2)
+            // unless the user explicitly chose a scale; a stored choice is never migrated.
             // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
-            PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
             try {
-                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
-                        power != null && power.isPowerSaveMode()).effective(extra);
+                display = DeviceProfile.effectivePhoneDisplay(c, cfg).effective(extra);
             } catch (IllegalArgumentException e) {
                 session.calibrateClock();
                 B1Session.launchFailed(session, "invalid_phone_display_option");

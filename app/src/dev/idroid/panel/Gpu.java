@@ -806,12 +806,26 @@ final class Gpu {
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, small);
-        if (cfg.refreshCapHz > 0) allowed = Math.min(allowed, cfg.refreshCapHz);
-        int limit = RefreshMode.current(c).hz;
-        if (limit > 0 && allowed > limit) allowed = limit;
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        int effective = effectiveRefreshHz(allowedRate(c, small), cfg.refreshCapHz,
+                RefreshMode.current(c).hz);
+        if (effective > 0) Collections.addAll(o, "--refresh", String.valueOf(effective));
         return o;
+    }
+
+    /**
+     * Requested-versus-effective guest refresh: the display's allowed rate,
+     * lowered by the Settings cap and the refresh-mode limit. 0 where no rate
+     * is worth passing. Pure, so Settings and boot agree on the same number.
+     */
+    static int effectiveRefreshHz(float allowed, int refreshCapHz, int refreshModeLimitHz) {
+        if (refreshCapHz > 0) allowed = Math.min(allowed, refreshCapHz);
+        if (refreshModeLimitHz > 0 && allowed > refreshModeLimitHz) allowed = refreshModeLimitHz;
+        return allowed >= 10 ? Math.round(allowed) : 0;
+    }
+
+    /** The guest refresh the next boot will request, for Settings/diagnostics. */
+    static int effectiveGuestHz(Context c, DeviceProfile.Config cfg) {
+        return effectiveRefreshHz(allowedRate(c, false), cfg.refreshCapHz, RefreshMode.current(c).hz);
     }
 
     /**

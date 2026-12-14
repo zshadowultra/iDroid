@@ -454,6 +454,44 @@ final class DeviceProfile {
         return cfg;
     }
 
+    /** Whether this hardware/config class defaults to the 2x guest display. */
+    static boolean prefer2x(Config cfg, HardwareInfo hw) {
+        return cfg.lowRamMode || hw.gpuTier == GpuTier.TIER_1_ENTRY || GPU_CPU.equals(cfg.gpuMode);
+    }
+
+    /**
+     * The effective phone display for the next boot, resolved exactly as Kernel
+     * resolves it (before any ikernel.args override): Settings shows this, so a
+     * fresh Tier 1 install displays the 2x it will actually boot at.
+     */
+    static PhoneDisplay effectivePhoneDisplay(Context c, Config cfg) {
+        SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        Integer stored = prefs.contains(PhoneDisplay.SCALE)
+                ? prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.AUTO) : null;
+        boolean saving = false;
+        if (stored != null && stored == PhoneDisplay.AUTO) {
+            android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
+            saving = power != null && power.isPowerSaveMode();
+        }
+        return PhoneDisplay.resolve(prefs.getInt(PhoneDisplay.WIDTH, 390), stored,
+                prefer2x(cfg, probeHardware(c)), saving);
+    }
+
+    /** Persisted preferences Auto preserves over its hardware defaults (plan 3.3). */
+    static String autoOverrides(Context c) {
+        SharedPreferences sp = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String[] keys = {"refresh_cap_hz", "active_driver_id", "hw_video_decode",
+                "wait_spin_us_override", "fast_launch_enabled", "patch_offset_cache",
+                "auto_bake_shaders", "idle_pso_prewarm", "boot_settings_icon", "pinned_corner_pill"};
+        StringBuilder sb = new StringBuilder();
+        for (String key : keys) {
+            if (!sp.contains(key)) continue;
+            if (sb.length() > 0) sb.append(',');
+            sb.append(key).append('=').append(sp.getAll().get(key));
+        }
+        return sb.length() == 0 ? "none" : sb.toString();
+    }
+
     static void save(Context c, Config cfg) {
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean("initialized", true)
@@ -708,7 +746,20 @@ final class DeviceProfile {
             bundle = false;
         }
         sb.append(",reims-graphics.bundle=").append(bundle ? "present" : "missing");
+        sb.append(",variant=").append(apkVariant(c));
         return sb.toString();
+    }
+
+    /** Build variant from the packaged component manifest; reduced builds say so. */
+    static String apkVariant(Context c) {
+        try (java.io.InputStream in = c.getAssets().open("component-manifest.txt")) {
+            byte[] bytes = new byte[4096];
+            int n = in.read(bytes);
+            String text = new String(bytes, 0, Math.max(0, n), java.nio.charset.StandardCharsets.UTF_8);
+            for (String line : text.split("\n"))
+                if (line.startsWith("variant=")) return line.substring("variant=".length()).trim();
+        } catch (Exception ignored) { }
+        return "unknown";
     }
 
     static String primaryAbi() {
@@ -731,6 +782,21 @@ final class DeviceProfile {
         sb.append("RAM: ").append(hw.ramMb).append(" MB -> ").append(hw.ramTier.label).append("\n");
         sb.append("CPU: ").append(hw.cpuTopologySummary()).append("\n");
         sb.append("Active Profile: ").append(cfg.preset.id).append("\n");
+        if (cfg.preset == Preset.AUTO)
+            sb.append("Auto persisted overrides: ").append(autoOverrides(c)).append("\n");
+        PhoneDisplay display = effectivePhoneDisplay(c, cfg);
+        sb.append("Guest display: requested_quality=")
+                .append(display.quality == PhoneDisplay.AUTO ? "auto" : display.quality + "x")
+                .append(display.storedQuality ? " (stored)" : " (device default)")
+                .append(" effective=").append(display.spec())
+                .append(" points=").append(display.points)
+                .append(" pixels=").append(display.mode()).append("\n");
+        int effectiveHz = Gpu.effectiveGuestHz(c, cfg);
+        sb.append("Guest refresh: requested_cap=")
+                .append(cfg.refreshCapHz == 0 ? "adaptive" : cfg.refreshCapHz + " Hz")
+                .append(" refresh_mode_limit=").append(Gpu.RefreshMode.current(c).hz)
+                .append(" effective_next_boot_hz=")
+                .append(effectiveHz > 0 ? effectiveHz : "unknown").append("\n");
         sb.append("GPU Mode: ").append(cfg.gpuMode)
                 .append(" | Glass: ").append(String.format(Locale.US, "%.3fx", cfg.glassScale))
                 .append(cfg.glassAdaptive ? " (adaptive)" : " (fixed)")

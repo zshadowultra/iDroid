@@ -372,8 +372,9 @@ public final class SettingsActivity extends Activity {
         }
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+            // Resolved exactly as boot resolves it: a fresh Tier 1 install shows
+            // the 2x it will boot at, not a nominal 3x (plan Package 5).
+            PhoneDisplay display = DeviceProfile.effectivePhoneDisplay(this, DeviceProfile.load(this));
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
@@ -397,9 +398,11 @@ public final class SettingsActivity extends Activity {
         cfg = DeviceProfile.load(this);
         LinearLayout refreshCard = heroCard(getString(R.string.setting_refresh_cap));
         TextView refreshDesc = new TextView(this);
-        refreshDesc.setText(cfg.refreshCapHz == 0
+        int effectiveHz = Gpu.effectiveGuestHz(this, cfg);
+        refreshDesc.setText((cfg.refreshCapHz == 0
                 ? getString(R.string.setting_refresh_desc_adaptive)
-                : getString(R.string.setting_refresh_desc_fixed, cfg.refreshCapHz));
+                : getString(R.string.setting_refresh_desc_fixed, cfg.refreshCapHz))
+                + (effectiveHz > 0 ? " " + getString(R.string.setting_refresh_effective, effectiveHz) : ""));
         refreshDesc.setTextColor(GREY);
         refreshDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         refreshDesc.setPadding(0, 0, 0, dp(10));
@@ -645,7 +648,10 @@ public final class SettingsActivity extends Activity {
 
     /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
     private String qualityLabel(PhoneDisplay mode) {
-        if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
+        if (mode.quality == PhoneDisplay.AUTO)
+            return getString(R.string.phone_quality_auto_resolved, mode.scale, mode.mode());
+        if (!mode.storedQuality)
+            return getString(R.string.phone_quality_default, mode.scale, mode.mode());
         String label = mode.scale + "× · " + mode.mode();
         return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;
     }
