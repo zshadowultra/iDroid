@@ -91,6 +91,7 @@
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
+#include "diagnostics/b1p_shared.h"
 #include "gpu_link.h"
 
 #include "device_profile.h"
@@ -511,9 +512,30 @@ void say(const char* fmt, ...) {
   } else {
     fprintf(stderr, "gpu-host: %s\n", line);
   }
-  fflush(stderr);
   va_end(again);
+  fflush(stderr);
 }
+
+char g_attempt[49] = "unknown";
+
+using StartupClock = std::chrono::steady_clock;
+
+StartupClock::time_point stage_begin(const char* name) {
+  say("stage name=%s phase=begin", name);
+  return StartupClock::now();
+}
+
+void stage_end(const char* name, StartupClock::time_point begin, const char* result) {
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::microseconds>(StartupClock::now() - begin);
+  say("stage name=%s phase=end elapsed_us=%lld result=%s", name, (long long)elapsed.count(), result);
+}
+
+int terminal(const char* result, int code) {
+  say("terminal result=%s exit_code=%d", result, code);
+  return code;
+}
+
 #define VERBOSE(...) \
   do { \
     if (g_verbose) say(__VA_ARGS__); \
@@ -818,10 +840,17 @@ class Host {
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
-    const auto t0 = std::chrono::steady_clock::now();
+    say("admission mapped_surface_mib=%llu window=%d", (unsigned long long)(ram_size_ >> 20),
+        config.window != nullptr);
+    // The runtime's actual device detection and opening happen within this single call.
+    say("stage name=runtime_device_detection coverage=unavailable reason=inside_device_create");
+    const auto t0 = stage_begin("device_create");
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     const auto init_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::chrono::duration_cast<std::chrono::milliseconds>(StartupClock::now() - t0).count();
+    const char* create_result = status != RVG_OK ? "failed" : device_ ? "ok" : "no_device";
+    stage_end("device_create", t0, create_result);
+    say("device-create status=%u result=%s", status, create_result);
     if (status != RVG_OK || !device_) {
       say("no graphics device (status %u, %lld ms)", status, (long long)init_ms);
       return false;
@@ -877,6 +906,13 @@ class Host {
     });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
+    if (info.version == RGFX_DEVICE_INFO_VERSION && info.name_len) {
+      const int name_len = static_cast<int>(std::min<size_t>(info.name_len, sizeof info.name));
+      say("device source=runtime coverage=measured name=\"%.*s\"", name_len,
+          reinterpret_cast<const char*>(info.name));
+    } else {
+      say("device source=runtime coverage=unavailable reason=device_info_name_unavailable");
+    }
     // A context's units hold twice the device's largest buffer.
     context_units_ = rgfxContextUnitsFor(
         info.version == RGFX_DEVICE_INFO_VERSION ? info.sizes[RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH] : 0);
@@ -900,7 +936,7 @@ class Host {
     g_stopping.store(true, std::memory_order_release);
     bool clean = rvg_quiesce_for_exit(timeout_ms);
     fprintf(stderr, "gpu-host: quiesced (%s)\n", clean ? "clean" : "not clean");
-    _exit(0);
+    _exit(terminal(clean ? "sigterm_quiesced" : "sigterm_quiesce_incomplete", 0));
   }
 
   // One connection, to its end.
@@ -978,7 +1014,7 @@ class Host {
           FgActivityGuard fg_guard;
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0);
+                              rq.scalars_in > 2 ? rq.in[2] : 0, rq.scalars_in > 3 && rq.in[3] == 1);
           break;
         }
         case gpulink::kSurfaceRam:
@@ -2302,6 +2338,7 @@ class Host {
           if (g_trace)
             say("pub %s: producer %llu flags %llu rung %d at %.2f, write took %.2f", c.name.c_str(),
                 (unsigned long long)in[1], (unsigned long long)in[2], rings, before, trace_now_ms() - before);
+          if (kept) b1p::gpu_queue_published();
           out[1] = kept ? 1 : 0;
         }
         out[0] = count;
@@ -2638,12 +2675,18 @@ class Host {
 
   bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer) {
     const uint64_t data = q.create.complete_data_size;
-    if (!data || producer - q.last_producer > data) return false;  // (overrun: nothing to read whole)
+    if (!data || producer - q.last_producer > data) {
+      b1p::gpu_completion_gap();
+      return false;
+    }
     bool moved = false;
     for (uint64_t at = q.last_producer; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
-      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) break;
+      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) {
+        b1p::gpu_completion_gap();
+        break;
+      }
       if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
@@ -2662,8 +2705,17 @@ class Host {
         if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
           if (done.gpu_end_ns > 0) c.last_gpu_done_ns.store(done.gpu_end_ns, std::memory_order_release);
+          if (words[1] <= producer - at) {
+            b1p::gpu_completion(true, done.status == RGFX_CB_OK, done.gpu_start_ns, done.gpu_end_ns);
+            static std::atomic<bool> confirmed{false};
+            if (!confirmed.load(std::memory_order_relaxed) && done.status == RGFX_CB_OK && done.gpu_start_ns &&
+                done.gpu_end_ns >= done.gpu_start_ns && b1p::enabled() && !confirmed.exchange(true))
+              say("first_guest_gpu_command_ok attempt=%s mono_us=%llu gpu_start_ns=%llu gpu_end_ns=%llu", g_attempt,
+                  (unsigned long long)b1p::monotonic_us(), (unsigned long long)done.gpu_start_ns,
+                  (unsigned long long)done.gpu_end_ns);
+          } else b1p::gpu_completion_gap();
           note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
-        }
+        } else b1p::gpu_completion(false, false, 0, 0);
         if (g_verbose && words[1] >= sizeof done) {
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
           if (g_trace) {
@@ -3564,7 +3616,7 @@ class Host {
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
   // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
   // took from there to the window's picture to the frame hint (frame_hint.hpp).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, bool sample) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -3574,9 +3626,19 @@ class Host {
     const auto p_start = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
+    using Stage = b1p::FrameStage;
+    const uint64_t post_begin = sample ? b1p::monotonic_us() : b1p::missing_time;
     const uint64_t seqno = post_present(surface);
+    const uint64_t post_end = sample ? b1p::monotonic_us() : b1p::missing_time;
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     display_out_->note_presented();
+    // Serialized by present_lock_. A control-ring submission, before the copy acknowledgement.
+    static bool submitted = false;
+    if (!submitted && b1p::enabled()) {
+      submitted = true;
+      say("first_guest_display_post attempt=%s mono_us=%llu seq=%llu", g_attempt, (unsigned long long)b1p::monotonic_us(),
+          (unsigned long long)seqno);
+    }
     const auto p_cpu_end = std::chrono::steady_clock::now();
     copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
                            [&] { return pending->second != CopyState::kPending; });
@@ -3584,12 +3646,19 @@ class Host {
     copies_.erase(pending);
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
     const bool drawn = state == CopyState::kDrawn;
-    if (drawn)
+    if (drawn) {
       *copied = 1;
-    else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
+      static bool acknowledged = false;
+      if (!acknowledged && b1p::enabled()) {
+        acknowledged = true;
+        say("first_guest_display_copy attempt=%.48s mono_us=%llu seq=%llu",
+            g_attempt, (unsigned long long)b1p::monotonic_us(), (unsigned long long)seqno);
+      }
+    } else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     const auto p_gpu_end = std::chrono::steady_clock::now();
+    const uint64_t ack_end = sample && drawn ? b1p::monotonic_us() : b1p::missing_time;
     const int64_t cpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_cpu_end - p_start).count();
     const int64_t gpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_gpu_end - p_cpu_end).count();
     const int64_t target_ns = display_out_->vsync_period_ns() > 0 ? display_out_->vsync_period_ns() : 16666666ll;
@@ -3600,6 +3669,12 @@ class Host {
       g_gpu_adpf.report_frame(cpu_ns, gpu_ns, target_ns);
       if (cpu_ns + gpu_ns > target_ns * 2)
         g_gpu_adpf.notify_spike(cpu_ns > target_ns, gpu_ns > target_ns);
+    }
+    b1p::display_frame_expected(Stage::gpu_control_post, sample);
+    b1p::display_frame_expected(Stage::gpu_copy_ack, sample);
+    if (sample) {
+      b1p::display_frame_span(Stage::gpu_control_post, post_begin, post_end);
+      b1p::display_frame_span(Stage::gpu_copy_ack, post_end, ack_end);
     }
     if (drawn && since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
@@ -3967,7 +4042,7 @@ static void start_signal_thread() {
       if (sig == SIGTERM || sig == SIGINT) {
         if (!started.load(std::memory_order_acquire)) {
           fprintf(stderr, "gpu-host: signal %d before the host started: exiting\n", sig);
-          _exit(0);
+          _exit(terminal("sigterm_before_start", 0));
         }
         fprintf(stderr, "gpu-host: signal %d: quiescing, then exiting\n", sig);
         Host::shutdown_gracefully(2500);
@@ -4012,7 +4087,14 @@ static bool use_driver(const char* dir) {
 }
 
 int main(int argc, char** argv) {
+  if (const char* attempt = getenv("IDROID_B1P_ATTEMPT")) {
+    snprintf(g_attempt, sizeof g_attempt, "%.48s", attempt);
+    say("attempt=%s", g_attempt);
+  }
+  say("starting pid=%ld", (long)getpid());
   start_signal_thread();
+  b1p_attach_from_env(0, 0);
+  b1p::init_display_frames();
   const char* relay = nullptr;
   const char* shaders_dir = nullptr;
   const char* cache_dir = nullptr;
@@ -4059,7 +4141,7 @@ int main(int argc, char** argv) {
       if (!value) {
         fprintf(stderr, "gpu-host: --env takes NAME=VALUE\n");
         free(pair);
-        return 2;
+        return terminal("invalid_env_argument", 2);
       }
       *value = 0;
       setenv(pair, value + 1, 1);
@@ -4119,21 +4201,31 @@ int main(int argc, char** argv) {
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
-    return 2;
+    return terminal("invalid_arguments", 2);
   }
   if (shaders_dir && shaders_dir[0]) setenv("IDROID_SHADERS_DIR", shaders_dir, 1);
   if (cache_dir && cache_dir[0]) setenv("IDROID_SHADER_CACHE_DIR", cache_dir, 1);
   setenv("IDROID_HW_VIDEO_DECODE", hw_video_enabled ? "1" : "0", 1);
   setenv("IDROID_IDLE_PSO_PREWARM", g_prewarm_pso ? "1" : "0", 1);
 
+  const auto driver_begin = stage_begin("driver_selection");
   static idroid::driver::DriverLoadResult g_vulkan_driver =
       idroid::driver::init_vulkan_driver(vulkan_driver);
+  stage_end("driver_selection", driver_begin,
+            g_vulkan_driver.used_fallback ? "fallback" : idroid::driver::mode_name(g_vulkan_driver.mode));
+  say("admission loader=%s fallback=%d shim_requested=%d profile=%s",
+      idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.used_fallback, driver != nullptr,
+      profile_auto ? "auto" : "off");
   say("vulkan-driver: mode=%s name=\"%s\" fallback=%d (%s)",
       idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.driver_name.c_str(),
       g_vulkan_driver.used_fallback ? 1 : 0, g_vulkan_driver.detail.c_str());
 
+  const auto decoder_begin = stage_begin("decoder_init");
   const idroid::video::HardwareVideoCaps hw_video_caps =
       idroid::video::probe_hardware_decoders(hw_video_enabled);
+  const bool hardware_decoder = hw_video_caps.h264_hw || hw_video_caps.hevc_hw;
+  stage_end("decoder_init", decoder_begin,
+            !hw_video_caps.enabled ? "disabled" : hardware_decoder ? "hardware_available" : "cpu_fallback");
   say("hw-video: enabled=%d mediandk=%d h264=%d(%s) hevc=%d(%s) (%s)",
       hw_video_caps.enabled ? 1 : 0, hw_video_caps.mediandk_available ? 1 : 0,
       hw_video_caps.h264_hw ? 1 : 0,
@@ -4143,13 +4235,30 @@ int main(int argc, char** argv) {
       hw_video_caps.detail.c_str());
 
   if (profile_auto) {
+    // The profile combines a Vulkan probe with RAM, CPU, and storage detection.
+    const auto profile_begin = stage_begin("device_profile_detection");
     idroid::profile::DeviceProfile detected = idroid::profile::DeviceProfile::detect_current(cache_dir);
+    stage_end("device_profile_detection", profile_begin,
+              detected.vulkan.probed ? "vulkan_probed" : "vulkan_unavailable");
     detected.custom_driver_mode = idroid::driver::mode_name(g_vulkan_driver.mode);
     detected.custom_driver_name = g_vulkan_driver.driver_name;
     detected.hw_video_enabled = hw_video_caps.enabled;
     detected.hw_video_h264 = hw_video_caps.h264_hw;
     detected.hw_video_hevc = hw_video_caps.hevc_hw;
     detected.export_env();
+    // This is the profile's first physical device, before any --driver shim.
+    const auto& vk = detected.vulkan;
+    say("admission profile_probed=%d core_queried=%d reason=%.150s", vk.probed,
+        vk.core_features_queried, detected.reason.c_str());
+    if (vk.probed) {
+      say("admission source=profile tier=%u vendor=%x device=%x driver_version=%u api=%u name=%.96s",
+          static_cast<unsigned>(detected.gpu_tier), vk.vendor_id, vk.device_id, vk.driver_version,
+          vk.api_version, vk.device_name.c_str());
+      if (vk.core_features_queried) say("admission source=profile shaderInt64=%d", vk.shader_int64);
+      if (vk.extended_features_queried)
+        say("admission source=profile_estimate bufferDeviceAddress=%d timelineSemaphore=%d synchronization2=%d nullDescriptor=%d",
+            vk.buffer_device_address, vk.timeline_semaphore, vk.synchronization2, vk.null_descriptor);
+    }
     g_wait_spin_us = detected.wait_spin_us;
     if (!surface_ram_explicit && detected.recommended_surface_ram_mib > 0) {
       surface_ram_mib = detected.recommended_surface_ram_mib;
@@ -4159,6 +4268,8 @@ int main(int argc, char** argv) {
       (void)detected.write_json(json_path.c_str());
     }
     say("device-profile: %s", detected.describe().c_str());
+  } else {
+    say("stage name=device_profile_detection coverage=not_exercised reason=profile_off");
   }
   if (const char* env_spin = getenv("IDROID_WAIT_SPIN_US")) {
     const long v = strtol(env_spin, nullptr, 10);
@@ -4166,14 +4277,19 @@ int main(int argc, char** argv) {
   }
   apply_big_core_affinity();
   if (g_frame_hint) g_gpu_adpf.register_current_thread();
-  if (driver && !use_driver(driver)) return 1;
+  if (driver) {
+    const auto shim_begin = stage_begin("driver_shim_load");
+    const bool loaded = use_driver(driver);
+    stage_end("driver_shim_load", shim_begin, loaded ? "ok" : "failed");
+    if (!loaded) return terminal("driver_shim_failed", 1);
+  }
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
   const size_t len = strlen(path);
   if (len == 0 || len >= sizeof addr.sun_path) {
     say("a socket name of %zu bytes", len);
-    return 2;
+    return terminal("invalid_socket_name", 2);
   }
   memcpy(addr.sun_path, path, len);
   socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len);
@@ -4185,7 +4301,7 @@ int main(int argc, char** argv) {
   if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
       listen(listener, 64) != 0) {
     say("cannot listen on %s: %s", path, strerror(errno));
-    return 1;
+    return terminal("listen_failed", 1);
   }
   threads::install();
   static Host host;
@@ -4207,16 +4323,31 @@ int main(int argc, char** argv) {
         thermal, trim, static_cast<double>(glass_permille) / 1000.0, hz);
   });
   if (relay && !display.start(mode_width, mode_height, relay, afbc_enabled)) relay = nullptr;
+  auto setting = [](const char* key) {
+    const char* value = getenv(key);
+    return value ? value : "unset";
+  };
+  say("admission surface_mib=%llu relay=%d prewarm=%d afbc=%d spin_us=%u "
+      "env_scale=%.12s adaptive=%.5s replacement=%.5s attachment=%.24s small=%.5s tiered=%.5s",
+      (unsigned long long)surface_ram_mib, relay != nullptr, g_prewarm_pso, afbc_enabled, g_wait_spin_us,
+      setting("IDROID_LIQUID_GLASS_SCALE"), setting("IDROID_LIQUID_GLASS_ADAPTIVE"), setting("IDROID_SHADER_REPLACE"),
+      setting("IDROID_ATTACHMENT_READ_MODE"), setting("M2V_SMALL_FLOOR"), setting("M2V_TIERED_FLOOR"));
+  say("admission shader_dir_enabled=%d kawase=%.5s transient_blur=%.5s fast_launch=%.5s thermal=%.16s",
+      getenv("IDROID_SHADERS_DIR") && strcmp(setting("IDROID_SHADERS_DIR"), "0") != 0,
+      setting("IDROID_KAWASE_GLASS"), setting("IDROID_TRANSIENT_BLUR"), setting("IDROID_FAST_LAUNCH"),
+      setting("IDROID_THERMAL_POLICY"));
   say("probe-start: opening Vulkan device (surface_ram=%llu MiB tiered=%s small=%s)",
       static_cast<unsigned long long>(surface_ram_mib),
       getenv("M2V_TIERED_FLOOR") ? getenv("M2V_TIERED_FLOOR") : "unset",
       getenv("M2V_SMALL_FLOOR") ? getenv("M2V_SMALL_FLOOR") : "unset");
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) {
     say("probe-failed: graphics host failed to initialize on %s", path);
-    return 1;
+    return terminal("host_start_failed", 1);
   }
   g_signal_host.store(&host, std::memory_order_release);
   started.store(true, std::memory_order_release);
+  if (!g_probe_bench) b1p::gpu_host_ready();
+  say("ready");
   say("listening on %s", path);
   if (g_prewarm_pso && cache_dir && cache_dir[0]) {
     std::thread(run_idle_pso_prewarm, std::string(cache_dir)).detach();
@@ -4224,9 +4355,10 @@ int main(int argc, char** argv) {
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
+      if (g_stopping.load(std::memory_order_acquire)) return terminal("listener_stopped", 0);
       if (errno == EINTR) continue;
       say("accept: %s", strerror(errno));
-      return 1;
+      return terminal("accept_failed", 1);
     }
     std::thread([fd] { host.serve(fd); }).detach();
   }

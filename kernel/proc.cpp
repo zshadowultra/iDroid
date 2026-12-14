@@ -32,6 +32,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "diagnostics/b1p_shared.h"
 #include "ipc.h"
 #include "kevent.h"
 #include "loader.h"
@@ -59,6 +60,7 @@ const char* g_panel_env = nullptr;
 namespace {
 
 namespace d = idroid::darwin;
+static_assert(kMaxProcs == b1p::process_slots);
 
 pid_t fork_guest() {
   aio::before_fork();
@@ -82,6 +84,8 @@ pid_t fork_guest() {
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   aio::after_fork(child == 0);
+  if (child > 0) b1p::add(b1p::guest_births);
+  else if (child < 0) b1p::add(b1p::guest_birth_failures);
   errno = saved_errno;
   return child;
 }
@@ -162,6 +166,23 @@ void hold_image(const char* gpath) {
   self().image = img;
 }
 
+// Called during first-process initialization or under the existing process-table lock.
+void observe_live(Proc& p) {
+  if (b1p::enabled() && !p.exited)
+    b1p::process_seen(&p - g->procs, p.host_pid, p.pid, b1p::monotonic_us());
+}
+
+void observe_exit(Proc& p) {
+  if (!p.exited) b1p::process_gone(&p - g->procs, p.pid, true);
+}
+
+trap::Sys no_birth_slot() {
+  b1p::add(b1p::guest_birth_failures);
+  b1p::add(b1p::guest_process_slots_dropped);
+  b1p::add(b1p::slot_exhausted);
+  return trap::Sys::fail(d::EAGAIN_);
+}
+
 // Under the process lock, claim the task once. The IPC slot and the process
 // table entry have independent lifetimes. Destroy the task after unlocking.
 int take_task(Proc& p) {
@@ -172,12 +193,14 @@ int take_task(Proc& p) {
 
 // A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
 // or a concurrent wait4 may already have retired the task or the process.
-void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
+void discard_child(int pslot, int slot, int32_t pid, pid_t host, bool exit_observed = false) {
   int task;
   {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
     if (!p.used || p.pid != pid || p.host_pid != host || p.task != slot) return;
+    // A nonzero host was actually created. This cleanup can also follow a failed wait.
+    if (host > 0) b1p::process_gone(pslot, pid, !p.exited && exit_observed);
     p.exited = true;
     p.used = false;
     task = take_task(p);
@@ -342,6 +365,12 @@ void init_first(int32_t pid) {
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
   g_self = 0;
+  for (b1p::MetricId id : {b1p::guest_birth_attempts, b1p::guest_births, b1p::guest_birth_failures,
+                           b1p::guest_process_slots_dropped})
+    b1p::declare(id, b1p::State::measured);
+  for (b1p::MetricId id : {b1p::guest_exits, b1p::guest_live_observed, b1p::guest_live_peak})
+    b1p::declare(id, b1p::State::sampled, b1p::Reason::process_table_exit_observations);
+  observe_live(p);
 }
 
 int32_t self_pid() { return self().pid; }
@@ -477,7 +506,14 @@ void pin_to_p_cores() {
   }
 }
 
-void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
+void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in,
+                bool initial_image) {
+  const bool record_bootstrap = initial_image && b1p::enabled();
+  const uint64_t bootstrap_begin = record_bootstrap ? b1p::monotonic_us() : b1p::missing_time;
+  if (record_bootstrap) {
+    b1p::observe(b1p::guest_bootstrap_begin, bootstrap_begin);
+    b1p::begin_stage(b1p::guest_bootstrap);
+  }
   // Copy everything that may live in the old image first.
   char path_buf[1024];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -562,6 +598,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
+  if (record_bootstrap) {
+    const uint64_t bootstrap_end = b1p::monotonic_us();
+    b1p::observe(b1p::guest_bootstrap_end, bootstrap_end);
+    b1p::finish_stage(b1p::guest_bootstrap, bootstrap_begin, bootstrap_end);
+  }
   idroid_enter_guest_regs(&r.x[0]);
 }
 
@@ -572,6 +613,7 @@ void on_exit(int status) {
   {
     shm::Hold h(g->lock);
     self().status = status;
+    observe_exit(self());
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
     if (Proc* parent = by_pid(self().ppid))
       __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
@@ -774,6 +816,7 @@ bool poll_children() {
       logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
+      observe_exit(p);
       p.exited = true;
       task = take_task(p);
     }
@@ -937,15 +980,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
     }
   } else {
+    b1p::add(b1p::guest_birth_attempts);
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
     pslot = -1;
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
-    if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (pslot < 0) return no_birth_slot();
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
-    if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (slot < 0) return no_birth_slot();
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
@@ -1014,7 +1058,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
-      if (p.used && p.pid == pid) p.host_pid = host;
+      if (p.used && p.pid == pid) {
+        p.host_pid = host;
+        observe_live(p);
+      }
     }
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
@@ -1023,8 +1070,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         if (proc::pgid_of(pid) != want_pgid) {
           ::kill(host, SIGKILL);
           int st = 0;
-          while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
-          discard_child(pslot, slot, pid, host);
+          pid_t waited;
+          while ((waited = waitpid(host, &st, 0)) < 0 && errno == EINTR) {}
+          discard_child(pslot, slot, pid, host, waited == host && (WIFEXITED(st) || WIFSIGNALED(st)));
           return finish(pr);
         }
       }
@@ -1040,6 +1088,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     {
       shm::Hold h(g->lock);
       g->procs[pslot].host_pid = getpid();
+      observe_live(g->procs[pslot]);
     }
     ipc::become_task(slot);
     threads::reset_after_fork();
@@ -1142,6 +1191,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 // thread, as a new task with an empty port space that inherits the special ports.
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
 trap::Sys fork() {
+  b1p::add(b1p::guest_birth_attempts);
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
@@ -1149,10 +1199,10 @@ trap::Sys fork() {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
-    if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (pslot < 0) return no_birth_slot();
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
-    if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (slot < 0) return no_birth_slot();
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
@@ -1187,7 +1237,10 @@ trap::Sys fork() {
   if (host > 0) {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
-    if (p.used && p.pid == pid) p.host_pid = host;
+    if (p.used && p.pid == pid) {
+      p.host_pid = host;
+      observe_live(p);
+    }
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
@@ -1195,6 +1248,7 @@ trap::Sys fork() {
   {
     shm::Hold h(g->lock);
     g->procs[pslot].host_pid = getpid();
+    observe_live(g->procs[pslot]);
   }
   ipc::become_task(slot);
   threads::reset_after_fork();
@@ -1717,6 +1771,7 @@ void reap_auto_reaped_children() {
       if (p) {
         out_pid = p->pid;
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          observe_exit(*p);
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
@@ -1780,6 +1835,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       if (p) {
         out_pid = p->pid;
         if (!nowait && (WIFEXITED(st) || WIFSIGNALED(st))) {
+          observe_exit(*p);
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);

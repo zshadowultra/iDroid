@@ -45,7 +45,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include "../../kernel/display_link.h"
+#include "display_queue.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -192,8 +192,11 @@ static uint32_t compute_effective_glass_permille(void) {  // g_lock held
   if (base < 250) base = 250;
   if (base > 1000) base = 1000;
   if (!g_glass_adaptive) return (uint32_t)base;
-  if (g_thermal_status >= 3 || g_trim_level >= 15) return base < 250 ? (uint32_t)base : 250u;
-  if (g_thermal_status == 2 || g_trim_level >= 10) return base < 375 ? (uint32_t)base : 375u;
+  // ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN (20) reports visibility. Android
+  // sends no matching unhide trim, so counting it as pressure pins blur at 0.25x.
+  int pressure = g_trim_level == 20 ? 0 : g_trim_level;
+  if (g_thermal_status >= 3 || pressure >= 15) return 250u;
+  if (g_thermal_status == 2 || pressure >= 10) return base < 375 ? (uint32_t)base : 375u;
   return (uint32_t)base;
 }
 
@@ -381,6 +384,14 @@ static int64_t mono_ns(void) {
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+// Pair this clock read with Java timestamps for B1-P without touching the display state.
+JNIEXPORT jlong JNICALL Java_dev_idroid_panel_B1Session_nativeClockMonotonicNs(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
 // This revision uses the Android 13+ work-duration session API and omits the
 // Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
@@ -628,7 +639,7 @@ static void on_commit(void* context, ASurfaceTransactionStats* stats) {
 }
 
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
-static int superseded(int fd) {
+static int superseded(int fd, struct DisplayPacket* timing) {
   pthread_mutex_lock(&g_pace);
   if (!g_fling_end) {
     pthread_mutex_unlock(&g_pace);
@@ -649,11 +660,14 @@ static int superseded(int fd) {
   if (mono_ns() >= g_fling_end) g_fling_end = 0;
   int pacing = g_fling_end != 0;
   pthread_mutex_unlock(&g_pace);
-  // If the next packet is another frame, take the fresher one instead. Never discard
-  // the last frame, and leave buffer handles and acquire fences to recvmsg below.
-  struct DisplayPacket next;
-  return pacing && recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
-         next.magic == kDisplayFrame;
+  return pacing && newer_frame_queued(fd, timing);
+}
+
+static void report_frame_timing(struct DisplayPacket p) {
+  int64_t work_ns = (int64_t)(((uint64_t)p.b << 32) | p.a);
+  pthread_mutex_lock(&g_lock);
+  adpf_report_display_locked(work_ns, p.c);
+  pthread_mutex_unlock(&g_lock);
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
@@ -802,7 +816,8 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         break;
       }
-      int skip = superseded(fd);
+      struct DisplayPacket timing = {0};
+      int skip = superseded(fd, &timing);
       int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
@@ -829,13 +844,10 @@ static void serve(int fd) {
         pthread_mutex_unlock(&g_lock);
       }
       if (resized) tell_frame_size();
+      if (timing.magic == kDisplayFrameTiming) report_frame_timing(timing);
     } else if (p.magic == kDisplayFrameTiming) {
       if (fence >= 0) close(fence);
-      int64_t work_ns = (int64_t)(((uint64_t)p.b << 32) | p.a);
-      int64_t target_ns = (int64_t)p.c;
-      pthread_mutex_lock(&g_lock);
-      adpf_report_display_locked(work_ns, target_ns);
-      pthread_mutex_unlock(&g_lock);
+      report_frame_timing(p);
     } else {
       if (fence >= 0) close(fence);
       break;

@@ -37,6 +37,7 @@
 #include <string>
 #include <thread>
 
+#include "diagnostics/b1p_shared.h"
 #include "display_link.h"
 
 class DisplayOut {
@@ -174,7 +175,10 @@ class DisplayOut {
     const uint64_t frame_done_ns = steady_ns();
     AImage* image = nullptr;
     int fence = -1;
+    using Stage = b1p::FrameStage;
+    const auto acquire = b1p::display_frame_begin(Stage::gpu_image_acquire);
     media_status_t r = AImageReader_acquireNextImageAsync(source, &image, &fence);
+    b1p::display_frame_end(Stage::gpu_image_acquire, acquire, r == AMEDIA_OK && image);
     if (r != AMEDIA_OK || !image) {
       if (++failures_ <= 5) say_("the display: no image of a presented frame (%d)", r);
       return;
@@ -216,7 +220,9 @@ class DisplayOut {
         cm->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(cm), &fence, sizeof(int));
       }
+      const auto relay = b1p::display_frame_begin(Stage::gpu_relay_send);
       ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+      b1p::display_frame_end(Stage::gpu_relay_send, relay, ok);
     }
     if (!ok) {
       // An IDBF header may have arrived without its handle. Restart the packet stream.

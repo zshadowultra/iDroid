@@ -66,7 +66,8 @@ struct VkPhysicalDeviceProperties {
   uint32_t deviceType;
   char deviceName[256];
   uint8_t pipelineCacheUUID[16];
-  uint8_t limits_and_sparse[528];
+  // Vulkan core ABI on arm64. VkPhysicalDeviceLimits starts at offset 296.
+  alignas(8) uint8_t limits_and_sparse[528];
 };
 
 struct VkPhysicalDeviceFeatures {
@@ -413,6 +414,7 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
         if (has_roaa) { *tail = &roaa; tail = &roaa.pNext; }
 
         get_feats2(dev, &f2);
+        out.core_features_queried = out.extended_features_queried = true;
         out.shader_int64 = f2.features.shaderInt64 != 0;
         out.logic_op = f2.features.logicOp != 0;
         out.dual_src_blend = f2.features.dualSrcBlend != 0;
@@ -435,6 +437,7 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
       } else if (get_feats) {
         VkPhysicalDeviceFeatures f{};
         get_feats(dev, &f);
+        out.core_features_queried = true;
         out.shader_int64 = f.shaderInt64 != 0;
         out.logic_op = f.logicOp != 0;
         out.dual_src_blend = f.dualSrcBlend != 0;

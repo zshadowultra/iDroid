@@ -602,6 +602,10 @@ public final class SettingsActivity extends Activity {
     private void shareLogs() {
         if (collecting) return;
         collecting = true;
+        B1Session.ShareRequest benchmark;
+        try { benchmark = B1Session.requestShare(); }
+        catch (RuntimeException | LinkageError ignored) { benchmark = null; }
+        final B1Session.ShareRequest shareRequest = benchmark;
         if (logsDetail != null) {
             logsDetail.setText(R.string.logs_collecting);
             logsDetail.setTextColor(GREY);
@@ -611,7 +615,7 @@ public final class SettingsActivity extends Activity {
             java.io.File zip = null;
             String error = null;
             try {
-                zip = LogShare.collect(app);
+                zip = LogShare.collect(app, shareRequest);
             } catch (IOException | RuntimeException e) {
                 error = String.valueOf(e.getMessage());
             }
