@@ -4049,7 +4049,12 @@ static void start_signal_thread() {
 // one the library finds; it opens the system's loader through libadrenotools, which has that
 // loader take the driver in DIR. The library's compile helpers, processes of their own that
 // open a device too, preload it (LD_PRELOAD), so they compile with the same driver.
-static bool use_driver(const char* dir) {
+//
+// --adapt: the same shim, with or without --driver, answering through its Vulkan 1.3 adapter
+// (vulkan_adapt.c): a 1.1 or 1.2 driver (Mali-G78's r38p0 on the Exynos 2100, 1.1) is shown
+// to the runtime as a 1.3 driver, with what 1.3 made core done through its extensions or by the
+// adapter.
+static bool use_driver(const char* dir, bool adapt) {
   char exe[4096];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return false;
@@ -4058,16 +4063,20 @@ static bool use_driver(const char* dir) {
   if (!slash) return false;
   std::string here(exe, slash - exe + 1);
   std::string shim = here + "libidroid_vulkan.so";
-  std::string driver(dir);
-  if (driver.empty() || driver.back() != '/') driver += '/';
-  setenv("IDROID_VULKAN_DRIVER_DIR", driver.c_str(), 1);
-  setenv("IDROID_VULKAN_HOOK_DIR", here.c_str(), 1);
+  std::string driver(dir ? dir : "");
+  if (dir) {
+    if (driver.empty() || driver.back() != '/') driver += '/';
+    setenv("IDROID_VULKAN_DRIVER_DIR", driver.c_str(), 1);
+    setenv("IDROID_VULKAN_HOOK_DIR", here.c_str(), 1);
+  }
+  if (adapt) setenv("IDROID_VULKAN_ADAPT", "1", 1);
   setenv("LD_PRELOAD", shim.c_str(), 1);
   if (!dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
-    fprintf(stderr, "gpu-host: --driver: %s\n", dlerror());
+    fprintf(stderr, "gpu-host: %s: %s\n", dir ? "--driver" : "--adapt", dlerror());
     return false;
   }
-  fprintf(stderr, "gpu-host: Vulkan through the driver in %s\n", driver.c_str());
+  if (dir) fprintf(stderr, "gpu-host: Vulkan through the driver in %s\n", driver.c_str());
+  if (adapt) fprintf(stderr, "gpu-host: Vulkan through the 1.3 adapter\n");
   return true;
 }
 
@@ -4086,6 +4095,7 @@ int main(int argc, char** argv) {
   const char* vulkan_driver = nullptr;
   const char* driver = nullptr;
   const char* path = nullptr;
+  bool adapt = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   bool surface_ram_explicit = false;
@@ -4133,6 +4143,8 @@ int main(int argc, char** argv) {
       free(pair);
     } else if (!strcmp(a, "--driver") && arg + 1 < argc) {
       driver = argv[++arg];
+    } else if (!strcmp(a, "--adapt")) {
+      adapt = true;
     } else if (!strcmp(a, "--no-batch")) {
       g_batch = false;
     } else if (!strcmp(a, "--affinity") && arg + 1 < argc) {
@@ -4163,7 +4175,7 @@ int main(int argc, char** argv) {
   }
   if (bad_args || path == nullptr) {
     fprintf(stderr,
-            "gpu-host: usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--affinity auto] [--probe-bench] [--profile auto|off] [--afbc 0|1] [--hw-video 0|1] [--vulkan-driver PATH] [--shaders-dir DIR] [--cache-dir DIR] [--prewarm-pso 0|1] [--no-batch] [--no-frame-hint] [--driver DIR] SOCKET\n"
+            "gpu-host: usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--affinity auto] [--probe-bench] [--profile auto|off] [--afbc 0|1] [--hw-video 0|1] [--vulkan-driver PATH] [--shaders-dir DIR] [--cache-dir DIR] [--prewarm-pso 0|1] [--no-batch] [--no-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -4184,6 +4196,7 @@ int main(int argc, char** argv) {
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
+            "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
     return terminal("invalid_arguments", 2);
@@ -4262,9 +4275,9 @@ int main(int argc, char** argv) {
   }
   apply_big_core_affinity();
   if (g_frame_hint) g_gpu_adpf.register_current_thread();
-  if (driver) {
+  if (driver || adapt) {
     const auto shim_begin = stage_begin("driver_shim_load");
-    const bool loaded = use_driver(driver);
+    const bool loaded = use_driver(driver, adapt);
     stage_end("driver_shim_load", shim_begin, loaded ? "ok" : "failed");
     if (!loaded) return terminal("driver_shim_failed", 1);
   }

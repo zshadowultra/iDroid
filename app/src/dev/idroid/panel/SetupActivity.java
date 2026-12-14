@@ -444,9 +444,10 @@ public final class SetupActivity extends Activity {
         }
         Gpu.Probe outcome = gpu.outcome;
         if (!freshResult) gpu.evidence.cached(java.util.concurrent.ForkJoinPool.commonPool());
+        int appsMsg = Device.current(this) == Device.WATCH ? R.string.gpu_apps : R.string.gpu_apps_device;
         int what = outcome == Gpu.Probe.YES ? R.string.gpu_ok
                 : outcome == Gpu.Probe.EXPERIMENTAL ? R.string.gpu_experimental
-                : outcome == Gpu.Probe.APPS ? R.string.gpu_apps
+                : outcome == Gpu.Probe.APPS ? appsMsg
                 : outcome == Gpu.Probe.SERVICES ? R.string.gpu_services
                 : outcome == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         int color = outcome == Gpu.Probe.YES || outcome == Gpu.Probe.APPS ? GREEN

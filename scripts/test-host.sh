@@ -42,6 +42,11 @@ build_test() {
     esac
     compiler=${CXX_HOST:-c++}
   fi
+  if [ "$name" = vulkanadapttest ]; then
+    if [ -x "$CXX" ]; then compiler="$(dirname "$CXX")/clang"; else compiler=${CC_HOST:-cc}; fi
+    "$compiler" -std=gnu11 -O2 -pthread "tests/host/$name.c" "$@" -o "$out"
+    return
+  fi
   "$compiler" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     "tests/host/$name.cpp" "$@" -o "$out"
@@ -106,6 +111,7 @@ build_test exctest kernel/exc.cpp
 build_test scalertest kernel/scaler.cpp kernel/log.cpp
 build_test iosurfacetest kernel/iosurface.cpp
 build_test framehinttest -ldl
+build_test vulkanadapttest
 build_test plainformtest
 build_test regiontest
 build_test wifitest -Wl,-z,separate-code kernel/wifi.cpp kernel/hostlink.cpp kernel/shm.cpp kernel/counter.cpp
