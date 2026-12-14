@@ -45,6 +45,7 @@ EXPECTED_HOST_ORDER = [
     "iosurfacetest",
     "plainformtest",
     "regiontest",
+    "acmtest",
     "commpagetest",
     "aiotest",
     "shareabletest",
