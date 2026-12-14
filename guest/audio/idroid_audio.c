@@ -143,6 +143,18 @@ static const AudioStreamBasicDescription* speaker_format(void) {
   return &gSpeakerFormat;
 }
 
+// The microphone input's: stereo signed-16 PCM, as the speaker's was before it grew dynamic.
+static const AudioStreamBasicDescription kInputFormat = {
+    .mSampleRate = kSampleRate,
+    .mFormatID = kAudioFormatLinearPCM,
+    .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+    .mBytesPerPacket = kBytesPerFrame,
+    .mFramesPerPacket = 1,
+    .mBytesPerFrame = kBytesPerFrame,
+    .mChannelsPerFrame = kChannels,
+    .mBitsPerChannel = 16,
+};
+
 // The actuator's: the same but for its one channel.
 static const AudioStreamBasicDescription kActuatorFormat = {
     .mSampleRate = kSampleRate,
@@ -406,7 +418,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
   if (index == kInput && !mic_available()) return kAudioHardwareBadObjectError;
   const CFStringRef uid = index == kInput ? kMicUID : index == kActuator ? kActuatorUID : kDeviceUID;
   const AudioStreamBasicDescription* format =
-      index == kActuator ? &kActuatorFormat : index == kInput ? &kFormat : speaker_format();
+      index == kActuator ? &kActuatorFormat : index == kInput ? &kInputFormat : speaker_format();
   const UInt32 channels = format->mChannelsPerFrame;
   const AudioObjectID device[1] = {kDevices[index]};
   const AudioObjectID stream[1] = {index == kInput ? kObjMic : index == kActuator ? kObjActuatorStream : kObjStream};
@@ -785,7 +797,8 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
 #if IDROID_AUDIO_MAC
       const AudioStreamBasicDescription* own = &kFormat;
 #else
-      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat : speaker_format();
+      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat :
+                                              object == kObjMic ? &kInputFormat : speaker_format();
 #endif
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
