@@ -91,10 +91,18 @@ static void open_loader(void) {
         loader = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, NULL, hooks, dir,
                                             name, NULL, NULL);
     if (loader) {
-        fprintf(stderr, "libidroid_vulkan: the driver %s%s\n", dir, name);
+        fprintf(stderr,
+                "libidroid_vulkan: admission loader_source=custom_driver driver=%s%s "
+                "adapter_requested=%d\n",
+                dir, name, getenv("IDROID_VULKAN_ADAPT") != NULL);
     } else {
         if (dir) fprintf(stderr, "libidroid_vulkan: no driver %s%s: the system's\n", dir, name);
         loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        fprintf(stderr,
+                "libidroid_vulkan: admission loader_source=%s driver=%s "
+                "adapter_requested=%d\n",
+                dir ? "system_fallback" : "system", name,
+                getenv("IDROID_VULKAN_ADAPT") != NULL);
     }
     if (loader) target = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
     if (target) target = vulkan_adapt(target);
@@ -116,6 +124,10 @@ static VkResult VKAPI_CALL verify_panvk_create_device(VkPhysicalDevice phys,
         .pNext = &drv,
     };
     real_get_props2(phys, &props);
+    fprintf(stderr,
+            "libidroid_vulkan: admission panvk_check driver_id=%u device=%s verdict=%s\n",
+            (unsigned)drv.driverID, props.properties.deviceName,
+            drv.driverID == VK_DRIVER_ID_MESA_PANVK ? "accepted" : "refused");
     if (drv.driverID != VK_DRIVER_ID_MESA_PANVK) {
         fprintf(stderr,
                 "libidroid_vulkan: expected Mesa PanVK, got driverID %u (%s); refusing\n",

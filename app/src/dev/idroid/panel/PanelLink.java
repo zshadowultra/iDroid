@@ -336,13 +336,16 @@ final class PanelLink {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         long byteSize = (long) a * b * 4L;
-                        if (byteSize > 268_435_456L) throw new IOException("frame too large");
+                        if (byteSize > 268_435_456L) {
+                            if (benchmark != null) benchmark.panelFrameInvalid(false);
+                            throw new IOException("frame too large");
+                        }
                         int size = (int) byteSize;
                         if (pixels == null || pixels.capacity() < size) pixels = ByteBuffer.allocate(size);
                         in.readFully(pixels.array(), 0, size);
                         if (benchmark != null) {
-                            benchmark.input.frameReceived(this, B1Session.nowUs());
-                            benchmark.panelFrameReceived();
+                            benchmark.input.frameReceived(this, B1Session.nowUs(), false);
+                            benchmark.panelFrameReceived(false);
                         }
                         pixels.clear();
                         pixels.limit(size);
@@ -351,17 +354,27 @@ final class PanelLink {
                         int y0 = c & 0xFFFF;
                         int dirtyH = (c >>> 16) & 0xFFFF;
                         if (dirtyH <= 0 || y0 + dirtyH > b) {
+                            if (benchmark != null) benchmark.panelFrameInvalid(true);
                             throw new IOException("invalid dirty strip y0=" + y0 + " h=" + dirtyH + " total=" + b);
                         }
                         long byteSize = (long) a * dirtyH * 4L;
-                        if (byteSize > 268_435_456L) throw new IOException("dirty frame too large");
+                        if (byteSize > 268_435_456L) {
+                            if (benchmark != null) benchmark.panelFrameInvalid(true);
+                            throw new IOException("dirty frame too large");
+                        }
                         int size = (int) byteSize;
                         if (pixels == null || pixels.capacity() < size) pixels = ByteBuffer.allocate(size);
                         in.readFully(pixels.array(), 0, size);
+                        if (benchmark != null) {
+                            benchmark.input.frameReceived(this, B1Session.nowUs(), true);
+                            benchmark.panelFrameReceived(true);
+                        }
                         pixels.clear();
                         pixels.limit(size);
                         listener.onDirtyFrame(a, b, y0, dirtyH, pixels);
                     } else {
+                        if (benchmark != null && (magic == FRAME || magic == DIRTY_FRAME))
+                            benchmark.panelFrameInvalid(magic == DIRTY_FRAME);
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
                 }

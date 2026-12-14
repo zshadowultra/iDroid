@@ -51,6 +51,7 @@ jobs:
           bash -n scripts/build-all.sh
           bash -n scripts/build-gpu.sh
           bash -n scripts/build-apk.sh
+          bash -n scripts/verify-apk-components.sh
           bash -n gpu/perf/calibrate.sh
 
       - name: Signing keystore for Gradle build

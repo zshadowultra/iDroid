@@ -1257,8 +1257,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- the link (its reader thread) ----
 
+    private long conversionSample;  // reader thread only: 1-in-16 conversion timing
+
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
+        long convertBeginUs = (++conversionSample & 15) == 0 ? B1Session.nowUs() : -1;
         if (DisplayLink.onScreen(this)) {
             boolean hadFrame;
             synchronized (lock) {
@@ -1278,6 +1281,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             frame.copyPixelsFromBuffer(pixels);
         }
+        if (convertBeginUs >= 0)
+            activityStart.panelConversion(false, B1Session.nowUs() - convertBeginUs);
         synchronized (lock) {
             frameWidth = width;
             frameHeight = height;
@@ -1296,6 +1301,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onDirtyFrame(int width, int height, int y0, int dirtyHeight, ByteBuffer pixels) {
+        long convertBeginUs = (++conversionSample & 15) == 0 ? B1Session.nowUs() : -1;
         boolean resized = false;
         int pixelCount = width * dirtyHeight;
         byte[] src = pixels.array();
@@ -1318,6 +1324,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             frame.setPixels(dst, 0, width, 0, y0, width, dirtyHeight);
         }
+        if (convertBeginUs >= 0)
+            activityStart.panelConversion(true, B1Session.nowUs() - convertBeginUs);
         synchronized (lock) {
             frameWidth = width;
             frameHeight = height;
@@ -1471,12 +1479,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
         if (hz <= 0) return;
+        // Guest, requested and (in the posted runnable) actual rates together,
+        // so a pacing disagreement is visible in one diagnostics record.
+        activityStart.frameRates(requestedHz, hz, 0);
         DisplayLink.frameRate(this, hz);
         post(() -> {
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
             activityStart.animationRefresh(Math.round(now.getRefreshRate() * 1000));
+            activityStart.frameRates(0, 0, Math.round(now.getRefreshRate() * 1000));
             boolean oneSize = true;
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth()

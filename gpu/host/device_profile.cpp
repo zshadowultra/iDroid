@@ -214,6 +214,28 @@ struct VkPhysicalDeviceRobustness2FeaturesEXT {
   VkBool32 nullDescriptor;
 };
 
+struct VkPhysicalDeviceProperties2 {
+  int32_t sType;
+  void* pNext;
+  VkPhysicalDeviceProperties properties;
+};
+
+struct VkPhysicalDeviceDriverProperties {
+  int32_t sType;
+  void* pNext;
+  uint32_t driverID;
+  char driverName[256];
+  char driverInfo[256];
+  uint8_t conformanceVersion[4];
+};
+
+struct VkQueueFamilyProperties {
+  uint32_t queueFlags;
+  uint32_t queueCount;
+  uint32_t timestampValidBits;
+  uint32_t minImageTransferGranularity[3];
+};
+
 struct VkPhysicalDeviceImageRobustnessFeatures {
   int32_t sType;
   void* pNext;
@@ -319,6 +341,8 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
   using PfnEnumExts = VkResult (*)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
   using PfnGetFeats = void (*)(VkPhysicalDevice, VkPhysicalDeviceFeatures*);
   using PfnGetFeats2 = void (*)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
+  using PfnGetProps2 = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*);
+  using PfnGetQueues = void (*)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
 
   auto get_proc = reinterpret_cast<PfnGetInstProc>(dlsym(lib, "vkGetInstanceProcAddr"));
   if (!get_proc) { dlclose(lib); return out; }
@@ -348,6 +372,9 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
   auto enum_exts = reinterpret_cast<PfnEnumExts>(get_proc(inst, "vkEnumerateDeviceExtensionProperties"));
   auto get_feats = reinterpret_cast<PfnGetFeats>(get_proc(inst, "vkGetPhysicalDeviceFeatures"));
   auto get_feats2 = reinterpret_cast<PfnGetFeats2>(get_proc(inst, "vkGetPhysicalDeviceFeatures2"));
+  auto get_props2 = reinterpret_cast<PfnGetProps2>(get_proc(inst, "vkGetPhysicalDeviceProperties2"));
+  auto get_queues =
+      reinterpret_cast<PfnGetQueues>(get_proc(inst, "vkGetPhysicalDeviceQueueFamilyProperties"));
 
   uint32_t dev_count = 0;
   if (enum_devs && enum_devs(inst, &dev_count, nullptr) == 0 && dev_count > 0) {
@@ -357,6 +384,7 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
       VkPhysicalDeviceProperties props{};
       get_props(dev, &props);
       out.probed = true;
+      out.device_count = dev_count;
       out.vendor_id = props.vendorID;
       out.device_id = props.deviceID;
       out.driver_version = props.driverVersion;
@@ -380,6 +408,32 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
       const bool has_afl = exts.count("VK_EXT_attachment_feedback_loop_layout") > 0;
       const bool has_roaa = exts.count("VK_EXT_rasterization_order_attachment_access") > 0 ||
                             exts.count("VK_ARM_rasterization_order_attachment_access") > 0;
+      out.tile_image_extension = exts.count("VK_EXT_shader_tile_image") > 0;
+      if (get_props2 && out.vulkan_1_1) {
+        VkPhysicalDeviceDriverProperties drv{};
+        drv.sType = 1000196000;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = 1000059001;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+        props2.pNext = &drv;
+        get_props2(dev, &props2);
+        out.driver_properties_queried = true;
+        out.driver_id = drv.driverID;
+        drv.driverName[sizeof drv.driverName - 1] = 0;
+        out.driver_name = drv.driverName;
+      }
+      if (get_queues) {
+        uint32_t q_count = 0;
+        get_queues(dev, &q_count, nullptr);
+        if (q_count > 0 && q_count <= 64) {
+          std::vector<VkQueueFamilyProperties> families(q_count);
+          get_queues(dev, &q_count, families.data());
+          out.queue_families = q_count;
+          for (const auto& q : families) {
+            if (q.queueFlags & 0x1) out.graphics_queues += q.queueCount;  // VK_QUEUE_GRAPHICS_BIT
+            if (q.queueFlags & 0x2) out.compute_queues += q.queueCount;   // VK_QUEUE_COMPUTE_BIT
+          }
+        }
+      }
       out.calibrated_timestamps = exts.count("VK_EXT_calibrated_timestamps") > 0 ||
                                   exts.count("VK_KHR_calibrated_timestamps") > 0;
       out.dynamic_rendering_local_read = exts.count("VK_KHR_dynamic_rendering_local_read") > 0;
@@ -428,6 +482,9 @@ VulkanCapsProbe DeviceProfile::probe_vulkan() {
         out.shader_output_layer = props.apiVersion >= kVkApi12 && f12.shaderOutputLayer != 0;
         out.synchronization2 = (props.apiVersion >= kVkApi13 && f13.synchronization2 != 0) ||
                                exts.count("VK_KHR_synchronization2") > 0;
+        out.dynamic_rendering = (props.apiVersion >= kVkApi13 && f13.dynamicRendering != 0) ||
+                                exts.count("VK_KHR_dynamic_rendering") > 0;
+        out.descriptor_indexing = props.apiVersion >= kVkApi12 && f12.descriptorIndexing != 0;
         out.null_descriptor = has_rob2 && rob2.nullDescriptor != 0;
         out.robust_image_access2 = has_rob2 && rob2.robustImageAccess2 != 0;
         out.robust_image_access = (props.apiVersion >= kVkApi13 && f13.robustImageAccess != 0) ||
@@ -738,7 +795,7 @@ bool DeviceProfile::write_json(const char* path) const {
 
   const bool is_mali = vulkan.vendor_id == kVendorArm || contains_ci(vulkan.device_name, "mali") ||
                        contains_ci(vulkan.device_name, "immortalis");
-  char json[2560];
+  char json[3072];
   const int n = snprintf(
       json, sizeof json,
       "{\n"
@@ -770,7 +827,14 @@ bool DeviceProfile::write_json(const char* path) const {
       "  \"hw_video_h264\": %s,\n"
       "  \"hw_video_hevc\": %s,\n"
       "  \"p4_panvk_eligible\": %s,\n"
-      "  \"p4_mediacodec_ready\": %s\n"
+      "  \"p4_mediacodec_ready\": %s,\n"
+      "  \"profile_device_count\": %u,\n"
+      "  \"profile_driver_id\": %u,\n"
+      "  \"profile_dynamic_rendering\": %s,\n"
+      "  \"profile_descriptor_indexing\": %s,\n"
+      "  \"profile_tile_image_extension\": %s,\n"
+      "  \"profile_graphics_queues\": %u,\n"
+      "  \"profile_compute_queues\": %u\n"
       "}\n",
       static_cast<unsigned>(gpu_tier),
       ram_tier == RamTier::kLowRam ? "LOW_RAM" : "STANDARD_RAM",
@@ -799,7 +863,12 @@ bool DeviceProfile::write_json(const char* path) const {
       hw_video_h264 ? "true" : "false",
       hw_video_hevc ? "true" : "false",
       is_mali ? "true" : "false",
-      (hw_video_h264 || hw_video_hevc) ? "true" : "false");
+      (hw_video_h264 || hw_video_hevc) ? "true" : "false",
+      vulkan.device_count, vulkan.driver_id,
+      vulkan.dynamic_rendering ? "true" : "false",
+      vulkan.descriptor_indexing ? "true" : "false",
+      vulkan.tile_image_extension ? "true" : "false",
+      vulkan.graphics_queues, vulkan.compute_queues);
   bool ok = false;
   if (n > 0 && static_cast<size_t>(n) < sizeof(json)) {
     const ssize_t written = write(fd, json, static_cast<size_t>(n));

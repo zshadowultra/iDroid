@@ -17,6 +17,7 @@ final class B1Renderer {
     private final String run;
     private int attempt;
     private long started;
+    private boolean omissionNoted;
     private static B1Renderer runtime, probe;
 
     B1Renderer(File home, String name, String run, String build) {
@@ -24,7 +25,8 @@ final class B1Renderer {
         file = new File(home, name);
         synchronized (B1Renderer.class) {
             if (RUNTIME.equals(name)) runtime = this; else probe = this;
-            write("run=" + run + " build=" + build + " utc_ms=" + System.currentTimeMillis(), false);
+            write("run=" + run + " stage=" + (RUNTIME.equals(name) ? "runtime" : "setup_probe")
+                    + " build=" + build + " utc_ms=" + System.currentTimeMillis(), false);
         }
     }
 
@@ -33,7 +35,19 @@ final class B1Renderer {
             if (this != runtime && this != probe) return; // delayed exit from an older boot
             byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
             try {
-                if ((append ? file.length() : 0) + bytes.length > LIMIT) return;
+                // Reserve room for one explicit omission marker instead of dropping silently.
+                if (append && file.length() + bytes.length > LIMIT - 64) {
+                    if (!omissionNoted) {
+                        omissionNoted = true;
+                        byte[] marker = "evidence_omitted=at_least_1 reason=record_bound\n"
+                                .getBytes(StandardCharsets.UTF_8);
+                        if (file.length() + marker.length <= LIMIT) {
+                            try (FileOutputStream out = new FileOutputStream(file, true)) { out.write(marker); }
+                        }
+                    }
+                    return;
+                }
+                if (!append && bytes.length > LIMIT) return;
                 try (FileOutputStream out = new FileOutputStream(file, append)) { out.write(bytes); }
             } catch (IOException | SecurityException ignored) { /* never change admission */ }
         }
@@ -58,16 +72,34 @@ final class B1Renderer {
         return java.util.Collections.emptyList();
     }
 
-    void begin(Map<String, String> env, boolean small, boolean turnip, boolean custom) {
+    void begin(Map<String, String> env, Gpu.Attempt a, boolean custom) {
         started = System.nanoTime();
         String id = run + "." + ++attempt;
         env.put("IDROID_B1P_ATTEMPT", id);
-        note("attempt=" + id + " pass=" + (small ? "2_apps" : "1_full")
-                + " driver=" + (custom ? "custom" : "stock") + " shim_turnip=" + turnip + " launch=pending");
+        note("attempt=" + id + " mode=" + a.probe + " driver=" + a.driver.id
+                + " small=" + a.small + " adapt=" + a.adapt + " shim_requested=" + a.shimRequested()
+                + " custom_driver=" + custom + " launch=pending");
     }
 
-    void ready(Process child, boolean small) {
-        note("attempt=" + run + "." + attempt + " resolved=" + (small ? "gpu_apps_cpu_compositor" : "gpu") + " reason=host_listening");
+    /** Host readiness proves the requested mode was admitted, not that the compositor drew on GPU. */
+    static String resolvedFor(Gpu.Probe mode) {
+        switch (mode) {
+            case YES: return "gpu_full_requested";
+            case EXPERIMENTAL: return "gpu_experimental";
+            case APPS: return "gpu_apps_cpu_compositor";
+            case SERVICES: return "gpu_services_only";
+            default: return "cpu";
+        }
+    }
+
+    void resolved(Gpu.Attempt a) {
+        note("attempt=" + run + "." + attempt + " resolved=" + resolvedFor(a.probe)
+                + " mode=" + a.probe + " driver=" + a.driver.id + " small=" + a.small
+                + " adapt=" + a.adapt + " shim_requested=" + a.shimRequested() + " reason=host_listening");
+    }
+
+    void ready(Process child, Gpu.Attempt a) {
+        resolved(a);
         int number = attempt;
         Thread watcher = new Thread(() -> {
             try { note("attempt=" + run + "." + number + " runtime_exit=" + child.waitFor()); }
@@ -110,6 +142,13 @@ final class B1Renderer {
                     facts.append("\n  ").append(B1Probe.clean(line));
                 if (line.startsWith("gpu-host: admission ") && facts.length() < 1500)
                     facts.append("\n  ").append(B1Probe.clean(line.substring(20)));
+                // Adapter raw/effective facts and shim loader identity ride the
+                // same bounded evidence; glass counters prove execution, not config.
+                if ((line.startsWith("vulkan_adapt: admission ")
+                        || line.startsWith("libidroid_vulkan: admission ")
+                        || line.startsWith("reims-vgpu: glass-diag ")
+                        || line.startsWith("reims-vgpu: shader-diag ")) && facts.length() < 1800)
+                    facts.append("\n  ").append(B1Probe.clean(line));
                 if (line.startsWith("gpu-host: terminal ") || line.startsWith("gpu-host: device-create ")) {
                     if (facts.length() < 1800) facts.append("\n  ").append(B1Probe.clean(line.substring(10)));
                 }

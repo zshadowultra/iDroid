@@ -29,6 +29,11 @@ struct DriverLoadResult {
   void* library_handle = nullptr;
   bool used_fallback = false;
   std::string detail;
+  // Diagnostics (Phase 2 Package 3): what was asked for, and why stock won.
+  // requested_category: "stock" | "explicit_path" | "environment".
+  // fallback_reason is empty unless used_fallback; detail keeps the prose.
+  std::string requested_category = "stock";
+  std::string fallback_reason;
 };
 
 // Verifies ELF64 little-endian AArch64 ET_DYN shared object magic & machine header.

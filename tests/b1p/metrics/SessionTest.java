@@ -94,6 +94,27 @@ public final class SessionTest {
         check(done.warmAttachmentClassification.equals("confirmed_warm_guest_reattachment"), "live reattachment evidence");
     }
 
+    private static void memoryCoverage() {
+        B1Memory empty = new B1Memory("", 100, 0);
+        check(empty.snapshot(0).coverageState() == B1Stats.State.INCOMPLETE
+                && empty.snapshot(0).coverageReason().equals("no_completed_memory_collection"),
+                "no samples is incomplete, not zero");
+        empty.collectionFailed();
+        check(empty.snapshot(0).coverageState() == B1Stats.State.UNAVAILABLE
+                && empty.snapshot(0).coverageReason().equals("memory_collection_failed"),
+                "failed collection is unavailable with reason");
+        B1Memory partial = new B1Memory("", 100, 0);
+        partial.record(sample(0, true, false, false, 10));
+        check(partial.snapshot(0).coverageState() == B1Stats.State.INCOMPLETE
+                && partial.snapshot(0).coverageReason().equals("some_expected_processes_unreadable"),
+                "partial coverage named");
+        B1Memory full = new B1Memory("", 100, 0);
+        full.record(sample(0, true, true, false, 10));
+        check(full.snapshot(0).coverageState() == B1Stats.State.SAMPLED
+                && full.snapshot(0).coverageReason().equals("every_sample_covered_every_expected_process"),
+                "full coverage sampled");
+    }
+
     private static void emptyExport() {
         String report = B1Report.format(new B1Session.Timeline[4]);
         check(report.contains("active.state=unavailable\n") && report.contains("previous.state=unavailable\n"),
@@ -104,6 +125,7 @@ public final class SessionTest {
         inventory();
         memory();
         phases();
+        memoryCoverage();
         emptyExport();
         System.out.println("B1-P memory and phase fixtures passed");
     }

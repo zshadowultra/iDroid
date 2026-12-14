@@ -96,6 +96,7 @@
 
 #include "device_profile.h"
 #include "display_out.hpp"
+#include "shader_dir.h"
 #include "video_mediacodec.h"
 #include "vulkan_driver_loader.h"
 #include "frame_hint.hpp"
@@ -4201,7 +4202,29 @@ int main(int argc, char** argv) {
             "                   command that runs the display link's relay as the app's user\n");
     return terminal("invalid_arguments", 2);
   }
-  if (shaders_dir && shaders_dir[0]) setenv("IDROID_SHADERS_DIR", shaders_dir, 1);
+  // Shader OFF is a hard disable: --shaders-dir must not override an explicit
+  // IDROID_SHADER_REPLACE=0 / IDROID_SHADERS_DIR=0 (shader_dir.h). The effective
+  // state is written back so every downstream resolver sees the same answer.
+  const ShaderDirDecision shader_dir = shader_dir_decide(getenv("IDROID_SHADER_REPLACE"),
+                                                         getenv("IDROID_SHADERS_DIR"), shaders_dir);
+  if (shader_dir.dir_enabled) {
+    setenv("IDROID_SHADERS_DIR", shader_dir.dir, 1);
+  } else {
+    setenv("IDROID_SHADERS_DIR", "0", 1);
+  }
+  {
+    struct stat st {};
+    const int dir_present =
+        shader_dir.dir_enabled && stat(shader_dir.dir, &st) == 0 && S_ISDIR(st.st_mode);
+    // No caller of the replacement resolvers exists in the applied patch series
+    // (metal2vulkan shader_replace.rs / reims-vgpu shader_override.rs are
+    // definitions only), so calls and hits are provably zero until one is wired;
+    // a zero here must not be read as "replacement ran and missed".
+    say("admission shader_replace_requested=%d shader_dir_enabled=%d shader_dir_present=%d "
+        "shader_dir_source=%s shader_resolver_state=not_wired shader_resolver_calls=0 "
+        "shader_replace_hits=0 shader_replace_failures=0",
+        shader_dir.replace_requested, shader_dir.dir_enabled, dir_present, shader_dir.source);
+  }
   if (cache_dir && cache_dir[0]) setenv("IDROID_SHADER_CACHE_DIR", cache_dir, 1);
   setenv("IDROID_HW_VIDEO_DECODE", hw_video_enabled ? "1" : "0", 1);
   setenv("IDROID_IDLE_PSO_PREWARM", g_prewarm_pso ? "1" : "0", 1);
@@ -4211,9 +4234,17 @@ int main(int argc, char** argv) {
       idroid::driver::init_vulkan_driver(vulkan_driver);
   stage_end("driver_selection", driver_begin,
             g_vulkan_driver.used_fallback ? "fallback" : idroid::driver::mode_name(g_vulkan_driver.mode));
-  say("admission loader=%s fallback=%d shim_requested=%d profile=%s",
-      idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.used_fallback, driver != nullptr,
-      profile_auto ? "auto" : "off");
+  // The shim loads for a bundled driver, the adapter, or both (use_driver below).
+  // Adapter requested/loaded do not prove it is active: a Vulkan 1.3 driver is left alone.
+  say("admission loader=%s loader_requested=%s fallback=%d fallback_reason=%s "
+      "shim_requested=%d adapter_requested=%d "
+      "shim_loaded=%s adapter_loaded=%s adapter_active=%s profile=%s",
+      idroid::driver::mode_name(g_vulkan_driver.mode),
+      g_vulkan_driver.requested_category.c_str(), g_vulkan_driver.used_fallback,
+      g_vulkan_driver.fallback_reason.empty() ? "none" : g_vulkan_driver.fallback_reason.c_str(),
+      (driver != nullptr || adapt), adapt,
+      (driver != nullptr || adapt) ? "pending" : "0", adapt ? "pending" : "0",
+      adapt ? "unknown" : "0", profile_auto ? "auto" : "off");
   say("vulkan-driver: mode=%s name=\"%s\" fallback=%d (%s)",
       idroid::driver::mode_name(g_vulkan_driver.mode), g_vulkan_driver.driver_name.c_str(),
       g_vulkan_driver.used_fallback ? 1 : 0, g_vulkan_driver.detail.c_str());
@@ -4249,13 +4280,29 @@ int main(int argc, char** argv) {
     say("admission profile_probed=%d core_queried=%d reason=%.150s", vk.probed,
         vk.core_features_queried, detected.reason.c_str());
     if (vk.probed) {
-      say("admission source=profile tier=%u vendor=%x device=%x driver_version=%u api=%u name=%.96s",
+      // Raw properties of the first device on the system loader, before the
+      // shim. The translator's probe[device]/probe[accept] lines are the
+      // effective-device evidence; the two may legitimately disagree.
+      say("admission source=profile tier=%u vendor=%x device=%x driver_version=%u api=%u "
+          "api_decoded=%u.%u.%u devices=%u selected_index=0 name=%.96s",
           static_cast<unsigned>(detected.gpu_tier), vk.vendor_id, vk.device_id, vk.driver_version,
-          vk.api_version, vk.device_name.c_str());
+          vk.api_version, (vk.api_version >> 22) & 0x7f, (vk.api_version >> 12) & 0x3ff,
+          vk.api_version & 0xfff, vk.device_count, vk.device_name.c_str());
+      if (vk.driver_properties_queried)
+        say("admission source=profile driver_id=%u driver_name=%.96s queues_graphics=%u "
+            "queues_compute=%u queue_families=%u",
+            vk.driver_id, vk.driver_name.c_str(), vk.graphics_queues, vk.compute_queues,
+            vk.queue_families);
       if (vk.core_features_queried) say("admission source=profile shaderInt64=%d", vk.shader_int64);
       if (vk.extended_features_queried)
-        say("admission source=profile_estimate bufferDeviceAddress=%d timelineSemaphore=%d synchronization2=%d nullDescriptor=%d",
-            vk.buffer_device_address, vk.timeline_semaphore, vk.synchronization2, vk.null_descriptor);
+        say("admission source=profile_estimate bufferDeviceAddress=%d timelineSemaphore=%d "
+            "synchronization2=%d dynamicRendering=%d descriptorIndexing=%d shaderOutputLayer=%d "
+            "nullDescriptor=%d feedbackLoop=%d tileImageExtension=%d rasterOrder=%d logicOp=%d "
+            "dualSrcBlend=%d",
+            vk.buffer_device_address, vk.timeline_semaphore, vk.synchronization2,
+            vk.dynamic_rendering, vk.descriptor_indexing, vk.shader_output_layer,
+            vk.null_descriptor, vk.attachment_feedback_loop_layout, vk.tile_image_extension,
+            vk.rasterization_order_attachment_access, vk.logic_op, vk.dual_src_blend);
     }
     g_wait_spin_us = detected.wait_spin_us;
     if (!surface_ram_explicit && detected.recommended_surface_ram_mib > 0) {
@@ -4279,6 +4326,9 @@ int main(int argc, char** argv) {
     const auto shim_begin = stage_begin("driver_shim_load");
     const bool loaded = use_driver(driver, adapt);
     stage_end("driver_shim_load", shim_begin, loaded ? "ok" : "failed");
+    say("admission shim_requested=1 shim_loaded=%d adapter_requested=%d adapter_loaded=%d "
+        "adapter_active=%s",
+        loaded, adapt, (loaded && adapt), (loaded && adapt) ? "unknown" : "0");
     if (!loaded) return terminal("driver_shim_failed", 1);
   }
   signal(SIGPIPE, SIG_IGN);
@@ -4317,8 +4367,11 @@ int main(int argc, char** argv) {
         h->reclaim_free_blocks();
       }
     }
-    say("pressure-update: thermal=%u trim=%u glass=%.2fx target_hz=%u (keeping GPU active)",
-        thermal, trim, static_cast<double>(glass_permille) / 1000.0, hz);
+    say("pressure-update: thermal=%u trim=%u glass=%.2fx glass_scale_effective_permille=%u "
+        "glass_hook=%s target_hz=%u (keeping GPU active)",
+        thermal, trim, static_cast<double>(glass_permille) / 1000.0,
+        g_live_glass_permille.load(std::memory_order_acquire),
+        dlsym(RTLD_DEFAULT, "rvg_set_liquid_glass_scale") ? "present" : "absent", hz);
   });
   if (relay && !display.start(mode_width, mode_height, relay, afbc_enabled)) relay = nullptr;
   auto setting = [](const char* key) {
@@ -4330,8 +4383,11 @@ int main(int argc, char** argv) {
       (unsigned long long)surface_ram_mib, relay != nullptr, g_prewarm_pso, afbc_enabled, g_wait_spin_us,
       setting("IDROID_LIQUID_GLASS_SCALE"), setting("IDROID_LIQUID_GLASS_ADAPTIVE"), setting("IDROID_SHADER_REPLACE"),
       setting("IDROID_ATTACHMENT_READ_MODE"), setting("M2V_SMALL_FLOOR"), setting("M2V_TIERED_FLOOR"));
-  say("admission shader_dir_enabled=%d kawase=%.5s transient_blur=%.5s fast_launch=%.5s thermal=%.16s",
+  say("admission shader_dir_enabled=%d glass_scale_requested=%.12s glass_hook_symbol=%s kawase=%.5s "
+      "transient_blur=%.5s fast_launch=%.5s thermal=%.16s",
       getenv("IDROID_SHADERS_DIR") && strcmp(setting("IDROID_SHADERS_DIR"), "0") != 0,
+      setting("IDROID_LIQUID_GLASS_SCALE"),
+      dlsym(RTLD_DEFAULT, "rvg_set_liquid_glass_scale") ? "present" : "absent",
       setting("IDROID_KAWASE_GLASS"), setting("IDROID_TRANSIENT_BLUR"), setting("IDROID_FAST_LAUNCH"),
       setting("IDROID_THERMAL_POLICY"));
   say("probe-start: opening Vulkan device (surface_ram=%llu MiB tiered=%s small=%s)",

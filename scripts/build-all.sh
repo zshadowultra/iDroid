@@ -49,6 +49,8 @@ if [ "$GRADLE_ONLY" -eq 1 ]; then
   ./gradlew :app:assembleDebug
   mkdir -p build/apk
   cp app/build/outputs/apk/debug/app-debug.apk build/apk/idroid-gradle-debug.apk
+  # The Gradle panel APK carries no native GPU components; its name says so.
+  echo "build-all.sh: gradle panel APK is a reduced build (no GPU components)"
   (cd build/apk && sha256sum idroid-gradle-debug.apk > SHA256SUMS.txt)
   cat build/apk/SHA256SUMS.txt
   exit 0
@@ -88,16 +90,20 @@ else
   echo "==> [3-4/6] Skipping GPU native build (--skip-gpu)"
 fi
 
-echo "==> [5/6] Packaging build/apk/idroid.apk"
+echo "==> [5/6] Packaging APK (full-gpu, or reduced where GPU components are absent)"
 scripts/build-apk.sh
+APK_VARIANT=$(cat build/apk/variant.txt)
+APK_FILE=idroid.apk
+[ "$APK_VARIANT" = reduced ] && APK_FILE=idroid-reduced.apk
+scripts/verify-apk-components.sh --"$APK_VARIANT" "build/apk/$APK_FILE"
 
 echo "==> [6/6] Computing SHA-256 checksums"
 (
   cd build/apk
-  sha256sum idroid.apk > SHA256SUMS.txt
+  sha256sum "$APK_FILE" > SHA256SUMS.txt
   if [ -f ../gpu/host/bin/gpu-host ]; then
     sha256sum ../gpu/host/bin/gpu-host ../gpu/host/lib/libreims_vgpu.so >> SHA256SUMS.txt
   fi
 )
 cat build/apk/SHA256SUMS.txt
-echo "build-all.sh: complete -> build/apk/idroid.apk"
+echo "build-all.sh: complete -> build/apk/$APK_FILE ($APK_VARIANT)"

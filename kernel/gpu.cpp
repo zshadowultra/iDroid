@@ -616,11 +616,28 @@ bool kept_from_here() {
   return kept_from(base ? base + 1 : g_exe_path);
 }
 
+// Per-process GPU-use evidence, bounded to one line per kind per process
+// (reset on fork/exec with the rest of this process's GPU state). This proves
+// which guest programs actually reached the accelerator; it is not a Vulkan
+// submission count, which stays unobservable at this boundary.
+static std::atomic<uint32_t> g_use_noted{0};
+enum UseKind : uint32_t { kUseDenied = 1, kUseOpen = 2, kUseContext = 4 };
+static void note_gpu_use(UseKind kind, const char* what) {
+  if (g_use_noted.fetch_or(kind) & kind) return;
+  const char* base = strrchr(g_exe_path, '/');
+  logf("gpu-use process=%.64s pid=%d event=%s present=%d kept_from_gpu=%d restricted=%d",
+       base ? base + 1 : g_exe_path, getpid(), what, g_present, kept_from_here(), restricted());
+}
+void note_accelerator_denied() { note_gpu_use(kUseDenied, "accelerator_denied"); }
+
 int32_t open(uint32_t type) {
   if (!g_present) return kIOReturnUnsupported;
   if (type == kRgfxClient) {
-    std::lock_guard<std::mutex> hold(g_lock);
-    g_opens++;
+    {
+      std::lock_guard<std::mutex> hold(g_lock);
+      g_opens++;
+    }
+    note_gpu_use(kUseOpen, "rgfx_open");
     return 0;
   }
   if ((type & 0xffff) == kIOGPUDeviceClient || (type & 0xffff) == 5) return 0;
@@ -648,6 +665,7 @@ void close(uint32_t type) {
 }
 
 void reset() {
+  g_use_noted.store(0);
   {
     std::lock_guard<std::mutex> hold(g_calls_lock);
     g_calls = {};
@@ -663,6 +681,7 @@ void reset() {
 }
 
 void reset_after_fork() {
+  g_use_noted.store(0);
   // The parent's client is the parent's: its connections are only closed here, which ends
   // nothing while the parent holds them, and its window's range is free again.
   new (&g_lock) std::mutex();
@@ -715,8 +734,11 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       std::lock_guard<std::mutex> hold(g_lock);
       if (g_opens == 0) return kIOReturnNotOpen;
     }
-    if (!log_on(Log::kFrames) || selector == kRgfxSelWaitCompletions)
-      return host_method(selector, in, struct_in, struct_out_max, out, struct_out);
+    if (!log_on(Log::kFrames) || selector == kRgfxSelWaitCompletions) {
+      const int32_t r = host_method(selector, in, struct_in, struct_out_max, out, struct_out);
+      if (r == 0 && selector == kRgfxSelOpenContext) note_gpu_use(kUseContext, "context_open");
+      return r;
+    }
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     const int32_t r = host_method(selector, in, struct_in, struct_out_max, out, struct_out);
@@ -724,6 +746,7 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
     const uint64_t us = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000);
     const uint64_t now_us = static_cast<uint64_t>(t1.tv_sec) * 1000000ull + static_cast<uint64_t>(t1.tv_nsec) / 1000;
     note_call(selector, r, now_us, us);
+    if (r == 0 && selector == kRgfxSelOpenContext) note_gpu_use(kUseContext, "context_open");
     return r;
   }
 
@@ -774,6 +797,7 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       out[2] = kRgfxContextVaBase + static_cast<uint64_t>(slot) * kRgfxContextVaSpan;
       out[3] = g_window;
       out[4] = g_record.region_size;
+      note_gpu_use(kUseContext, "context_open");
       return 0;
     }
     case kRgfxSelWaitCompletions: {

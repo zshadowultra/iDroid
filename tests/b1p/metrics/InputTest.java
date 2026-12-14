@@ -38,6 +38,17 @@ final class InputTest {
         response = input.snapshotResponse();
         check(response.expired == 3 && response.coalesced == 16 && response.unmatched == 4);
         check(response.inputToNextObservedFrameUs.count() == 1);
+        check(response.fullFramesReceived == 4 && response.dirtyFramesReceived == 0);
+
+        // A dirty-strip receipt is equivalent next-frame evidence, counted apart.
+        B1Stats dirtyStats = B1Stats.create(new UUID(3, 4));
+        B1Input dirtyInput = new B1Input(dirtyStats);
+        check(dirtyInput.enqueue(link, true, false, false, false, 0, -1, 1_000) != 0);
+        dirtyInput.frameReceived(link, 1_400, true);
+        B1Input.Response dirtyResponse = dirtyInput.snapshotResponse();
+        check(dirtyResponse.inputToNextObservedFrameUs.count() == 1
+                && dirtyResponse.inputToNextObservedFrameUs.totalUs() == 400);
+        check(dirtyResponse.fullFramesReceived == 0 && dirtyResponse.dirtyFramesReceived == 1);
 
         for (int i = 0; i < B1Stats.CORRELATION_CAPACITY; i++)
             check(input.enqueue(link, true, false, false, false, 0, -1, 5_015_000) != 0);

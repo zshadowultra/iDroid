@@ -8,6 +8,9 @@ MATCH(VkPhysicalDeviceFeatures);
 MATCH(VkPhysicalDeviceFeatures2);
 MATCH(VkPhysicalDeviceVulkan12Features);
 MATCH(VkPhysicalDeviceVulkan13Features);
+MATCH(VkPhysicalDeviceProperties2);
+MATCH(VkPhysicalDeviceDriverProperties);
+MATCH(VkQueueFamilyProperties);
 static_assert(offsetof(idroid::profile::VkPhysicalDeviceFeatures,shaderInt64)==offsetof(VkPhysicalDeviceFeatures,shaderInt64));
 static_assert(offsetof(idroid::profile::VkPhysicalDeviceProperties, limits_and_sparse) ==
               offsetof(VkPhysicalDeviceProperties, limits));

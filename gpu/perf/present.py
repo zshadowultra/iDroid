@@ -53,7 +53,31 @@ def report(period, times):
           ", ".join(f"{k}x:{v}" for k, v in sorted(bins.items())))
 
 
+def self_test():
+    # Duplicate ready buffers across overlapping windows count once, at their
+    # first presentation; a repeated present time is one visible update.
+    period, times = frames([
+        "16666666",
+        "1 1000000000 999000000",
+        "2 1016666666 1015000000",
+        "16666666",
+        "2 1016666666 1015000000",
+        "3 1033333332 1031000000",
+    ])
+    assert period == 16666666 and len(times) == 3, (period, times)
+    try:
+        frames(["16666666", "1 1000000000 999000000",
+                "16666666", "2 2000000000 1999000000"])
+        raise AssertionError("non-overlapping windows must be rejected")
+    except ValueError:
+        pass
+    print("present.py --self-test: PASSED")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+        self_test()
+        sys.exit(0)
     try:
         with open(sys.argv[1]) as f:
             report(*frames(f))

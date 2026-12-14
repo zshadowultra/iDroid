@@ -25,6 +25,8 @@ import java.util.regex.Pattern;
 /** Parent evidence for one fresh Setup probe, including its driver retries. */
 final class B1Probe {
     private static final int MAX_RECORD_BYTES = 16 * 1024;
+    /** Bounded child evidence; attempts past this are counted, not stored. */
+    static final int MAX_CHILDREN = 16;
     static final String PARENT_ENTRY = "gpu-probe-parent.log";
 
     /** Atomic parent record, read once for both ZIP entries, independent of the child log. */
@@ -106,6 +108,7 @@ final class B1Probe {
     private final String header;
     private final long launchMonoNs;
     private final List<Child> children = new ArrayList<>(4);
+    private int childrenAttempted, childrenOmitted;
     private String result = "pending";
     private String reason = "probe_in_progress";
     private File output;
@@ -141,9 +144,10 @@ final class B1Probe {
 
     String attemptId() { return id; }
 
-    Child beforeLaunch(boolean turnip, boolean small, long nowNs) {
-        Child child = new Child(children.size() + 1, turnip, small, nowNs);
-        children.add(child);
+    Child beforeLaunch(Gpu.Attempt attempt, long nowNs) {
+        Child child = new Child(++childrenAttempted, attempt, nowNs);
+        if (children.size() < MAX_CHILDREN) children.add(child);
+        else childrenOmitted++;
         persist(false);
         return child;
     }
@@ -294,7 +298,10 @@ final class B1Probe {
                 .append("detail_truncated=").append(yesNo(detailTruncated)).append('\n')
                 .append("detail_raw_fallback=").append(yesNo(rawFallback)).append('\n')
                 .append("detail_parent_fallback=").append(yesNo(parentFallback)).append('\n')
-                .append(cacheFields());
+                .append(cacheFields())
+                .append("child_attempted_count=").append(childrenAttempted).append('\n')
+                .append("child_recorded_count=").append(children.size()).append('\n')
+                .append("child_omitted_count=").append(childrenOmitted).append('\n');
         for (Child child : children) {
             data.append("gpu-probe: launch id=").append(id).append(child.identity())
                     .append(" child_started=").append(child.started).append('\n');
@@ -494,7 +501,7 @@ final class B1Probe {
 
     static final class Child {
         private final int index;
-        private final boolean turnip, small;
+        private final Gpu.Attempt attempt;
         private final long startNs;
         private String started = "pending";
         private State state, readiness;
@@ -503,16 +510,16 @@ final class B1Probe {
         private Integer exit;
         private String errorCategory, error;
 
-        private Child(int index, boolean turnip, boolean small, long startNs) {
+        private Child(int index, Gpu.Attempt attempt, long startNs) {
             this.index = index;
-            this.turnip = turnip;
-            this.small = small;
+            this.attempt = attempt;
             this.startNs = startNs;
         }
 
         private String identity() {
-            return " child=" + index + " driver=" + (turnip ? "turnip" : "system")
-                    + " floor=" + (small ? "small" : "full");
+            return " child=" + index + " driver=" + attempt.driver.id + " mode=" + attempt.probe
+                    + " floor=" + (attempt.small ? "small" : "full") + " adapt=" + attempt.adapt
+                    + " shim_requested=" + attempt.shimRequested();
         }
     }
 }

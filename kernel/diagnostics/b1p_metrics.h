@@ -12,7 +12,7 @@ namespace b1p {
 
 // Keep the little-endian snapshot layout in sync with B1Stats.java.
 inline constexpr uint32_t magic = 0x4d503142; // bytes "B1PM"
-inline constexpr uint32_t version = 1;
+inline constexpr uint32_t version = 2;
 inline constexpr uint32_t clock_monotonic_us = 1;
 inline constexpr uint64_t value_max = INT64_MAX;
 inline constexpr uint32_t frame_sample_stride = 16;
@@ -83,7 +83,10 @@ enum MetricId : size_t {
   input_events_cancelled, input_correlation_dropped,
   attach_failures = 120, snapshot_failures, slot_exhausted, records_dropped,
   guest_runtime_attached, gpu_host_attachments, shared_arena_init, guest_ui_ready,
-  metric_slots = 128,
+  // Schema v2: CPU panel transport split by frame type (plan Package 4).
+  frame_panel_send_dirty_us = 128, frame_cpu_full_sent, frame_cpu_dirty_sent,
+  frame_cpu_full_send_failed, frame_cpu_dirty_send_failed,
+  metric_slots = 144,
 };
 
 inline constexpr size_t linear_buckets = 256;
@@ -191,7 +194,7 @@ static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
 static_assert(std::atomic_ref<uint64_t>::required_alignment == alignof(uint64_t));
 static_assert(sizeof(Header) == 40 && offsetof(Header, session_msb) == 16);
 static_assert(sizeof(Metric) == 2264 && offsetof(Metric, buckets) == 104);
-static_assert(offsetof(Snapshot, metrics) == 40 && snapshot_bytes == 289832);
+static_assert(offsetof(Snapshot, metrics) == 40 && snapshot_bytes == 326056);
 static_assert(snapshot_bytes < native_storage_limit);
 
 constexpr Header header_for(uint64_t session_msb, uint64_t session_lsb) {

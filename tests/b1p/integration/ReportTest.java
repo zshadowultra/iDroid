@@ -72,7 +72,7 @@ public final class ReportTest {
             }
         }
         check(sections == SECTIONS.length, "missing metric family");
-        field(fields, "identity.b1p_version", "1");
+        field(fields, "identity.b1p_version", "2");
         field(fields, "integrity.snapshot_scope", "stable_per_metric_no_common_native_android_cut");
         check(fields.containsKey("integrity.summary_truncated"), "missing final integrity fields");
         return fields;
@@ -202,7 +202,7 @@ public final class ReportTest {
                           long versionCode, boolean cached) throws IOException {
         B1Probe probe = new B1Probe(new File(home, B1Probe.PARENT_ENTRY), Long.toString(versionCode), VERSION, 1, 1_000,
                 error -> { throw new AssertionError(error); });
-        B1Probe.Child child = probe.beforeLaunch(false, false, 2_000);
+        B1Probe.Child child = probe.beforeLaunch(new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES), 2_000);
         if (state != B1Probe.State.LAUNCH_FAILED) probe.started(child);
         if (output != null) {
             File log = new File(home, "gpu-probe.log");
@@ -224,6 +224,13 @@ public final class ReportTest {
         field(report, "gpu_probe.attempt_id", probe.attemptId());
         field(report, "gpu_probe.state", "measured");
         field(report, "gpu_probe.outcome", "refused");
+        field(report, "gpu_probe.child.1.driver", "system");
+        field(report, "gpu_probe.child.1.mode", "YES");
+        field(report, "gpu_probe.child.1.adapt", "false");
+        field(report, "gpu_probe.child.1.shim_requested", "false");
+        field(report, "gpu_probe.child_attempted_count", "1");
+        field(report, "gpu_probe.child_recorded_count", "1");
+        field(report, "gpu_probe.child_omitted_count", "0");
         field(report, "gpu_probe.child.1.state", state.label);
         field(report, "gpu_probe.child.1.elapsed_us", "50");
         field(report, "gpu_probe.elapsed_us", "100");
@@ -269,6 +276,40 @@ public final class ReportTest {
         Map<String, String> cached = probeFixture("06-cached-refusal", null, B1Probe.State.EXITED, true, 1, true);
         field(cached, "gpu_probe.cache_status", "cached_lookup_observed");
         field(cached, "gpu_probe.cached_lookup_count", "1");
+        // Seven-child phone matrix: later chosen PanVK attempt and adapter stay represented.
+        File sevenHome = folder();
+        B1Probe seven = new B1Probe(new File(sevenHome, B1Probe.PARENT_ENTRY), "10", VERSION, 1, 1_000,
+                error -> { throw new AssertionError(error); });
+        Gpu.Attempt[] matrix = {
+                new Gpu.Attempt(Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES),
+                new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
+                new Gpu.Attempt(Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES),
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES),
+                new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL)};
+        for (int i = 0; i < matrix.length; i++) {
+            B1Probe.Child child = seven.beforeLaunch(matrix[i], 2_000);
+            seven.started(child);
+            boolean last = i == matrix.length - 1;
+            seven.observe(child, last ? B1Probe.State.READY : B1Probe.State.EXITED,
+                    last ? B1Probe.State.READY : B1Probe.State.EXITED, 52_000, true, last ? null : 1, null);
+        }
+        seven.finish("EXPERIMENTAL", "host_ready", 101_000);
+        Map<String, String> sevenReport = fixture("07-seven-children", sevenHome, BUILD, null,
+                s -> source(null), "inconclusive");
+        field(sevenReport, "gpu_probe.outcome", "experimental");
+        field(sevenReport, "gpu_probe.child_attempted_count", "7");
+        field(sevenReport, "gpu_probe.child_recorded_count", "7");
+        field(sevenReport, "gpu_probe.child_omitted_count", "0");
+        field(sevenReport, "gpu_probe.child.4.driver", "system");
+        field(sevenReport, "gpu_probe.child.4.mode", "APPS");
+        field(sevenReport, "gpu_probe.child.4.adapt", "true");
+        field(sevenReport, "gpu_probe.child.4.shim_requested", "true");
+        field(sevenReport, "gpu_probe.child.6.mode", "SERVICES");
+        field(sevenReport, "gpu_probe.child.7.driver", "panvk");
+        field(sevenReport, "gpu_probe.child.7.mode", "EXPERIMENTAL");
+        field(sevenReport, "gpu_probe.child.7.state", "ready");
     }
 
     private void boundaries() throws IOException {
@@ -337,11 +378,17 @@ public final class ReportTest {
 
         B1Stats.Metric proxy = B1Stats.standaloneMetric();
         timing(proxy, 20_000, ESTIMATED, NEXT_CPU_PANEL_FRAME_RECEIPT_ONLY);
-        B1Input.Response response = new B1Input.Response(proxy.snapshot(), 0, 0);
+        B1Input.Response response = new B1Input.Response(proxy.snapshot(), 0, 0, 4, 6);
         Map<String, String> next = fixture("13-next-frame-proxy", timeline(java, response, memory(), phases(java, READY), READY,
                 null, null, true), nativeStats);
         field(next, "input.input_to_next_observed_frame_us.state", "estimated");
         field(next, "input.causal_unmatched", "1");
+        field(next, "input.proxy_full_frames_received", "4");
+        field(next, "input.proxy_dirty_frames_received", "6");
+        // No frame accounting in this fixture: stages are unavailable, never zero.
+        field(next, "frames.frame_accounting.cpu_dirty_received", "unavailable");
+        field(next, "frames.frame_accounting.gpu_display_submitted", "unavailable");
+        field(next, "frames.frame_accounting.surface_presented.state", "unavailable");
         field(next, "input.causal_matches.state", "unavailable");
     }
 
@@ -482,6 +529,71 @@ public final class ReportTest {
         }
     }
 
+    /** Plan package 2: summaries persist atomically with rotation, errors are recoverable. */
+    private void diagnosticsStore() throws IOException {
+        File home = folder();
+        check(DiagnosticsStore.readLatest(home) == null, "no summary before first persist");
+        check(DiagnosticsStore.readError(home) == null, "no error before first failure");
+        DiagnosticsStore.persistSummary(home, "summary-one\n");
+        check("summary-one\n".equals(DiagnosticsStore.readLatest(home)), "latest persisted");
+        check(DiagnosticsStore.readPrevious(home) == null, "no previous after first persist");
+        DiagnosticsStore.persistSummary(home, "summary-two\n");
+        check("summary-two\n".equals(DiagnosticsStore.readLatest(home)), "latest rotated in");
+        check("summary-one\n".equals(DiagnosticsStore.readPrevious(home)),
+                "previous survives the next persist (next boot)");
+        File dir = DiagnosticsStore.dir(home);
+        String[] names = dir.list();
+        check(names != null && names.length == 2, "atomic writes leave no temp files");
+        // A crash that loses latest still recovers the previous summary.
+        check(DiagnosticsStore.latestFile(home).delete(), "fixture removes latest");
+        check("summary-one\n".equals(DiagnosticsStore.readLatest(home)), "latest falls back to previous");
+        DiagnosticsStore.persistSummary(home, "summary-three\n");
+        check("summary-three\n".equals(DiagnosticsStore.readLatest(home)), "persist after fallback");
+        // Bounded: an oversized summary is truncated with a marker, never stored whole.
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < 2 * DiagnosticsStore.MAX_SUMMARY_BYTES; i++) big.append('x');
+        DiagnosticsStore.persistSummary(home, big.toString());
+        String stored = DiagnosticsStore.readLatest(home);
+        check(stored.getBytes(StandardCharsets.UTF_8).length <= DiagnosticsStore.MAX_SUMMARY_BYTES
+                && stored.contains("[truncated:"), "oversized summary bounded with marker");
+        check("summary-three\n".equals(DiagnosticsStore.readPrevious(home)), "rotation before truncation");
+        // Collection errors: stage + message recorded, readable, cleared on success.
+        DiagnosticsStore.recordError(home, "create_archive", "disk full\nsecond line");
+        String error = DiagnosticsStore.readError(home);
+        check(error != null && error.contains("stage=create_archive") && error.contains("disk full second line"),
+                "last collection error recorded on one line");
+        DiagnosticsStore.clearError(home);
+        check(DiagnosticsStore.readError(home) == null, "error cleared after success");
+        // Identity + memory coverage fields reach the summary itself.
+        B1Report.Identity identity = new B1Report.Identity(10, VERSION, "abc123", "synthetic", "fixture",
+                "test", 36, "dev.adroid", "arm64-v8a", "libgpuhost.so=missing,libikernel.so=present");
+        Map<String, String> fields = parse(B1Report.format(identity, B1Probe.snapshot(home),
+                slot -> null, s -> source(null)));
+        field(fields, "identity.package", "dev.adroid");
+        field(fields, "identity.abi", "arm64-v8a");
+        contains(fields, "identity.components", "libgpuhost.so=missing");
+        check(fields.containsKey("memory.coverage.state") || fields.containsKey("memory.state"),
+                "memory coverage or unavailable state present");
+        // The archive carries the persisted diagnostics beside the legacy entries.
+        DiagnosticsStore.persistSummary(home, "archived-summary\n");
+        DiagnosticsStore.recordError(home, "save_logs", "fixture");
+        File archive = new File(home, "synthetic-diagnostics.zip");
+        B1Probe.Snapshot probe = B1Probe.snapshot(home);
+        LogShare.writeArchive(archive, home, "synthetic fixture\n", "summary\n", probe, out -> {
+            out.putNextEntry(new ZipEntry("logcat.txt"));
+            out.closeEntry();
+        });
+        try (ZipFile zip = new ZipFile(archive)) {
+            check("archived-summary\n".equals(new String(
+                    read(zip, "diagnostics/latest-summary.txt"), StandardCharsets.UTF_8)),
+                    "archive carries latest summary");
+            check(zip.getEntry("diagnostics/previous-summary.txt") != null, "archive carries previous");
+            check(new String(read(zip, "diagnostics/last-collection-error.txt"), StandardCharsets.UTF_8)
+                    .contains("stage=save_logs"), "archive carries last error");
+            fixtures++;
+        }
+    }
+
     private static void invalidClassifications() {
         String report = B1Report.format(new B1Session.Timeline[4]);
         Map<String, String> fields = parse(report);
@@ -507,6 +619,7 @@ public final class ReportTest {
         test.phasesAndMemory();
         test.staleAndPressure();
         test.missingLogs();
+        test.diagnosticsStore();
         invalidClassifications();
         System.out.println("B1-P synthetic ZIP fixtures passed (" + test.fixtures + " archives; invalid classifications rejected)");
     }

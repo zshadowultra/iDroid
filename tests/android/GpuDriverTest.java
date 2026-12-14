@@ -40,8 +40,33 @@ public class GpuDriverTest {
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
     }
 
+    private static void checkDiagnostics() {
+        // shim_requested mirrors the host load condition: bundled driver, adapter, or both.
+        if (new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES).shimRequested())
+            throw new AssertionError("system without adapter must not request the shim");
+        if (!new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS).shimRequested())
+            throw new AssertionError("adapter-only attempt must request the shim");
+        if (!new Gpu.Attempt(Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES).shimRequested()
+                || !new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL).shimRequested())
+            throw new AssertionError("bundled driver must request the shim");
+        // Classification follows the attempt mode, not the small floor alone.
+        if (!"gpu_services_only".equals(B1Renderer.resolvedFor(Gpu.Probe.SERVICES))
+                || !"gpu_apps_cpu_compositor".equals(B1Renderer.resolvedFor(Gpu.Probe.APPS))
+                || !"gpu_experimental".equals(B1Renderer.resolvedFor(Gpu.Probe.EXPERIMENTAL))
+                || !"gpu_full_requested".equals(B1Renderer.resolvedFor(Gpu.Probe.YES)))
+            throw new AssertionError("renderer classification");
+    }
+
     public static void main(String[] args) throws Exception {
         checkAttempts();
+        checkDiagnostics();
+        // Requested versus effective guest refresh (plan Package 5).
+        if (Gpu.effectiveRefreshHz(120f, 0, 0) != 120) throw new AssertionError("adaptive 120");
+        if (Gpu.effectiveRefreshHz(120f, 60, 0) != 60) throw new AssertionError("cap 60");
+        if (Gpu.effectiveRefreshHz(120f, 0, 30) != 30) throw new AssertionError("mode limit 30");
+        if (Gpu.effectiveRefreshHz(90f, 120, 60) != 60) throw new AssertionError("tightest limit");
+        if (Gpu.effectiveRefreshHz(0f, 0, 0) != 0) throw new AssertionError("no display");
+        if (Gpu.effectiveRefreshHz(59.94f, 0, 0) != 60) throw new AssertionError("rounding");
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()

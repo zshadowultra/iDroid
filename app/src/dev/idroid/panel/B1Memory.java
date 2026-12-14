@@ -409,6 +409,22 @@ final class B1Memory {
         final String steadyReason;
         final boolean sustainedCompleted;
 
+        /** Whether the recorded samples cover every expected process, or why they do not. */
+        B1Stats.State coverageState() {
+            if (totals.samples == 0)
+                return failedCollections > 0 ? B1Stats.State.UNAVAILABLE : B1Stats.State.INCOMPLETE;
+            return totals.fullPssSamples == totals.samples && totals.unreadableReads == 0
+                    ? B1Stats.State.SAMPLED : B1Stats.State.INCOMPLETE;
+        }
+
+        String coverageReason() {
+            if (totals.samples == 0)
+                return failedCollections > 0 ? "memory_collection_failed" : "no_completed_memory_collection";
+            if (totals.unreadableReads > 0) return "some_expected_processes_unreadable";
+            if (totals.fullPssSamples < totals.samples) return "partial_process_coverage";
+            return "every_sample_covered_every_expected_process";
+        }
+
         private Snapshot(Sample[] samples, Totals totals, Totals startup, Totals sustained,
                          long completedUs, long failedCollections, long interruptedCollections) {
             this.samples = samples;

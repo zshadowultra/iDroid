@@ -28,8 +28,15 @@ final class B1Report {
         final long code;
         final String name, revision, manufacturer, model, device;
         final int sdk;
+        /** Package, primary ABI and component availability (name=present|missing, comma-joined). */
+        final String packageName, abi, components;
 
         Identity(long code, String name, String revision, String manufacturer, String model, String device, int sdk) {
+            this(code, name, revision, manufacturer, model, device, sdk, null, null, null);
+        }
+
+        Identity(long code, String name, String revision, String manufacturer, String model, String device, int sdk,
+                 String packageName, String abi, String components) {
             this.code = code;
             this.name = name;
             this.revision = revision;
@@ -37,6 +44,9 @@ final class B1Report {
             this.model = model;
             this.device = device;
             this.sdk = sdk;
+            this.packageName = packageName;
+            this.abi = abi;
+            this.components = components;
         }
     }
 
@@ -83,6 +93,9 @@ final class B1Report {
         out.put("device_model", identity.model);
         out.put("device", identity.device);
         out.put("android_sdk", value(identity.sdk));
+        out.put("package", identity.packageName);
+        out.put("abi", identity.abi);
+        out.put("components", identity.components);
         B1Session.Timeline selected = null;
         String selectedSlot = null;
         if (read == null) out.sourceFailures++;
@@ -148,6 +161,36 @@ final class B1Report {
             out.put(label(id) + "_rate_hz", selected == null ? null : selected.animationRate(id));
         out.put("animation_produced_minus_submitted", selected == null ? null
                 : selected.animationDifference(ANIMATION_FRAMES_PRODUCED, ANIMATION_FRAMES_SUBMITTED));
+        out.section = Section.FRAMES;
+        B1Session.FrameAccounting frames = selected == null ? null : selected.frames;
+        out.put("frame_accounting.cpu_full_received", frames == null ? null : frames.cpuFullReceived);
+        out.put("frame_accounting.cpu_dirty_received", frames == null ? null : frames.cpuDirtyReceived);
+        out.put("frame_accounting.cpu_full_invalid", frames == null ? null : frames.cpuFullInvalid);
+        out.put("frame_accounting.cpu_dirty_invalid", frames == null ? null : frames.cpuDirtyInvalid);
+        out.metric("frame_accounting.cpu_full_conversion_us",
+                frames == null ? null : frames.cpuFullConversionUs, "android_snapshot_unavailable", false);
+        out.metric("frame_accounting.cpu_dirty_conversion_us",
+                frames == null ? null : frames.cpuDirtyConversionUs, "android_snapshot_unavailable", false);
+        long[] gpu = frames == null ? null : frames.gpuDisplay;
+        String[] gpuStages = {"received", "eligible", "skipped", "invalid", "no_layer", "submitted"};
+        for (int i = 0; i < gpuStages.length; i++)
+            out.put("frame_accounting.gpu_display_" + gpuStages[i], gpu == null ? null : gpu[i]);
+        boolean commitObservable = gpu != null && gpu[7] != 0;
+        out.put("frame_accounting.gpu_display_committed", commitObservable ? gpu[6] : null);
+        out.put("frame_accounting.gpu_display_commit_state",
+                gpu == null ? "unavailable" : commitObservable ? "measured" : "unavailable");
+        out.put("frame_accounting.gpu_display_commit_reason",
+                gpu == null ? "display_link_unavailable"
+                        : commitObservable ? "surface_transaction_commit_callback"
+                        : "commit_callback_unavailable");
+        // A commit is never physical presentation; that stage stays unavailable
+        // until SurfaceFlinger evidence is correlated externally (present.py).
+        out.state("frame_accounting.surface_presented.", UNAVAILABLE, "physical_display_unobservable");
+        out.put("frame_rates.guest_hz", frames == null || frames.guestHz == 0 ? null : frames.guestHz);
+        out.put("frame_rates.requested_display_hz",
+                frames == null || frames.requestedDisplayHz == 0 ? null : frames.requestedDisplayHz);
+        out.put("frame_rates.actual_display_millihz",
+                frames == null || frames.actualDisplayMillihz == 0 ? null : frames.actualDisplayMillihz);
         out.section = Section.INPUT;
         for (B1Stats.InputUnavailable id : B1Stats.InputUnavailable.values()) out.state(label(id) + '.', id.state(), id.reason());
         B1Input.Response response = selected == null ? null : selected.inputResponse;
@@ -158,6 +201,8 @@ final class B1Report {
         boolean proxyObserved = response != null && response.inputToNextObservedFrameUs.eligible() > 0;
         out.put("causal_unmatched", proxyObserved ? response.unmatched : null);
         out.put("proxy_expired", proxyObserved ? response.expired : null);
+        out.put("proxy_full_frames_received", response == null ? null : response.fullFramesReceived);
+        out.put("proxy_dirty_frames_received", response == null ? null : response.dirtyFramesReceived);
         out.section = Section.MEMORY;
         out.memory(selected);
         out.section = Section.TARGETS;
@@ -268,6 +313,7 @@ final class B1Report {
         String recordedOutcome = fields.get("outcome");
         String outcome = recordedOutcome == null ? "" : recordedOutcome.toLowerCase(Locale.ROOT);
         if (!("pending".equals(outcome) || "yes".equals(outcome) || "apps".equals(outcome)
+                || "services".equals(outcome) || "experimental".equals(outcome)
                 || "no_host".equals(outcome) || "refused".equals(outcome) || "unavailable".equals(outcome))) {
             state("", UNAVAILABLE, "parent_record_invalid");
             return;
@@ -287,7 +333,7 @@ final class B1Report {
                 "detail_raw_fallback", "detail_parent_fallback"}) put(key, fields.get(key));
         String cached = fields.get("cached_lookup_count");
         put("cache_status", cached == null ? null : "0".equals(cached) ? "fresh_only" : "cached_lookup_observed");
-        boolean[][] childSeen = new boolean[2][4];
+        boolean[][] childSeen = new boolean[2][B1Probe.MAX_CHILDREN];
         int detail = 0;
         for (String line : probe.lines()) {
             if (line.startsWith("detail_line=")) {
@@ -297,6 +343,22 @@ final class B1Report {
                 probeChild(line, childSeen);
             }
         }
+        // Distinct represented children (launch or outcome), plus explicit omission accounting:
+        // parent-record omissions were never written as lines; report omissions were over the cap.
+        java.util.Set<Integer> represented = new java.util.HashSet<>();
+        for (int i = 0; i < B1Probe.MAX_CHILDREN; i++)
+            if (childSeen[0][i] || childSeen[1][i]) represented.add(i + 1);
+        put("child_attempted_count", fields.get("child_attempted_count"));
+        put("child_recorded_count", represented.size());
+        int parentOmitted = parseCount(fields.get("child_omitted_count"));
+        put("child_omitted_count", parentOmitted + probeChildOmitted);
+    }
+
+    private int probeChildOmitted;
+
+    private static int parseCount(String value) {
+        try { return value == null ? 0 : Math.max(0, Integer.parseInt(value)); }
+        catch (NumberFormatException ignored) { return 0; }
     }
 
     private void probeChild(String line, boolean[][] seen) {
@@ -306,14 +368,18 @@ final class B1Report {
             if (eq > 0) fields.put(word.substring(0, eq), word.substring(eq + 1));
         }
         String child = fields.get("child");
-        if (child == null || !child.matches("[1-4]")) return;
+        if (child == null || !child.matches("[1-9][0-9]*")) { probeChildOmitted++; return; }
+        int number;
+        try { number = Integer.parseInt(child); }
+        catch (NumberFormatException ignored) { probeChildOmitted++; return; }
+        if (number > B1Probe.MAX_CHILDREN) { probeChildOmitted++; return; }
         boolean outcome = line.startsWith("gpu-probe: outcome ");
-        int index = child.charAt(0) - '1';
+        int index = number - 1;
         if (seen[outcome ? 1 : 0][index]) return;
         seen[outcome ? 1 : 0][index] = true;
         String[] keys = outcome
                 ? new String[]{"state", "readiness", "elapsed_us", "exit", "ended", "stuck", "process_state"}
-                : new String[]{"driver", "floor", "child_started"};
+                : new String[]{"driver", "mode", "floor", "adapt", "shim_requested", "child_started"};
         for (String key : keys) {
             String value = fields.get(key);
             put("child." + child + '.' + key, "na".equals(value) || value == null || value.length() > 32 ? null : value);
@@ -351,7 +417,7 @@ final class B1Report {
         if (slot < 32) return Section.ICONS;
         if (slot >= 48 && slot < 60) return Section.ANIMATION;
         if (slot >= 64 && slot < 68 || slot >= 115 && slot < 120) return Section.INPUT;
-        if (slot < 75) return Section.FRAMES;
+        if (slot < 75 || slot >= 128) return Section.FRAMES;
         if (slot >= 77 && slot < 96) return Section.GUEST;
         if (slot < 112) return Section.GPU_RUNTIME;
         if (slot < 115) return Section.MEMORY;
@@ -418,6 +484,11 @@ final class B1Report {
                         : session.sessionId == null ? NOT_EXERCISED : INCOMPLETE,
                 m.totals.samples > 0 ? "per_sample_process_coverage" : m.failedCollections > 0
                         ? "memory_collection_failed" : "no_completed_memory_collection");
+        state("coverage.", m.coverageState(), m.coverageReason());
+        put("coverage.expected_process_reads", m.totals.expectedReads);
+        put("coverage.pss_process_reads", m.totals.pssReads);
+        put("coverage.unreadable_process_reads", m.totals.unreadableReads);
+        put("unavailable_reason", m.totals.samples > 0 ? null : m.coverageReason());
         put("overwritten_samples", m.overwritten);
         put("failed_collections", m.failedCollections);
         put("last_collection_failure", session.memoryFailure);

@@ -210,6 +210,23 @@ static VkResult VKAPI_CALL ok_end(VkCommandBuffer cb_) {
     return VK_SUCCESS;
 }
 
+static uint32_t fake_api;
+static void VKAPI_CALL fake_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties* out) {
+    (void)pd;
+    memset(out, 0, sizeof *out);
+    out->apiVersion = fake_api;
+    out->vendorID = 0x13B5;
+    out->deviceID = 0x7200;
+    out->driverVersion = 46u << 22;
+    strcpy(out->deviceName, "Mali-G610");
+}
+static VkResult VKAPI_CALL fake_exts(VkPhysicalDevice pd, const char* layer, uint32_t* n,
+                                     VkExtensionProperties* out) {
+    (void)pd; (void)layer; (void)out;
+    *n = 0;
+    return VK_SUCCESS;
+}
+
 int main(void) {
     repeated_draws();
     submissions();
@@ -283,6 +300,23 @@ int main(void) {
     other_vendor.vendorID = 0x5143;
     assert(verified_arm_int64_driver(&other_vendor) == 0);
     puts("Vulkan adapter: verified ARM int64 driver filter passed");
+
+    // The G610 is not the verified G78: no shaderInt64 is reported for it,
+    // while the general 1.1/1.2 API adaptation still applies by API alone.
+    VkPhysicalDeviceProperties g610 = {.vendorID = 0x13B5, .driverVersion = 38u << 22};
+    strcpy(g610.deviceName, "Mali-G610");
+    assert(verified_arm_int64_driver(&g610) == 0);
+    setenv("IDROID_VULKAN_ADAPT", "1", 1);
+    Instance fake_inst = {.GetPhysicalDeviceProperties = fake_props,
+                          .EnumerateDeviceExtensionProperties = fake_exts};
+    fake_api = VK_MAKE_API_VERSION(0, 1, 2, 198);
+    Physical* learned = learn_physical(&fake_inst, (VkPhysicalDevice)(uintptr_t)0x6101);
+    assert(learned->adapted == 1 && learned->int64 == 0);
+    assert(shown_api(learned) == VK_MAKE_API_VERSION(0, 1, 3, 198));
+    fake_api = VK_MAKE_API_VERSION(0, 1, 3, 279);
+    learned = learn_physical(&fake_inst, (VkPhysicalDevice)(uintptr_t)0x6102);
+    assert(learned->adapted == 0 && learned->int64 == 0);
+    puts("Vulkan adapter: G610 eligibility without int64 reporting passed");
 
     // Deferred pipeline compilation failure: suppress draws and propagate via EndCommandBuffer.
     {

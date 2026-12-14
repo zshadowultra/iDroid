@@ -53,6 +53,18 @@ struct VulkanCapsProbe {
   uint32_t api_version = 0;
   uint8_t pipeline_cache_uuid[16] = {};
   std::string device_name;
+  // Diagnostics (Phase 2 Package 3). This probe reads the FIRST physical device
+  // through the system loader, before any --driver/--adapt shim: it is profile
+  // evidence, not proof of the translator's selected device.
+  uint32_t device_count = 0;
+  std::string driver_name;  // VkPhysicalDeviceDriverProperties, when queried
+  bool driver_properties_queried = false;
+  bool dynamic_rendering = false;
+  bool descriptor_indexing = false;
+  bool tile_image_extension = false;  // VK_EXT_shader_tile_image listed (feature unqueried)
+  uint32_t queue_families = 0;
+  uint32_t graphics_queues = 0;
+  uint32_t compute_queues = 0;
 
   // Mandatory floor bits.
   bool vulkan_1_1 = false;

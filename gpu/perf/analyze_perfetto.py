@@ -47,7 +47,10 @@ def parse_surfaceflinger_latency(text: str) -> tuple[float, list[float]]:
     except ValueError:
         refresh_ms = 16.667
 
-    present_ns: list[int] = []
+    # Overlapping --latency windows repeat buffers: keep the first presentation
+    # of each ready buffer so incoming/repeated rows cannot inflate the
+    # presented-frame count (same rule as present.py).
+    first_present_by_ready: dict[int, int] = {}
     for ln in lines[1:]:
         parts = ln.split()
         if len(parts) < 3:
@@ -57,12 +60,13 @@ def parse_surfaceflinger_latency(text: str) -> tuple[float, list[float]]:
         except ValueError:
             continue
         # Filter invalid / sentinel 0 or INT64_MAX timestamps
-        if t_present <= 0 or t_present >= (1 << 62):
+        if t_present <= 0 or t_present >= (1 << 62) or t_ready <= 0 or t_ready >= (1 << 62):
             continue
-        _ = (t_app, t_ready)
-        present_ns.append(t_present)
+        _ = t_app
+        if t_ready not in first_present_by_ready or t_present < first_present_by_ready[t_ready]:
+            first_present_by_ready[t_ready] = t_present
 
-    present_ns.sort()
+    present_ns = sorted(set(first_present_by_ready.values()))
     deltas_ms: list[float] = []
     for i in range(1, len(present_ns)):
         dt_ms = (present_ns[i] - present_ns[i - 1]) / 1_000_000.0
@@ -211,7 +215,20 @@ def run_self_test() -> int:
         reloaded = json.loads(out_path.read_text(encoding="utf-8"))
         assert reloaded["verdict"] == "heavy_jank_or_thermal_throttle"
 
-    print("analyze_perfetto.py --self-test: PASSED (3/3 scenarios verified)")
+    # Case 4: overlapping windows repeat ready buffers with later present
+    # rows; only the first presentation of each buffer counts.
+    overlap = ["16666666",
+               "0\t1000000000\t999000000",
+               "0\t1016666666\t1015000000",
+               "0\t1033333332\t1031000000",
+               # second window repeats the last two buffers, then adds one
+               "0\t1033333332\t1015000000",
+               "0\t1050000000\t1031000000",
+               "0\t1049999998\t1048000000"]
+    _, dt4 = parse_surfaceflinger_latency("\n".join(overlap))
+    assert len(dt4) == 3 and all(abs(d - 16.667) < 0.01 for d in dt4), dt4
+
+    print("analyze_perfetto.py --self-test: PASSED (4/4 scenarios verified)")
     return 0
 
 

@@ -155,7 +155,8 @@ static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the su
 static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
-static int64_t g_frames;                      // frames the host has sent, all told
+static struct FrameAccounting g_accounting;   // guarded by g_lock; committed is atomic
+static int64_t g_frames;                      // buffer transactions submitted (never skipped frames)
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
@@ -683,6 +684,7 @@ static void pace(int64_t period_ns, int64_t duration_ns, int drag) {
 
 static void on_commit(void* context, ASurfaceTransactionStats* stats) {
   (void)stats;
+  __atomic_add_fetch(&g_accounting.committed, 1, __ATOMIC_RELAXED);
   pthread_mutex_lock(&g_pace);
   if (g_pending == (uintptr_t)context) {
     g_pending = 0;
@@ -752,7 +754,9 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     uintptr_t ticket = g_pace_end && mono_ns() < g_pace_end ? ++g_ticket : 0;
     g_pending = ticket;
     pthread_mutex_unlock(&g_pace);
-    if (ticket) g_on_commit(t, (void*)ticket, on_commit);
+    // Every buffer transaction reports its commit where the API exists, so
+    // committed stays a counted stage separate from submission/presentation.
+    if (g_on_commit) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
@@ -798,6 +802,10 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   set_rate(t);
   ASurfaceTransaction_apply(t);
   ASurfaceTransaction_delete(t);
+  if (buffer) {
+    ++g_accounting.submitted;
+    ++g_frames;
+  }
 }
 
 static void forget_buffers(void) {
@@ -874,6 +882,10 @@ static void serve(int fd) {
       pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrame) {
       if (descriptors != ((p.d & kDisplayAcquireFence) != 0)) {
+        pthread_mutex_lock(&g_lock);
+        ++g_accounting.received;
+        ++g_accounting.invalid;
+        pthread_mutex_unlock(&g_lock);
         if (fence >= 0) close(fence);
         break;
       }
@@ -885,7 +897,7 @@ static void serve(int fd) {
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
-      if (b && g_layer) ++g_frames;
+      frame_accounting_received(&g_accounting, b != NULL, g_layer != NULL, skip);
       if (b && g_layer && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
@@ -1262,6 +1274,28 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
   int64_t n = g_frames;
   pthread_mutex_unlock(&g_lock);
   return n;
+}
+
+// Received, eligible, skipped, invalid, no-layer, submitted, committed and
+// whether commits are observable at all (ASurfaceTransaction_setOnCommit).
+// Committed is a transaction stage, never physical presentation.
+JNIEXPORT jlongArray JNICALL Java_dev_idroid_panel_DisplayLink_frameAccountingNative(JNIEnv* env,
+                                                                                     jclass cls) {
+  (void)cls;
+  jlong values[8];
+  pthread_mutex_lock(&g_lock);
+  values[0] = g_accounting.received;
+  values[1] = g_accounting.eligible;
+  values[2] = g_accounting.skipped;
+  values[3] = g_accounting.invalid;
+  values[4] = g_accounting.no_layer;
+  values[5] = g_accounting.submitted;
+  values[6] = __atomic_load_n(&g_accounting.committed, __ATOMIC_RELAXED);
+  values[7] = g_on_commit != NULL;
+  pthread_mutex_unlock(&g_lock);
+  jlongArray out = (*env)->NewLongArray(env, 8);
+  if (out) (*env)->SetLongArrayRegion(env, out, 0, 8, values);
+  return out;
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_nativeConfigureTuning(JNIEnv* env, jclass cls,

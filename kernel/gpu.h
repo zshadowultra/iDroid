@@ -41,6 +41,10 @@ void keep_from(const char* program);
 bool kept_from_here();
 // Whether the program of that name is one of them.
 bool kept_from(const char* program);
+// Diagnostics (Phase 2 Package 3): once per process, record that this program
+// was denied the accelerator, so a CPU-composited backboardd is provable from
+// ikernel.log instead of inferred from the requested mode.
+void note_accelerator_denied();
 
 // IOServiceOpen on the accelerator with this connect type. Returns an IOReturn.
 int32_t open(uint32_t type);

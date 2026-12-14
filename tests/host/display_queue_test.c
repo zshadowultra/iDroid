@@ -56,4 +56,21 @@ int main(void) {
   close(pipefd[1]);
   close(rx);
   close(tx);
+
+  // Accounting: skipped frames are received and eligible, never submitted;
+  // commits stay bounded by submissions; unknown buffers are invalid.
+  struct FrameAccounting a = {0};
+  frame_accounting_received(&a, 1, 1, 0);  // submitted below
+  frame_accounting_received(&a, 1, 1, 1);  // superseded
+  frame_accounting_received(&a, 1, 1, 1);  // superseded
+  frame_accounting_received(&a, 0, 1, 0);  // unknown buffer
+  frame_accounting_received(&a, 1, 0, 0);  // no layer yet
+  ++a.submitted;
+  ++a.committed;
+  assert(a.received == 5 && a.eligible == 3 && a.skipped == 2 && a.invalid == 1 &&
+         a.no_layer == 1 && a.submitted == 1 && a.committed == 1);
+  assert(frame_accounting_consistent(&a, 1));
+  ++a.committed;  // a commit without a submission is inconsistent
+  assert(!frame_accounting_consistent(&a, 1));
+  assert(frame_accounting_consistent(&a, 0));  // unobservable commits are not judged
 }

@@ -324,6 +324,7 @@ constexpr FrameMetric display_metrics[] = {
     {frame_gpu_relay_send_us, Reason::relay_socket_only},
     {frame_panel_scan_us, Reason::panel_transport_only},
     {frame_panel_send_us, Reason::panel_transport_only},
+    {frame_panel_send_dirty_us, Reason::panel_transport_only},
 };
 
 void swap_span(MetricId id, uint64_t begin, uint64_t end, Reason reason = Reason::swap_boundary_only) {
@@ -343,8 +344,12 @@ void init_swap_frames() {
   for (MetricId id : {frame_software_swap_begin_to_end_us, frame_hardware_swap_begin_to_end_us,
                       frame_software_swap_end_to_publish_us, frame_hardware_swap_end_to_publish_us,
                       frame_software_cpu_composition_us, frame_hardware_cpu_composition_us,
-                      frame_gpu_present_rpc_us, frame_panel_scan_us, frame_panel_send_us})
+                      frame_gpu_present_rpc_us, frame_panel_scan_us, frame_panel_send_us,
+                      frame_panel_send_dirty_us})
     declare(id, State::incomplete, Reason::no_observations);
+  for (MetricId id : {frame_cpu_full_sent, frame_cpu_dirty_sent, frame_cpu_full_send_failed,
+                      frame_cpu_dirty_send_failed})
+    declare(id, State::measured, Reason::panel_transport_only);
 }
 
 void renderer_frame(bool hardware) {
