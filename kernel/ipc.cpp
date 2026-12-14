@@ -2951,21 +2951,42 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     deallocs.run();
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
+      // The reply right is taken when the message is sent, as XNU does (the guest mach_msg
+      // send consumes it), and held until the reply. A kernel-object request used to leave it
+      // in the task until the kernel replied, so a send-once right could be sent twice, and
+      // a request that got no reply kept it forever.
+      const uint32_t local_disp = (a.bits >> 8) & 0x1F;
+      uint32_t reply_name = 0;
+      uint8_t reply_right = R_NONE;
+      if (a.local) {
+        uint32_t reply_id = 0;
+        {
+          IpcHold h;
+          if (!copyin(a.local, local_disp, &reply_id, &reply_right)) return MACH_SEND_INVALID_DEST;
+          if (reply_id && reply_id != kDead) reply_name = insert(reply_id, reply_right);
+        }
+      }
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
-      if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
+      if (!mig::parse(rq)) {
+        if (reply_name && reply_name != kDead) port_deallocate(reply_name);
+        return MACH_SEND_INVALID_DATA;
+      }
       uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
-      uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if ((a.local && rsize) || reply_notifier) {
-        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
-        if (r && a.local && rsize) {
+      const uint32_t reply_disp = reply_right == R_SEND_ONCE ? 18 : reply_right == R_RECEIVE ? 16 : 17;
+      if (rsize && (a.local || reply_notifier)) {
+        uint64_t r = kernel_send(reply_name, reply_disp, reply, rsize, reply_notifier);
+        if (r && a.local) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY
         }
+      } else {
+        if (reply_name && reply_name != kDead) port_deallocate(reply_name);
+        if (reply_notifier) kernel_send(0, local_disp, reply, rsize, reply_notifier);
       }
     }
   }

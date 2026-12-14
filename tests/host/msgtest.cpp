@@ -90,11 +90,16 @@ namespace iosurface {
 void port_gone(uint32_t) {}
 }
 namespace mig {
-bool parse(Request&) { return false; }
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t* out_size,
-               uint64_t* reply_notifier) {
+bool parse(Request&) { return true; }
+uint64_t serve(trap::Ctx&, Kobj, const Request& rq, uint8_t* out, uint32_t cap,
+               uint32_t* out_size, uint64_t* reply_notifier) {
   *out_size = 0;
   *reply_notifier = 0;
+  if (rq.kobj_data == 7 && cap >= 24) {  // a simple reply, for the test of the reply right
+    uint32_t header[6] = {0, 24, 0, 0, 0, rq.id + 100};
+    memcpy(out, header, sizeof header);
+    *out_size = 24;
+  }
   return 0;
 }
 }  // namespace mig
@@ -218,9 +223,68 @@ static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int
   check(bad == 0, what);
 }
 
+// A request to a kernel object carries its reply right in the message header. As on XNU,
+// the right is taken when the message is sent, not when the kernel replies: a send-once
+// right is used once even if the service sends no reply (and its port is told), and a
+// second request cannot send with it again.
+static void reply_right_once() {
+  uint32_t port = ipc::port_allocate(1);
+  check(ipc::port_insert_right(port, port, 21) == 0, "a send-once reply right is made");
+  uint32_t kobj = ipc::io_object_port(8);
+  uint8_t msg[24] = {};
+  uint32_t bits = 18u << 8;  // local: MOVE_SEND_ONCE
+  uint32_t size = sizeof msg, remote = kobj, local = port, id = 0x5151;
+  memcpy(msg, &bits, 4);
+  memcpy(msg + 4, &size, 4);
+  memcpy(msg + 8, &remote, 4);
+  memcpy(msg + 12, &local, 4);
+  memcpy(msg + 20, &id, 4);
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = bits;
+  a.send_size = size;
+  a.remote = remote;
+  a.local = local;
+  a.id = id;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS,
+        "a kernel object request with a send-once reply right");
+  uint32_t refs = 1;
+  check(ipc::port_get_refs(ipc::current_task(), port, 2, &refs) == 0 && refs == 0,
+        "the reply right is taken at the send, with no reply sent");
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_DEST,
+        "the same send-once reply right is not sent twice");
+  ipc::port_deallocate(kobj);
+  ipc::port_deallocate(port);
+
+  // The same right, with a reply: it is taken at the send and the kernel sends the reply
+  // through it, so the reply arrives on the port it named.
+  uint32_t reply_port = ipc::port_allocate(1);
+  check(ipc::port_insert_right(reply_port, reply_port, 21) == 0, "a send-once reply right for a reply");
+  uint32_t replied = ipc::io_object_port(7);
+  a.remote = replied;
+  a.local = reply_port;
+  memcpy(msg + 8, &replied, 4);
+  memcpy(msg + 12, &reply_port, 4);
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "a kernel object request that is answered");
+  uint8_t rcv[64] = {};
+  uint32_t got = 0;
+  check(ipc::receive_into(reply_port, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got) ==
+            ipc::MACH_MSG_SUCCESS && got == 24,
+        "the reply arrives on the send-once reply port");
+  uint32_t rid = 0;
+  memcpy(&rid, rcv + 20, 4);
+  check(rid == 0x5151 + 100, "the reply is the one the service made");
+  ipc::port_deallocate(replied);
+  ipc::port_deallocate(reply_port);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  reply_right_once();
+
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
