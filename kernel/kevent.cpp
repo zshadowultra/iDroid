@@ -1793,7 +1793,7 @@ void socket_connecting(int fd) {
 
 void socket_listening(int fd) {
   KevHold h;
-  arm_waiting(fd);  // Also release deferred edge watches on aliases of this listener.
+  arm_waiting(fd, false);  // Also release deferred edge watches on aliases of this listener.
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (k.used && !k.dying && k.enabled && k.kev.ident == uint64_t(fd) &&
