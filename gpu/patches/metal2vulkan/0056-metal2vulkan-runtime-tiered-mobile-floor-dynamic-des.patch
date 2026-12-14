@@ -30,14 +30,14 @@ Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
  crates/metal2vulkan-runtime/Cargo.toml        |   2 +-
  crates/metal2vulkan-runtime/README.md         |   4 -
  crates/metal2vulkan-runtime/src/device.rs     |   8 +-
- crates/metal2vulkan-runtime/src/floor.rs      | 161 ++++++++++++++----
+ crates/metal2vulkan-runtime/src/floor.rs      | 157 ++++++++++++++----
  crates/metal2vulkan-runtime/src/lib.rs        |   1 +
  .../metal2vulkan-runtime/src/mobile_tier.rs   |  20 +++
  crates/metal2vulkan-runtime/src/render.rs     |   2 +-
  .../metal2vulkan-runtime/src/tests/floor.rs   |  51 +++---
  .../profiles/runtime-floor.json               |  10 +-
  .../regen_device_profiles.py                  |   7 +-
- 10 files changed, 182 insertions(+), 84 deletions(-)
+ 10 files changed, 180 insertions(+), 82 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/Cargo.toml b/crates/metal2vulkan-runtime/Cargo.toml
 index bfe1f61dbc274bca8d68d966d679a90e6dfdcd06..bd29b1d84ecd91b8e8b062f5915e9d1773aa7385 100644
@@ -363,12 +363,10 @@ index 6dbbd991254e4986d92baa9cc4dbea477d4bc9e4..d08df3be50d2def65dce3e684a2a53ad
          .chain(STEP_RATES)
          .chain(MIN_LOD_CLAMPS)
          .chain(FILL_MODES)
-@@ -1730,8 +1777,16 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -1730,6 +1777,14 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
--    let tile_image_color_read = feedback_loop
--        && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
 +    let line_rasterization = LINE_RASTERIZATION_EXTENSIONS.iter().all(|&name| listed(name))
 +        && (LINE_RASTERIZATION.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
 +    if line_rasterization {
@@ -377,11 +375,9 @@ index 6dbbd991254e4986d92baa9cc4dbea477d4bc9e4..d08df3be50d2def65dce3e684a2a53ad
 +        }
 +    }
 +    // Without feedback_loop we use VkRenderPass (VUID-VkGraphicsPipelineCreateInfo-renderPass-08710).
-+    let tile_image_color_read = feedback_loop
-+        && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
+     let tile_image_color_read = feedback_loop
+         && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
          && (TILE_IMAGE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
-         && device.tile_image.shader_tile_image_coherent_read_accelerated == vk::TRUE;
-     if tile_image_color_read {
 @@ -1739,6 +1794,37 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
@@ -605,8 +601,7 @@ index 7ed9c4af8e05e92b27ca9d01387e2cb74d7d9036..134420b9a1fd14919376d7d81e79d6df
      let mut device = at_the_floor();
      device
          .extensions
-@@ -2939,5 +2935,6 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
-     device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
+@@ -2940,4 +2936,5 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
      device.features.feedback_loop.attachment_feedback_loop_layout = vk::FALSE;
      let no_loop = decide(&device).unwrap_or_else(|below| panic!("{below}"));
      assert!(!no_loop.tile_image_color_read);
