@@ -11,6 +11,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "diagnostics/b1p_shared.h"
 #include "gen/trap_names.inc"
 #include "log.h"
 #include "signals.h"
@@ -51,10 +52,51 @@ const char* mach_name(int n) {
   return "?";
 }
 
-void dispatch(ucontext_t* uc) {
+namespace {
+
+// The same register-backed elapsed clock used for the guest's ARM time traps. Its
+// origin is local to ikernel, so only differences are published in the histogram.
+uint64_t dispatch_clock_us() {
+  return commpage::absolute_time() / (commpage::kFrequency / 1000000);
+}
+
+struct DispatchSample {
+  b1p::Sample timing = b1p::sample(b1p::trap_duration, 256, dispatch_clock_us);
+  ~DispatchSample() { b1p::finish_sample(b1p::trap_duration, timing, dispatch_clock_us); }
+};
+
+bool mach_status_result(int n) {
+  switch (n) {
+    case gen::M_task_self_trap:
+    case gen::M_host_self_trap:
+    case gen::M_thread_self_trap:
+    case gen::M_mach_reply_port:
+    case gen::M_thread_get_special_reply_port:
+    case gen::M_mk_timer_create_trap:
+      return false;  // These return port names.
+    default:
+      return true;
+  }
+}
+
+}  // namespace
+
+void init_diagnostics() {
+  b1p::declare(b1p::trap_dispatch, b1p::State::measured);
+  b1p::declare(b1p::trap_dispatch_errors, b1p::State::sampled, b1p::Reason::dispatcher_return_only);
+  b1p::declare(b1p::trap_unknown_total, b1p::State::measured);
+  b1p::declare(b1p::trap_duration, b1p::State::sampled, b1p::Reason::dispatcher_return_only);
+}
+
+static void call(ucontext_t* uc) {
+  b1p::add(b1p::trap_dispatch);
+  DispatchSample sample;
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
+  // Looking at the clock costs a third of the shortest traps: each thread does it at its first
+  // one and then at every 16th.
+  if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
@@ -74,6 +116,7 @@ void dispatch(ucontext_t* uc) {
         x[0] = c.th ? c.th->tsd : x[18];
         break;
       default:
+        b1p::add(b1p::trap_unknown_total);
         ILOG(kMissing, "platform call %llu", (unsigned long long)x[3]);
         break;
     }
@@ -91,6 +134,7 @@ void dispatch(ucontext_t* uc) {
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
+    if (kr && mach_status_result(n)) b1p::add(b1p::trap_dispatch_errors);
     x[0] = kr;
     return;
   }
@@ -119,6 +163,7 @@ void dispatch(ucontext_t* uc) {
     }
     constexpr uint64_t kCarry = 1ull << 29;
     if (err) {
+      b1p::add(b1p::trap_dispatch_errors);
       x[0] = static_cast<uint64_t>(err);
       uc->uc_mcontext.pstate |= kCarry;
     } else {
@@ -129,12 +174,15 @@ void dispatch(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  // The child inherited this stack. The parent's return owns the dispatch sample.
+  if (n == gen::B_fork && !r.err && r.v1 == 1) sample.timing.chosen = false;
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
        (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
   constexpr uint64_t kCarry = 1ull << 29;
   if (__builtin_expect(r.err != 0, 0)) {
+    b1p::add(b1p::trap_dispatch_errors);
     if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr, 0)) {
       switch (n) {
         case gen::B_read: case gen::B_read_nocancel:
@@ -167,6 +215,14 @@ void dispatch(ucontext_t* uc) {
     x[1] = r.v1;
     uc->uc_mcontext.pstate &= ~kCarry;
   }
+}
+
+// Every system call of the guest. A thread of a process that ends, by another one's doing, neither
+// begins one nor gets back from it.
+void dispatch(ucontext_t* uc) {
+  proc::stay_if_ending();
+  call(uc);
+  proc::stay_if_ending();
 }
 
 void guest_crashed(int sig) {

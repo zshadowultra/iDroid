@@ -180,6 +180,13 @@ struct Task {
   bool ever_used;               // slot has been allocated at least once
 };
 
+// Registry entries that have one port each. A node id is an index into the registry, and
+// the table is the port table's size: a registry with more entries than the port space
+// could ever give ports is not one this kernel can serve anyway. Every entry must be
+// here, not just the first few thousand: an entry past the table gets a new port at
+// every lookup, which is the leak of #1524 over again.
+constexpr uint32_t kMaxIoObjects = kMaxPorts;
+
 struct Ipc {
   shm::Lock lock;
   uint32_t port_hi;             // one past highest port id ever allocated (1..kMaxPorts)
@@ -189,6 +196,7 @@ struct Ipc {
   uint32_t host_port, host_priv_port, clock_port;
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
   exc::Actions host_exc_actions;  // the host's exception ports (kernel/exc.h)
+  uint64_t io_object[kMaxIoObjects];  // the port of each registry entry, by its node: a port_key (0: none yet)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
@@ -348,15 +356,17 @@ uint32_t alloc_port(Kind kind) {
     return id;
   }
   // Who holds the table: ports by kind and kernel-object type, and those nobody can name.
-  uint32_t by[4][16] = {}, orphans = 0;
+  constexpr int kKobjCount = static_cast<int>(mig::Kobj::kProcessorSet) + 1;
+  uint32_t by[4][kKobjCount] = {}, orphans = 0;
   for (uint32_t pid = 1; pid < kMaxPorts; ++pid) {
     const Port& p = g->ports[pid];
     if (!p.used) continue;
-    by[static_cast<int>(p.kind) & 3][static_cast<int>(p.kobj) & 15]++;
+    const int o = static_cast<int>(p.kobj);
+    if (o >= 0 && o < kKobjCount) by[static_cast<int>(p.kind) & 3][o]++;
     if (p.srights == 0 && p.recv_task < 0) ++orphans;
   }
   for (int k = 0; k < 4; ++k)
-    for (int o = 0; o < 16; ++o)
+    for (int o = 0; o < kKobjCount; ++o)
       if (by[k][o]) logf("ikernel: ports kind %d kobj %d: %u", k, o, by[k][o]);
   logf("ikernel: ports without a receiver or send rights: %u", orphans);
   fatal("ipc: out of ports");
@@ -368,7 +378,7 @@ uint64_t port_key(uint32_t id) {
 
 uint32_t port_for_key(uint64_t key) {
   const uint32_t id = static_cast<uint32_t>(key);
-  if (!id || !g->ports[id].used || !g->ports[id].alive || port_key(id) != key) return 0;
+  if (!id || id >= kMaxPorts || !g->ports[id].used || !g->ports[id].alive || port_key(id) != key) return 0;
   return id;
 }
 
@@ -393,7 +403,14 @@ uint32_t alloc_name_in(int t, uint32_t want = 0) {
       return name_of(i);
     }
   }
-  fatal("ipc: out of names");
+  // A task whose table is full gets no name, not a dead kernel: the call that asked for
+  // one answers KERN_NO_SPACE, as XNU's ipc_entry_alloc_name does when its table cannot grow.
+  uint32_t used = 0;
+  for (uint32_t i = 0x10; i < kMaxNames; ++i)
+    if (tbl[i].used) ++used;
+  ILOG(kLoad, "ipc: task %d (pid %d) has no free port name: %u of %u in use", t, tk.pid, used,
+       kMaxNames - 0x10);
+  return 0;
 }
 
 void owner_link(int t, uint32_t id) {
@@ -622,10 +639,33 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
-  return k == mig::Kobj::kProcessorSet || k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
-         k == mig::Kobj::kIoInterest || k == mig::Kobj::kFileport || k == mig::Kobj::kTaskInfo ||
-         k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
-         k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
+  switch (k) {
+    case mig::Kobj::kNone:
+    case mig::Kobj::kTask:
+    case mig::Kobj::kHost:
+    case mig::Kobj::kHostPriv:
+    case mig::Kobj::kThread:
+    case mig::Kobj::kClock:
+    case mig::Kobj::kSemaphore:
+      return false;
+    case mig::Kobj::kIoMain:
+    case mig::Kobj::kMemEntry:
+    case mig::Kobj::kIoObject:
+    case mig::Kobj::kIoIterator:
+    case mig::Kobj::kIoConnect:
+    case mig::Kobj::kFileport:
+    case mig::Kobj::kIoSurface:
+    case mig::Kobj::kVoucher:
+    case mig::Kobj::kWorkInterval:
+    case mig::Kobj::kIoInterest:
+    case mig::Kobj::kEventlink:
+    case mig::Kobj::kTaskIdentityToken:
+    case mig::Kobj::kAuditSession:
+    case mig::Kobj::kTaskInfo:
+    case mig::Kobj::kProcessorSet:
+      return true;
+  }
+  return false;
 }
 
 // The other end of eventlink end `p`, while it is alive.
@@ -905,6 +945,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   Port& p = g->ports[id];
   if (right == R_SEND_ONCE) {
     uint32_t n = alloc_name_in(t);
+    if (!n) return 0;
     Entry* e = entry_in(t, n);
     e->port = id;
     e->port_gen = p.gen;
@@ -915,6 +956,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   uint32_t n = idx ? name_of(idx) : 0;
   if (!n || !entry_in(t, n) || entry_in(t, n)->port != id) {
     n = alloc_name_in(t);
+    if (!n) return 0;
     Entry* ne = entry_in(t, n);
     ne->port = id;
     ne->port_gen = p.gen;
@@ -2037,15 +2079,53 @@ int registered_set(int t, int which, uint32_t name) {
   return 0;
 }
 
+// Whether the port table has room for one more: alloc_port() ends the kernel when it has
+// not, so a guest's request is refused with an error first (XNU's ipc_object_alloc: KERN_NO_SPACE).
+static bool port_space() {
+  return g->port_hi < kMaxPorts || g->port_free_head != g->port_free_tail;
+}
+
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   IpcHold h;
+  if (!port_space()) {
+    ILOG(kLoad, "ipc: no free port for a kernel object of kind %d: the table is full",
+         static_cast<int>(kind));
+    return 0;
+  }
   uint32_t id = alloc_port(Kind::kKobj);
   g->ports[id].kobj = kind;
   g->ports[id].kobj_data = data;
   g->ports[id].srights = 1;
   if (kind == mig::Kobj::kThread || kind == mig::Kobj::kSemaphore)
     owner_link(g_task, id);
-  return insert(id, R_SEND);
+  uint32_t name = insert(id, R_SEND);
+  if (!name) {  // no name for it: give the port back rather than leave it unreachable
+    owner_unlink(id);
+    g->ports[id].srights = 0;
+    free_port(id);
+  }
+  return name;
+}
+
+// A registry entry has one port, as on XNU (iokit_make_object_port), for whoever asks and
+// however often: a task that looks one up again gets the name it has, with one more reference.
+// Apps look the same services up over and over and forget IOObjectRelease; with a new port for
+// each lookup one such app used up the port table, which is the whole system's.
+static uint32_t io_object_id(uint64_t node) {
+  uint32_t id = node < kMaxIoObjects ? port_for_key(g->io_object[node]) : 0;
+  if (!id) {  // the first holder, or the last one before gave it up and the port went
+    id = alloc_port(Kind::kKobj);
+    g->ports[id].kobj = mig::Kobj::kIoObject;
+    g->ports[id].kobj_data = node;
+    if (node < kMaxIoObjects) g->io_object[node] = port_key(id);
+  }
+  g->ports[id].srights++;  // the caller's
+  return id;
+}
+
+uint32_t io_object_port(uint32_t node) {
+  IpcHold h;
+  return insert(io_object_id(node), R_SEND);
 }
 
 // The kernel object `name` stands for is gone (a thread ended, a semaphore was destroyed):
@@ -2067,6 +2147,30 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (p.kind != Kind::kKobj) return mig::Kobj::kNone;
   if (data) *data = p.kobj_data;
   return p.kobj;
+}
+
+uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || !e->send_urefs || e->dead_urefs || e->port == kDead) return 0;
+  const uint32_t id = e->port;
+  if (!id || id >= kMaxPorts) return 0;
+  const Port& p = g->ports[id];
+  if (!p.used || !p.alive || e->port_gen != p.gen || p.kind != Kind::kKobj || p.kobj != kind ||
+      p.owner_task != g_task)
+    return 0;
+  return port_key(id);
+}
+
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind) {
+  if (!key) return 0;
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return 0;
+  Port& p = g->ports[id];
+  if (p.kind != Kind::kKobj || p.kobj != kind || p.owner_task != g_task) return 0;
+  p.srights++;
+  return insert(id, R_SEND);
 }
 
 // WebKit passes semaphore send rights between WebContent and the GPU process.
@@ -2130,36 +2234,53 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     int64_t t = now();
     deadline = timeout_ns > INT64_MAX - t ? INT64_MAX : t + timeout_ns;
   }
-  bool waited = false;
-  uint32_t gen = 0;
+  // The wait is the semaphore's from here on, not the name's: XNU's waiter holds a reference,
+  // and a signal gives it its answer at once. Here it finds that out once it runs, and by then
+  // the semaphore may be destroyed, by the very thread that signaled it, and its name gone.
+  // The port's slot keeps the count and the broadcasts until it is allocated again, which its
+  // generation tells.
+  Port* p = nullptr;
+  uint32_t port_gen = 0, broadcast = 0;
+  bool interrupted = false;
   while (true) {
-    Port* p;
     uint32_t seq;
     int64_t left = -1;
     {
       IpcHold h;
-      p = semaphore_port(name);
-      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : not_a_semaphore(name);
-      if (waited && p->seqno != gen) return 0;
+      const bool waited = p != nullptr;
+      if (!waited) {
+        p = semaphore_port(name);
+        if (!p) return not_a_semaphore(name);
+        port_gen = p->gen;
+        broadcast = p->seqno;
+      } else if (p->gen != port_gen) {
+        return 37;  // KERN_TERMINATED
+      }
+      if (p->seqno != broadcast) return 0;
       if (p->kobj_data) {
         --p->kobj_data;
         return 0;
       }
+      if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
+      if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
       if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
-      if (!waited) {
-        gen = p->seqno;
-        waited = true;
-      }
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
-    bool interrupted = false;
     shm::wait(&p->seq, seq, left, &interrupted);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
-    // A signal ends the wait, as it does XNU's abortable one: the caller gets
-    // KERN_ABORTED (EINTR) rather than sleeping out the timeout.
-    if (interrupted) return 14;  // KERN_ABORTED
+    // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
+    // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
+    // been signaled or destroyed by then is there an answer to look for first; what comes
+    // after the interruption is for the other waiters.
+    if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
   }
+}
+
+int semaphore_waiters(uint32_t name) {
+  IpcHold h;
+  Port* p = semaphore_port(name);
+  return p ? static_cast<int>(p->waiters.load(std::memory_order_relaxed)) : -1;
 }
 
 // Eventlinks (os_eventlink: the real-time threads of Core Audio's out-of-process converters):
@@ -2710,10 +2831,7 @@ uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
   if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
       g->ports[wake->port].kind != Kind::kNormal) return 0;
   g->ports[wake->port].srights++;
-  const uint32_t service = alloc_port(Kind::kKobj);
-  g->ports[service].kobj = mig::Kobj::kIoObject;
-  g->ports[service].kobj_data = service_node;
-  g->ports[service].srights = 1;
+  const uint32_t service = io_object_id(service_node);
   const uint32_t id = alloc_port(Kind::kKobj);
   Port& notifier = g->ports[id];
   notifier.kobj = mig::Kobj::kIoInterest;
@@ -2833,21 +2951,42 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     deallocs.run();
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
+      // The reply right is taken when the message is sent, as XNU does (the guest mach_msg
+      // send consumes it), and held until the reply. A kernel-object request used to leave it
+      // in the task until the kernel replied, so a send-once right could be sent twice, and
+      // a request that got no reply kept it forever.
+      const uint32_t local_disp = (a.bits >> 8) & 0x1F;
+      uint32_t reply_name = 0;
+      uint8_t reply_right = R_NONE;
+      if (a.local) {
+        uint32_t reply_id = 0;
+        {
+          IpcHold h;
+          if (!copyin(a.local, local_disp, &reply_id, &reply_right)) return MACH_SEND_INVALID_DEST;
+          if (reply_id && reply_id != kDead) reply_name = insert(reply_id, reply_right);
+        }
+      }
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
-      if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
+      if (!mig::parse(rq)) {
+        if (reply_name && reply_name != kDead) port_deallocate(reply_name);
+        return MACH_SEND_INVALID_DATA;
+      }
       uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
-      uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if ((a.local && rsize) || reply_notifier) {
-        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
-        if (r && a.local && rsize) {
+      const uint32_t reply_disp = reply_right == R_SEND_ONCE ? 18 : reply_right == R_RECEIVE ? 16 : 17;
+      if (rsize && (a.local || reply_notifier)) {
+        uint64_t r = kernel_send(reply_name, reply_disp, reply, rsize, reply_notifier);
+        if (r && a.local) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY
         }
+      } else {
+        if (reply_name && reply_name != kDead) port_deallocate(reply_name);
+        if (reply_notifier) kernel_send(0, local_disp, reply, rsize, reply_notifier);
       }
     }
   }

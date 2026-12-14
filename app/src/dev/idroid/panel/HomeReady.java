@@ -22,8 +22,9 @@ final class HomeReady {
     }
 
     /** A new system is about to boot: what the last one said goes. */
-    static void forget(Context c) {
-        new File(dir(c), NAME).delete();
+    static boolean forget(Context c) {
+        File marker = new File(dir(c), NAME);
+        return marker.delete() || !marker.exists();
     }
 
     private final Context app;
@@ -37,19 +38,23 @@ final class HomeReady {
 
     private final File dir;
     private final PanelView panel;
+    private final GuestShare share;
     private FileObserver observer;
     private boolean idleTriggered;
+    private volatile B1Session session;
 
-    HomeReady(Context c, PanelView panel) {
+    HomeReady(Context c, PanelView panel, GuestShare share) {
         this.app = c.getApplicationContext();
         this.dir = dir(c);
         this.panel = panel;
+        this.share = share;
     }
 
     /** Tells the panel now, and when the file comes. */
     @SuppressWarnings("deprecation")  // FileObserver(File, int) is Android 10's
-    synchronized void start() {
+    synchronized void start(B1Session session) {
         stop();
+        this.session = session;
         dir.mkdirs();
         observer = new FileObserver(dir.getPath(), FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE) {
             @Override
@@ -62,13 +67,20 @@ final class HomeReady {
     }
 
     synchronized void stop() {
+        share.stop();
         if (observer != null) observer.stopWatching();
         observer = null;
+        session = null;
     }
 
-    private void check() {
-        boolean ready = new File(dir, NAME).exists();
-        panel.onReady(ready);
+    private synchronized void check() {
+        if (observer == null) return;
+        B1Session observedSession = session;
+        File f = new File(dir, NAME);
+        boolean ready = f.exists();
+        if (ready && observedSession != null) observedSession.homeMarkerObserved();
+        panel.onReady(ready, ready ? f.lastModified() : 0L);
+        if (ready) share.start();
         if (ready && !idleTriggered) {
             idleTriggered = true;
             ShaderBaker.scheduleIdleWarm(app);

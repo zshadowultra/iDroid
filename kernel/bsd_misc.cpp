@@ -20,6 +20,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "mig.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
@@ -137,7 +138,10 @@ PersonaTable* personas() {
     // (every process runs in it here) and the system proxy persona launchd looks up.
     shm::Hold h(g_personas->lock);
     if (g_personas->n == 0) {
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501, "mobile");
+      // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
+      // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+                   "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
@@ -325,6 +329,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_memorystatus_get_level:
       if (a[0]) { int32_t lvl = proc::memorystatus_level(); memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
+      return true;
+    case B_memorystatus_available_memory:
+      *out = Sys::ok(mig::self_limit_bytes_remaining());
       return true;
     case B_proc_rlimit_control:
     case B_process_policy:

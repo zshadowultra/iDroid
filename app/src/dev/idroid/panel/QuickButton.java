@@ -27,7 +27,7 @@ final class QuickButton extends FrameLayout {
     private int startX, startY, x, y;
     private VelocityTracker velocityTracker;
 
-    QuickButton(Context context, SharedPreferences prefs, Drawable background, Runnable show) {
+    QuickButton(Context context, SharedPreferences prefs, Drawable background, Runnable show, Runnable home) {
         super(context);
         this.prefs = prefs;
         right = prefs.getBoolean(RIGHT, true);
@@ -42,6 +42,7 @@ final class QuickButton extends FrameLayout {
         button.setScaleType(ImageButton.ScaleType.CENTER);
         button.setContentDescription(context.getString(R.string.nav_title));
         button.setOnClickListener(v -> show.run());
+        button.setOnLongClickListener(v -> { home.run(); return true; });
         button.setOnTouchListener(this::touch);
         int size = Math.round(48 * density);
         addView(button, size, size);
@@ -87,6 +88,7 @@ final class QuickButton extends FrameLayout {
         super.onVisibilityAggregated(visible);
         if (visible) requestApplyInsets();
         else {
+            button.removeCallbacks(hold);
             tracking = dragging = false;
             recycleVelocity();
         }
@@ -99,6 +101,19 @@ final class QuickButton extends FrameLayout {
         }
     }
 
+    private final Runnable hold = this::holdForHome;
+
+    private void holdForHome() {
+        if (!tracking || dragging || !isShown()) return;
+        tracking = false;  // consume the release, even if the finger moves after the hold
+        button.performLongClick();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        button.removeCallbacks(hold);
+        super.onDetachedFromWindow();
+    }
+
     private boolean touch(View v, MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
@@ -108,6 +123,8 @@ final class QuickButton extends FrameLayout {
             v.setTranslationY(0f);
             SpringMotion.springTo(v, SpringMotion.Prop.SCALE, 0.93f, 0f,
                     SpringMotion.TACTILE_STIFFNESS, SpringMotion.TACTILE_DAMPING, null);
+            v.removeCallbacks(hold);
+            v.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
             tracking = true;
             dragging = false;
             downX = event.getRawX();
@@ -121,6 +138,7 @@ final class QuickButton extends FrameLayout {
         }
         if (!tracking) return true;
         if (velocityTracker != null) velocityTracker.addMovement(event);
+        if (action != MotionEvent.ACTION_MOVE) v.removeCallbacks(hold);
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_UP) {
             // A second finger or Android cancelling the gesture restores the last dock.
             tracking = dragging = false;
@@ -131,7 +149,10 @@ final class QuickButton extends FrameLayout {
             return true;
         }
         float dx = event.getRawX() - downX, dy = event.getRawY() - downY;
-        if (dx * dx + dy * dy > slop * slop) dragging = true;
+        if (!dragging && dx * dx + dy * dy > slop * slop) {
+            dragging = true;
+            v.removeCallbacks(hold);
+        }
         if (action == MotionEvent.ACTION_UP) tracking = false;
         if (!dragging) {
             if (!tracking) {

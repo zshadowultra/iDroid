@@ -141,11 +141,13 @@ build_host() {
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
     cp "$DIST/bin/reims-vgpu-compile" "$H/bin/"
+    "$CXX_aarch64_linux_android" -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+        -c "$REPO/kernel/diagnostics/b1p_shared.cpp" -o "$H/b1p_shared.o"
     "$CXX_aarch64_linux_android" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$DIST/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
         -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" "$REPO/gpu/host/device_profile.cpp" \
         "$REPO/gpu/host/vulkan_driver_loader.cpp" "$REPO/gpu/host/video_mediacodec.cpp" -o "$H/bin/gpu-host" \
-        -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
+        "$H/b1p_shared.o" -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
         -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
     echo "built $H/bin/gpu-host"
 }
@@ -199,6 +201,15 @@ build_driver() {
     else
         build_turnip "$D"
     fi
+    if [ -n "${PANVK:-}" ]; then
+        if [ ! -s "${PANVK_NOTICES:-}" ]; then
+            echo "PANVK=$PANVK needs PANVK_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
+            exit 1
+        fi
+        cp "$PANVK" "$D/libvulkan_panfrost.so"
+    else
+        rm -f "$D/libvulkan_panfrost.so"
+    fi
     {
         if [ -n "${TURNIP:-}" ]; then
             echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
@@ -207,6 +218,10 @@ build_driver() {
             echo "== Mesa $(cat "$GPU_SRC/mesa/VERSION" 2>/dev/null) (Turnip, libvulkan_freedreno.so)"
             cat "$GPU_SRC/mesa/docs/license.rst"; echo
             turnip_notices
+        fi
+        if [ -n "${PANVK:-}" ]; then
+            echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
+            cat "$PANVK_NOTICES"; echo
         fi
         echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
         echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo

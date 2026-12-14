@@ -16,16 +16,20 @@
 #include "battery.h"
 #include "profile.h"
 #include "darwin.h"
+#include "diagnostics/b1p_shared.h"
 #include "fileport.h"
+#include "sensors.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "torch.h"
+#include "wifi.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
 #include "signals.h"
+#include "trap.h"
 #include "stat_cache.h"
 #include "threads.h"
 #include "ipc.h"
@@ -48,9 +52,9 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--affinity auto|off] [--low-ram] [--stat-cache 0|1] [--fast-launch 0|1] "
-          "[--patch-cache DIR] [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
+          "[--patch-cache DIR] [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -81,12 +85,19 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  const uint64_t launcher_enter = std::getenv("IDROID_B1P_PATH") ? b1p::monotonic_us() : b1p::missing_time;
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSYS, &sa, nullptr);
   }
+  b1p_attach_from_env(vm::kGuestLo, vm::kGuestHiMax);
+  b1p::init_swap_frames();
+  const uint64_t runtime_begin = b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time;
+  b1p::observe(b1p::native_launcher_enter, launcher_enter);
+  b1p::observe(b1p::native_runtime_init_begin, runtime_begin);
+  b1p::begin_stage(b1p::native_runtime_init);
   const char* root = nullptr;
   const char* display = nullptr;
   const char* gpu_record = nullptr;
@@ -99,6 +110,7 @@ int main(int argc, char** argv) {
   bool fast_launch_enabled = true;
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
+  const char* wifi_socket = nullptr;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -110,8 +122,11 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
-    else if (!strcmp(argv[i], "--guest-env") && i + 1 < argc && proc::g_nguest_env < 16)
+    else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
+             proc::g_nguest_env < 16) {
+      proc::g_guest_env_all[proc::g_nguest_env] = argv[i][2] == 's';
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
+    }
     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
       char* end;
@@ -147,6 +162,7 @@ int main(int argc, char** argv) {
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
+    else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -161,6 +177,7 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
+    else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--affinity") && i + 1 < argc) {
       const char* mode = argv[++i];
@@ -262,34 +279,53 @@ int main(int argc, char** argv) {
       closedir(d);
     }
   }
+  const uint64_t arena_begin = b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time;
+  b1p::observe(b1p::shared_arena_init_begin, arena_begin);
+  b1p::begin_stage(b1p::shared_arena_init);
   shm::init();
+  const uint64_t arena_end = b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time;
+  b1p::observe(b1p::shared_arena_init_end, arena_end);
+  b1p::finish_stage(b1p::shared_arena_init, arena_begin, arena_end);
   stat_cache::init_shared();
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
+  sensors::init();  // the same for location fixes
+  wifi::init();
+  if (wifi_socket) wifi::enable();
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
+  if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
+    logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
   if (torch_socket) hostlink::serve_torch(torch_socket);
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
+  b1p::observe(b1p::guest_initial_process_begin, b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time);
   proc::init_first(first_pid);
+  b1p::observe(b1p::guest_initial_process_started, b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time);
   fileport::init();
   memobj::init();
   iosurface::init();
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
+  if (b1p::enabled()) logf("ikernel: renderer=%s refresh_hz=%d", gpu_host ? "gpu_host_connected" :
+                           gpu_record ? "record" : "cpu", hostlink::g_refresh_hz);
   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
   if (first_pid == 1) gpu::write_corevideo_alignment();
   vm::reserve_all();
+  trap::init_diagnostics();
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];
   gargv[gargc] = nullptr;
-  proc::exec_image(program, gargv, envs);
+  const uint64_t runtime_end = b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time;
+  b1p::observe(b1p::native_runtime_init_end, runtime_end);
+  b1p::finish_stage(b1p::native_runtime_init, runtime_begin, runtime_end);
+  proc::exec_image(program, gargv, envs, true);
 }

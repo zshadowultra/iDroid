@@ -93,6 +93,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
 | `--only PROG,…` | Trace only the named programs |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
+| `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
@@ -147,6 +148,8 @@ and the sparse APFS image at `/dev/disk0s1` formatted by the firmware's `newfs_a
 
 By default `fwprep data` disables the lock screen via SpringBoard's `SBDontLockEver` managed
 preference. Set `IDROID_LOCKSCREEN=1` in the environment to keep the lock screen enabled.
+In both modes `SBDisallowGlassTime` keeps the clock readable in Notification Centre and on
+the lock screen by using SpringBoard's plain digits.
 
 ### Shared cache patches (`tools/fwprep/cache.go`)
 

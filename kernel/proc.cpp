@@ -4,6 +4,7 @@
 
 #include "battery.h"
 #include "aio.h"
+#include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -11,6 +12,7 @@
 #include "iokit.h"
 #include "iosurface.h"
 #include "torch.h"
+#include "wifi.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -19,6 +21,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -32,6 +35,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "diagnostics/b1p_shared.h"
 #include "ipc.h"
 #include "kevent.h"
 #include "loader.h"
@@ -54,11 +58,13 @@ void net_after_fork(bool child);
 
 namespace idroid::proc {
 const char* g_guest_env[16];
+bool g_guest_env_all[16];
 int g_nguest_env = 0;
 const char* g_panel_env = nullptr;
 namespace {
 
 namespace d = idroid::darwin;
+static_assert(kMaxProcs == b1p::process_slots);
 
 pid_t fork_guest() {
   aio::before_fork();
@@ -68,6 +74,8 @@ pid_t fork_guest() {
   trap::net_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  wifi::before_fork();
+  hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
   pid_t child = ::fork();
@@ -75,6 +83,8 @@ pid_t fork_guest() {
   if (child == 0) path::fork_child();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
+  hostlink::wifi_after_fork(child == 0);
+  wifi::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   trap::net_after_fork(child == 0);
@@ -82,6 +92,8 @@ pid_t fork_guest() {
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   aio::after_fork(child == 0);
+  if (child > 0) b1p::add(b1p::guest_births);
+  else if (child < 0) b1p::add(b1p::guest_birth_failures);
   errno = saved_errno;
   return child;
 }
@@ -135,6 +147,19 @@ int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
 
+// Where iOS has the apps that are installed, its own and others', each with its extensions.
+constexpr char kAppsDir[] = "/var/containers/Bundle/Application/";
+
+// Whether the Sandbox policy lets this process make another one (XNU asks it in fork1(), for
+// fork() and for posix_spawn()). The profile of apps does not. They rely on it: many call fork()
+// to see whether it fails, and a child that was made all the same cannot use the frameworks of its
+// parent and ends on a fault. An app whose signature asks for no sandbox may.
+bool may_fork() {
+  if (!strstr(self().path, kAppsDir)) return true;
+  char value[16];
+  return trap::entitlement(self().path, "com.apple.private.security.no-sandbox", value, sizeof value);
+}
+
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
@@ -162,6 +187,23 @@ void hold_image(const char* gpath) {
   self().image = img;
 }
 
+// Called during first-process initialization or under the existing process-table lock.
+void observe_live(Proc& p) {
+  if (b1p::enabled() && !p.exited)
+    b1p::process_seen(&p - g->procs, p.host_pid, p.pid, b1p::monotonic_us());
+}
+
+void observe_exit(Proc& p) {
+  if (!p.exited) b1p::process_gone(&p - g->procs, p.pid, true);
+}
+
+trap::Sys no_birth_slot() {
+  b1p::add(b1p::guest_birth_failures);
+  b1p::add(b1p::guest_process_slots_dropped);
+  b1p::add(b1p::slot_exhausted);
+  return trap::Sys::fail(d::EAGAIN_);
+}
+
 // Under the process lock, claim the task once. The IPC slot and the process
 // table entry have independent lifetimes. Destroy the task after unlocking.
 int take_task(Proc& p) {
@@ -172,12 +214,14 @@ int take_task(Proc& p) {
 
 // A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
 // or a concurrent wait4 may already have retired the task or the process.
-void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
+void discard_child(int pslot, int slot, int32_t pid, pid_t host, bool exit_observed = false) {
   int task;
   {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
     if (!p.used || p.pid != pid || p.host_pid != host || p.task != slot) return;
+    // A nonzero host was actually created. This cleanup can also follow a failed wait.
+    if (host > 0) b1p::process_gone(pslot, pid, !p.exited && exit_observed);
     p.exited = true;
     p.used = false;
     task = take_task(p);
@@ -237,22 +281,23 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --guest-env
-// ones, or none of them when --only names other programs (some daemons do not survive a
-// changed environment), and the panel's, which every program gets. Returns how many.
+// The strings added to a program's environment, into `out` (room for 17): the --system-env
+// ones, the --guest-env ones unless --only names other programs (some daemons do not survive
+// a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
-  if (only_matches(gpath))
-    for (int i = 0; i < g_nguest_env; ++i) {
-      // A later --guest-env of the same name replaces this one (ikernel.args, which follows
-      // the app's options, overrides them): a guest's getenv finds the first of a name.
-      const char* eq = strchr(g_guest_env[i], '=');
-      size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
-      bool replaced = false;
-      for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
-        replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-      if (!replaced) out[n++] = g_guest_env[i];
-    }
+  const bool traced = only_matches(gpath);
+  for (int i = 0; i < g_nguest_env; ++i) {
+    if (!g_guest_env_all[i] && !traced) continue;
+    // A later one of the same name that this program gets replaces this one (ikernel.args,
+    // which follows the app's options, overrides them): a guest's getenv finds the first.
+    const char* eq = strchr(g_guest_env[i], '=');
+    size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
+    bool replaced = false;
+    for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
+      replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
+    if (!replaced) out[n++] = g_guest_env[i];
+  }
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
 }
@@ -342,6 +387,12 @@ void init_first(int32_t pid) {
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
   g_self = 0;
+  for (b1p::MetricId id : {b1p::guest_birth_attempts, b1p::guest_births, b1p::guest_birth_failures,
+                           b1p::guest_process_slots_dropped})
+    b1p::declare(id, b1p::State::measured);
+  for (b1p::MetricId id : {b1p::guest_exits, b1p::guest_live_observed, b1p::guest_live_peak})
+    b1p::declare(id, b1p::State::sampled, b1p::Reason::process_table_exit_observations);
+  observe_live(p);
 }
 
 int32_t self_pid() { return self().pid; }
@@ -477,7 +528,14 @@ void pin_to_p_cores() {
   }
 }
 
-void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
+void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in,
+                bool initial_image) {
+  const bool record_bootstrap = initial_image && b1p::enabled();
+  const uint64_t bootstrap_begin = record_bootstrap ? b1p::monotonic_us() : b1p::missing_time;
+  if (record_bootstrap) {
+    b1p::observe(b1p::guest_bootstrap_begin, bootstrap_begin);
+    b1p::begin_stage(b1p::guest_bootstrap);
+  }
   // Copy everything that may live in the old image first.
   char path_buf[1024];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -506,6 +564,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   profile::apply_for_path(path_buf);
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -517,12 +576,12 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     _exit(127);
   }
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
-  // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
+  // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
   static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
                                              "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = strstr(path_buf, "/var/containers/Bundle/Application/") != nullptr;
+  bool profile = strstr(path_buf, kAppsDir) != nullptr;
   char value[128];
   for (const char* key : kProfileKeys)
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
@@ -562,16 +621,37 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
+  if (record_bootstrap) {
+    const uint64_t bootstrap_end = b1p::monotonic_us();
+    b1p::observe(b1p::guest_bootstrap_end, bootstrap_end);
+    b1p::finish_stage(b1p::guest_bootstrap, bootstrap_begin, bootstrap_end);
+  }
   idroid_enter_guest_regs(&r.x[0]);
 }
 
+// The host thread that ends this process, 0 while it lives. What on_exit() takes apart, the other
+// threads still use until the host has ended them: a wait of theirs would return that its semaphore
+// is gone, and libdispatch ends on a breakpoint of its own then, so that the log showed that crash
+// in place of the process's own end, or the parent was told of a signal for an exit. On XNU none
+// of them gets back to its program once exit() has begun.
+static std::atomic<int> g_ending{0};
+
+void stay_if_ending() {
+  const int by = g_ending.load(std::memory_order_acquire);
+  if (by == 0 || by == gettid()) return;
+  while (true) pause();  // (until the host ends the process)
+}
+
 void on_exit(int status) {
+  int none = 0;
+  if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (!g) return;
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   {
     shm::Hold h(g->lock);
     self().status = status;
+    observe_exit(self());
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
     if (Proc* parent = by_pid(self().ppid))
       __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
@@ -594,6 +674,37 @@ void on_exit(int status) {
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+bool host_mem_available_bytes(uint64_t* out) {
+  if (!out) return false;
+  long avail_kb = 0, free_kb = 0;
+  bool have_avail = false, have_free = false;
+  if (FILE* f = fopen("/proc/meminfo", "re")) {
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) {
+        have_avail = true;
+        break;
+      }
+      if (sscanf(line, "MemFree: %ld", &free_kb) == 1) have_free = true;
+    }
+    fclose(f);
+  }
+  if (have_avail) {
+    *out = avail_kb > 0 ? static_cast<uint64_t>(avail_kb) * 1024ull : 0;
+    return true;
+  }
+  if (have_free) {
+    *out = free_kb > 0 ? static_cast<uint64_t>(free_kb) * 1024ull : 0;
+    return true;
+  }
+  struct sysinfo si{};
+  if (sysinfo(&si) == 0) {
+    *out = static_cast<uint64_t>(si.freeram) * si.mem_unit;
+    return true;
+  }
+  return false;
+}
 
 bool is_protected_daemon(const char* path) {
   if (!path || !*path) return false;
@@ -774,6 +885,7 @@ bool poll_children() {
       logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
+      observe_exit(p);
       p.exited = true;
       task = take_task(p);
     }
@@ -788,6 +900,14 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  if (!may_fork()) {
+    // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
+    // (psa_flags, as below) no process is made.
+    const uint64_t attr = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[1] : 0;
+    short psa_flags = 0;
+    if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
+    if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
+  }
   char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
@@ -937,15 +1057,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
     }
   } else {
+    b1p::add(b1p::guest_birth_attempts);
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
     pslot = -1;
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
-    if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (pslot < 0) return no_birth_slot();
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
-    if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (slot < 0) return no_birth_slot();
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
@@ -1014,7 +1135,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
-      if (p.used && p.pid == pid) p.host_pid = host;
+      if (p.used && p.pid == pid) {
+        p.host_pid = host;
+        observe_live(p);
+      }
     }
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
@@ -1023,8 +1147,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         if (proc::pgid_of(pid) != want_pgid) {
           ::kill(host, SIGKILL);
           int st = 0;
-          while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
-          discard_child(pslot, slot, pid, host);
+          pid_t waited;
+          while ((waited = waitpid(host, &st, 0)) < 0 && errno == EINTR) {}
+          discard_child(pslot, slot, pid, host, waited == host && (WIFEXITED(st) || WIFSIGNALED(st)));
           return finish(pr);
         }
       }
@@ -1040,9 +1165,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     {
       shm::Hold h(g->lock);
       g->procs[pslot].host_pid = getpid();
+      observe_live(g->procs[pslot]);
     }
     ipc::become_task(slot);
     threads::reset_after_fork();
+    g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
@@ -1142,6 +1269,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 // thread, as a new task with an empty port space that inherits the special ports.
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
 trap::Sys fork() {
+  b1p::add(b1p::guest_birth_attempts);
+  if (!may_fork()) return trap::Sys::fail(d::EPERM_);
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
@@ -1149,10 +1278,10 @@ trap::Sys fork() {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
-    if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (pslot < 0) return no_birth_slot();
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
-    if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (slot < 0) return no_birth_slot();
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
@@ -1187,7 +1316,10 @@ trap::Sys fork() {
   if (host > 0) {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
-    if (p.used && p.pid == pid) p.host_pid = host;
+    if (p.used && p.pid == pid) {
+      p.host_pid = host;
+      observe_live(p);
+    }
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
@@ -1195,9 +1327,11 @@ trap::Sys fork() {
   {
     shm::Hold h(g->lock);
     g->procs[pslot].host_pid = getpid();
+    observe_live(g->procs[pslot]);
   }
   ipc::become_task(slot);
   threads::reset_after_fork();
+  g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
@@ -1228,6 +1362,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
+  stay_if_ending();
   threads::kill_others();
   aio::before_exec();
   threads::reset_after_fork();
@@ -1717,6 +1852,7 @@ void reap_auto_reaped_children() {
       if (p) {
         out_pid = p->pid;
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          observe_exit(*p);
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
@@ -1780,6 +1916,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       if (p) {
         out_pid = p->pid;
         if (!nowait && (WIFEXITED(st) || WIFSIGNALED(st))) {
+          observe_exit(*p);
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);

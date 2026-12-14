@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -89,11 +90,16 @@ namespace iosurface {
 void port_gone(uint32_t) {}
 }
 namespace mig {
-bool parse(Request&) { return false; }
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t* out_size,
-               uint64_t* reply_notifier) {
+bool parse(Request&) { return true; }
+uint64_t serve(trap::Ctx&, Kobj, const Request& rq, uint8_t* out, uint32_t cap,
+               uint32_t* out_size, uint64_t* reply_notifier) {
   *out_size = 0;
   *reply_notifier = 0;
+  if (rq.kobj_data == 7 && cap >= 24) {  // a simple reply, for the test of the reply right
+    uint32_t header[6] = {0, 24, 0, 0, 0, rq.id + 100};
+    memcpy(out, header, sizeof header);
+    *out_size = 24;
+  }
   return 0;
 }
 }  // namespace mig
@@ -184,9 +190,101 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   return got;
 }
 
+// Semaphore waiters woken in another thread, and the semaphore's end right after. Each round
+// starts `n` threads waiting on a new semaphore, runs `then` once all of them are asleep in the
+// wait, and counts what the waits returned.
+struct SemWaits {
+  uint32_t sem;
+  std::atomic<int> success, terminated, other;
+};
+
+static void* sem_waiter(void* arg) {
+  SemWaits& w = *static_cast<SemWaits*>(arg);
+  uint64_t r = ipc::semaphore_wait(w.sem, 3000000000ll);
+  (r == 0 ? w.success : r == 37 ? w.terminated : w.other)++;
+  return nullptr;
+}
+
+static bool sem_round(int n, void (*then)(uint32_t sem), int success, int terminated) {
+  SemWaits w{ipc::semaphore_create(0), {0}, {0}, {0}};
+  pthread_t t[4];
+  for (int i = 0; i < n; ++i)
+    if (pthread_create(&t[i], nullptr, sem_waiter, &w) != 0) fatal("msgtest: no thread");
+  while (ipc::semaphore_waiters(w.sem) < n) usleep(50);
+  then(w.sem);
+  for (int i = 0; i < n; ++i) pthread_join(t[i], nullptr);
+  return w.success == success && w.terminated == terminated && w.other == 0;
+}
+
+static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int terminated, const char* what) {
+  int bad = 0;
+  for (int i = 0; i < 100; ++i) bad += !sem_round(n, then, success, terminated);
+  if (bad) fprintf(stderr, "%d of 100 rounds differ: ", bad);
+  check(bad == 0, what);
+}
+
+// A request to a kernel object carries its reply right in the message header. As on XNU,
+// the right is taken when the message is sent, not when the kernel replies: a send-once
+// right is used once even if the service sends no reply (and its port is told), and a
+// second request cannot send with it again.
+static void reply_right_once() {
+  uint32_t port = ipc::port_allocate(1);
+  check(ipc::port_insert_right(port, port, 21) == 0, "a send-once reply right is made");
+  uint32_t kobj = ipc::io_object_port(8);
+  uint8_t msg[24] = {};
+  uint32_t bits = 18u << 8;  // local: MOVE_SEND_ONCE
+  uint32_t size = sizeof msg, remote = kobj, local = port, id = 0x5151;
+  memcpy(msg, &bits, 4);
+  memcpy(msg + 4, &size, 4);
+  memcpy(msg + 8, &remote, 4);
+  memcpy(msg + 12, &local, 4);
+  memcpy(msg + 20, &id, 4);
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = bits;
+  a.send_size = size;
+  a.remote = remote;
+  a.local = local;
+  a.id = id;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS,
+        "a kernel object request with a send-once reply right");
+  uint32_t refs = 1;
+  check(ipc::port_get_refs(ipc::current_task(), port, 2, &refs) == 0 && refs == 0,
+        "the reply right is taken at the send, with no reply sent");
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_DEST,
+        "the same send-once reply right is not sent twice");
+  ipc::port_deallocate(kobj);
+  ipc::port_deallocate(port);
+
+  // The same right, with a reply: it is taken at the send and the kernel sends the reply
+  // through it, so the reply arrives on the port it named.
+  uint32_t reply_port = ipc::port_allocate(1);
+  check(ipc::port_insert_right(reply_port, reply_port, 21) == 0, "a send-once reply right for a reply");
+  uint32_t replied = ipc::io_object_port(7);
+  a.remote = replied;
+  a.local = reply_port;
+  memcpy(msg + 8, &replied, 4);
+  memcpy(msg + 12, &reply_port, 4);
+  check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "a kernel object request that is answered");
+  uint8_t rcv[64] = {};
+  uint32_t got = 0;
+  check(ipc::receive_into(reply_port, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got) ==
+            ipc::MACH_MSG_SUCCESS && got == 24,
+        "the reply arrives on the send-once reply port");
+  uint32_t rid = 0;
+  memcpy(&rid, rcv + 20, 4);
+  check(rid == 0x5151 + 100, "the reply is the one the service made");
+  ipc::port_deallocate(replied);
+  ipc::port_deallocate(reply_port);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  reply_right_once();
+
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
@@ -194,6 +292,35 @@ int main() {
 
   Received phys = roundtrip(port, 0, 64);  // MACH_MSG_PHYSICAL_COPY
   check(phys.deallocate == 0, "physical copy: receiver keeps it");
+
+  // A registry entry's port: one, whoever looks it up, until its last reference goes.
+  {
+    uint32_t a = ipc::io_object_port(7), b = ipc::io_object_port(7), c = ipc::io_object_port(8);
+    uint64_t node = 0;
+    check(a && a == b, "registry entry looked up again: the same name");
+    check(c && c != a, "another entry: another name");
+    check(ipc::kobject_of(b, &node) == mig::Kobj::kIoObject && node == 7, "the name is the entry's");
+    ipc::port_deallocate(a);
+    check(ipc::kobject_of(a, &node) == mig::Kobj::kIoObject, "released once, a reference is left");
+    ipc::port_deallocate(a);
+    check(ipc::kobject_of(a, nullptr) == mig::Kobj::kNone, "released twice, the name is gone");
+    uint32_t d = ipc::io_object_port(7);
+    check(d && ipc::kobject_of(d, &node) == mig::Kobj::kIoObject && node == 7, "looked up after that: a port again");
+    // More lookups without a release than the table has ports (65536): fatal() ends this test
+    // where each takes one.
+    bool same = true;
+    for (int i = 0; i < 100000; ++i) same &= ipc::io_object_port(7) == d;
+    check(same, "100000 lookups without a release: still the one name");
+  }
+  // A node past the fixed table the entry ports were once kept in (8192): it is one port too.
+  {
+    uint32_t a = ipc::io_object_port(40000), b = ipc::io_object_port(40000);
+    uint64_t node = 0;
+    check(a && a == b, "a registry entry past 8192: one name too");
+    check(ipc::kobject_of(b, &node) == mig::Kobj::kIoObject && node == 40000, "and it is the entry");
+    ipc::port_deallocate(a);
+    ipc::port_deallocate(b);
+  }
 
   // A watcher wins the race with failed-spawn cleanup. The parent then
   // attempts to tear down the same slot after another child has taken it.
@@ -208,6 +335,120 @@ int main() {
           "late cleanup preserves the new task and its port");
     if (next >= 0) ipc::task_destroy(next, 102);
     check(ipc::pid_of_task(next) == -1, "current owner can retire task");
+  }
+
+  // Handle-only kernel objects (kWorkInterval, kAuditSession) must drop their backing
+  // port on last send-right release and on task teardown rather than leaking orphans.
+  {
+    uint32_t tsz = 0, inuse_before = 0, inuse_after = 0;
+    check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_before),
+          "port_space_basic_info baseline");
+    for (mig::Kobj kind : {mig::Kobj::kWorkInterval, mig::Kobj::kAuditSession}) {
+      uint32_t name = ipc::kobject_port(kind, 123);
+      uint64_t data = 0;
+      check(name != 0 && ipc::kobject_of(name, &data) == kind && data == 123,
+            "handle kobject created with expected kind and data");
+      check(ipc::port_deallocate(name) == 0, "handle kobject first deallocate succeeds");
+      check(ipc::kobject_of(name) == mig::Kobj::kNone, "handle kobject invalid after deallocate");
+      check(ipc::port_deallocate(name) != 0, "handle kobject name removed from namespace");
+      check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+                inuse_after == inuse_before,
+            "handle kobject deallocate restores namespace inuse");
+
+      name = ipc::kobject_port(kind, 456);
+      check(name != 0 && ipc::port_mod_refs(name, 0 /*MACH_PORT_RIGHT_SEND*/, +1) == 0,
+            "handle kobject retain send right");
+      check(ipc::port_deallocate(name) == 0 && ipc::kobject_of(name, &data) == kind && data == 456,
+            "handle kobject survives while extra send uref remains");
+      check(ipc::port_mod_refs(name, 0 /*MACH_PORT_RIGHT_SEND*/, -1) == 0 &&
+                ipc::kobject_of(name) == mig::Kobj::kNone,
+            "handle kobject released when last send uref drops");
+      check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+                inuse_after == inuse_before,
+            "handle kobject mod_refs(-1) restores namespace inuse");
+
+      // Exceed kMaxPorts (65,536) independently for each object type.
+      bool churn_ok = true;
+      for (int i = 0; i < 66000; ++i) {
+        uint32_t p = ipc::kobject_port(kind, static_cast<uint64_t>(i));
+        if (!p || ipc::port_deallocate(p) != 0) {
+          churn_ok = false;
+          break;
+        }
+      }
+      check(churn_ok, "66000 independent alloc+dealloc cycles without exhausting ports");
+      check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+                inuse_after == inuse_before,
+            "independent churn leaves zero leaked namespace entries");
+    }
+
+    // Exercise task teardown with 70,000 unreleased handles (> kMaxPorts) across two tasks.
+    const int orig = ipc::current_task();
+    bool teardown_ok = true;
+    int32_t cpid = 201;
+    for (mig::Kobj kind : {mig::Kobj::kWorkInterval, mig::Kobj::kAuditSession}) {
+      int ct = ipc::task_create_for_spawn(cpid, orig);
+      if (ct < 0) {
+        teardown_ok = false;
+        break;
+      }
+      ipc::become_task(ct);
+      for (int i = 0; i < 35000; ++i) {
+        if (!ipc::kobject_port(kind, static_cast<uint64_t>(i))) {
+          teardown_ok = false;
+          break;
+        }
+      }
+      ipc::become_task(orig);
+      ipc::task_destroy(ct, cpid);
+      if (ipc::pid_of_task(ct) != -1) teardown_ok = false;
+      ++cpid;
+    }
+    check(teardown_ok, "task_destroy reclaims 70000 unreleased kWorkInterval/kAuditSession ports");
+    check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+              inuse_after == inuse_before,
+          "teardown leaves caller namespace intact");
+  }
+
+  // A signal has given the wait its answer by the time the semaphore is destroyed, whether or
+  // not the waiter has run since. Only who was not signaled is terminated.
+  check_sem_rounds(1, [](uint32_t sem) { ipc::semaphore_signal(sem, false); ipc::semaphore_destroy(sem); }, 1, 0,
+                   "semaphore signaled, then destroyed: the waiter succeeds");
+  check_sem_rounds(3, [](uint32_t sem) { ipc::semaphore_signal(sem, true); ipc::semaphore_destroy(sem); }, 3, 0,
+                   "semaphore signaled for all, then destroyed: every waiter succeeds");
+  check_sem_rounds(2, [](uint32_t sem) { ipc::semaphore_signal(sem, false); ipc::semaphore_destroy(sem); }, 1, 1,
+                   "semaphore signaled once, then destroyed: one of two waiters succeeds");
+  check_sem_rounds(2, [](uint32_t sem) { ipc::semaphore_destroy(sem); }, 0, 2,
+                   "semaphore destroyed: its waiters are terminated");
+
+  // A POSIX signal ends the wait, and a semaphore's signal after it is for the next one.
+  {
+    struct sigaction sa {};
+    sa.sa_handler = [](int) {};  // no SA_RESTART
+    sigaction(SIGUSR2, &sa, nullptr);
+    static uint32_t sem;
+    static std::atomic<bool> done;
+    int bad = 0;
+    for (int i = 0; i < 100; ++i) {
+      sem = ipc::semaphore_create(0);
+      done = false;
+      pthread_t t;
+      if (pthread_create(&t, nullptr, [](void*) -> void* {
+            uint64_t r = ipc::semaphore_wait(sem, 3000000000ll);
+            done = true;
+            return reinterpret_cast<void*>(r);
+          }, nullptr) != 0)
+        fatal("msgtest: no thread");
+      while (ipc::semaphore_waiters(sem) < 1) usleep(50);
+      // Again until it is done: the first may come before the thread is asleep.
+      while (!done) { pthread_kill(t, SIGUSR2); usleep(50); }
+      void* r;
+      pthread_join(t, &r);
+      ipc::semaphore_signal(sem, false);
+      bad += reinterpret_cast<uint64_t>(r) != 14 || ipc::semaphore_wait(sem, 0) != 0;
+      ipc::semaphore_destroy(sem);
+    }
+    check(bad == 0, "a wait interrupted by a POSIX signal is aborted, and the next takes the semaphore's");
   }
 
   // Batched port-ready notification and receive_into queue state.
@@ -324,6 +565,23 @@ int main() {
     check(fired && elapsed_ms < 160, "partial-suspend skew wakes on CLOCK_MONOTONIC bound");
     ipc::mk_timer_destroy(t1);
     ipc::mk_timer_destroy(t2);
+  }
+
+  // A task that fills the port and name tables gets an error for what it asks next, not a
+  // kernel that ends (kernel/ipc.cpp: alloc_name_in and kobject_port used to call fatal()).
+  // A long-running guest making a port per kernel object (a semaphore per dispatch, #708)
+  // reaches this.
+  {
+    uint32_t first = 0, name = 1;
+    int made = 0;
+    for (; made < 70000; ++made) {
+      name = ipc::kobject_port(mig::Kobj::kSemaphore, 0);
+      if (!name) break;
+      if (!first) first = name;
+    }
+    check(!name && made > 60000, "a full port and name table: an error, not a kernel that ends");
+    check(first && ipc::semaphore_signal(first, false) == 0 && ipc::semaphore_wait(first, 0) == 0,
+          "a semaphore made before the table filled still works");
   }
 
   if (failures) {

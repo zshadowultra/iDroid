@@ -33,10 +33,13 @@
 #include <vector>
 
 #include "battery.h"
+#include "diagnostics/b1p_shared.h"
+#include "sensors.h"
 #include "log.h"
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
+#include "wifi.h"
 
 namespace idroid::hostlink {
 
@@ -50,6 +53,7 @@ constexpr uint32_t kDirtyFrameMagic = 0x44464449;  // 'IDFD'
 constexpr uint32_t kDirtyEnableMagic = 0x52444449; // 'IDDR'
 constexpr uint32_t kPowerMagic = 0x57504449;       // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
@@ -58,6 +62,8 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
+constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -77,12 +83,30 @@ struct PanelClient {
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
 
-bool write_all(int fd, const void* p, size_t n) {
+// Panel protocol operations only. A sink return marks the local handoff, and
+// send completion marks socket acceptance. Neither measures downstream delivery.
+struct PanelService {
+  b1p::MetricId id;
+  b1p::Sample timing;
+
+  explicit PanelService(b1p::MetricId metric)
+      : id(metric), timing(b1p::sample(metric, 1, b1p::monotonic_us)) {
+    b1p::add(b1p::hostlink_requests);
+  }
+
+  void finish(bool ok) {
+    b1p::add(ok ? b1p::hostlink_completions : b1p::hostlink_errors);
+    b1p::finish_sample(id, timing, b1p::monotonic_us);
+  }
+};
+
+bool write_all(int fd, const void* p, size_t n, bool panel = false) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
   while (n) {
     ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) continue;
     if (w <= 0) return false;
+    if (panel) b1p::add(b1p::hostlink_bytes_out, static_cast<uint64_t>(w));
     b += w;
     n -= static_cast<size_t>(w);
   }
@@ -95,6 +119,7 @@ bool read_all(int fd, void* p, size_t n) {
     ssize_t r = recv(fd, b, n, 0);
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) return false;
+    b1p::add(b1p::hostlink_bytes_in, static_cast<uint64_t>(r));
     b += r;
     n -= static_cast<size_t>(r);
   }
@@ -108,20 +133,29 @@ void* touch_main(void* arg) {
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
+  float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
   while (true) {
     ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
     if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
+    if (r <= 0) {
+      if (r < 0 || have != 0) {
+        b1p::add(b1p::hostlink_requests);
+        b1p::add(b1p::hostlink_errors);
+      }
+      break;
+    }
+    b1p::add(b1p::hostlink_bytes_in, static_cast<uint64_t>(r));
     have += static_cast<size_t>(r);
     if (have < sizeof pkt) continue;
+    PanelService service(b1p::panel_ingress_service);
     have = 0;
     uint32_t magic, w[4];
     memcpy(&magic, pkt, 4);
     memcpy(w, pkt + 4, 16);
     Input in{};
     in.source = fd;
-    if (magic == kTouchMagic) {
-      in.kind = Input::kTouch;
+    if (magic == kTouchMagic || magic == kTrackpadMagic) {
+      in.kind = magic == kTouchMagic ? Input::kTouch : Input::kTrackpad;
       in.a = w[0];
       in.b = w[1];
       memcpy(&in.x, &w[2], 4);
@@ -136,6 +170,7 @@ void* touch_main(void* arg) {
       in.time_ns = at;
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
+      service.finish(true);
       continue;
     } else if (magic == kSensorMagic) {
       in.kind = Input::kSensor;
@@ -146,7 +181,10 @@ void* touch_main(void* arg) {
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
       uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
+      if (!read_all(fd, rest, sizeof rest)) {
+        service.finish(false);
+        break;
+      }
       in.kind = Input::kDeviceMotion;
       memcpy(in.motion, w, 16);
       memcpy(in.motion + 4, rest, 24);
@@ -155,6 +193,21 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kStylusAttrMagic) {
+      memcpy(&pen_pressure, &w[0], 4);
+      memcpy(&pen_altitude, &w[1], 4);
+      memcpy(&pen_azimuth, &w[2], 4);
+      continue;
+    } else if (magic == kStylusMagic) {
+      in.kind = Input::kStylus;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.pressure = pen_pressure;
+      in.altitude = pen_altitude;
+      in.azimuth = pen_azimuth;
+      in.time_ns = at;
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
@@ -163,16 +216,27 @@ void* touch_main(void* arg) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
+      service.finish(true);
       continue;
     } else if (magic == kDirtyEnableMagic) {
       pthread_mutex_lock(&g_lock);
       client->dirty_frames = w[0] != 0;
       pthread_mutex_unlock(&g_lock);
+      service.finish(true);
       continue;
     } else {
+      service.finish(false);
       break;
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    InputSink sink = g_sink.load();
+    uint64_t queued_us = b1p::missing_time;
+    const auto timing = in.kind == Input::kTouch
+        ? b1p::input_socket_sample(in.b, service.timing.start_us)
+        : b1p::Sample{false, b1p::missing_time};
+    if (timing.chosen) in.digitizer_queued_us = &queued_us;
+    if (sink) sink(in);
+    b1p::finish_input_socket_sample(timing, queued_us);
+    service.finish(sink != nullptr);
   }
   Input ended{};
   ended.kind = Input::kDisconnected;
@@ -314,7 +378,10 @@ void* serve_client(void* arg) {
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
     if (power_changed || sensor) {
-      if (!write_all(fd, hdr, sizeof hdr)) break;
+      PanelService service(b1p::panel_egress_service);
+      bool sent = write_all(fd, hdr, sizeof hdr, true);
+      service.finish(sent);
+      if (!sent) break;
       continue;
     }
     // The picture changed. Pace up to min(g_refresh_hz, kMaxFps) with microsecond precision.
@@ -333,7 +400,10 @@ void* serve_client(void* arg) {
     if (skip) continue;
     scanned_at_us = now_us();
     uint32_t w = 0, h = 0;
+    using Stage = b1p::FrameStage;
+    const auto scan_timing = b1p::display_frame_begin(Stage::panel_scan);
     uint64_t hash = scan(&out, &row_hashes, &w, &h);
+    b1p::display_frame_end(Stage::panel_scan, scan_timing);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     bool sent_dirty = false;
     if (allow_dirty && w == prev_w && h == prev_h && h <= 65535 && prev_row_hashes.size() == h) {
@@ -366,7 +436,12 @@ void* serve_client(void* arg) {
       hdr[1] = w;
       hdr[2] = h;
       hdr[3] = seen;
-      if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
+      PanelService service(b1p::panel_egress_service);
+      const auto send_timing = b1p::display_frame_begin(Stage::panel_send);
+      bool sent = write_all(fd, hdr, sizeof hdr, true) && write_all(fd, out.data(), out.size(), true);
+      b1p::display_frame_end(Stage::panel_send, send_timing, sent);
+      service.finish(sent);
+      if (!sent) break;
     }
   }
   shutdown(fd, SHUT_RDWR);
@@ -421,9 +496,10 @@ void* listen_main(void*) {
   return nullptr;
 }
 
-// ---- the battery ----
+// ---- the battery (and location reports on the same link) ----
 
-constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
+constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -463,21 +539,35 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
-      uint8_t record[4 + sizeof(battery::Report)];
-      size_t have = 0;
+      // Each record is its magic, then a body whose size the magic gives.
+      static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
+      uint8_t record[4 + sizeof(sensors::Report)];
+      size_t have = 0, need = 4;
       while (true) {
-        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        ssize_t r = recv(fd, record + have, need - have, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         have += static_cast<size_t>(r);
-        if (have < sizeof record) continue;
-        have = 0;
+        if (have < need) continue;
         uint32_t magic;
         memcpy(&magic, record, 4);
-        if (magic != kBatteryMagic) break;
-        battery::Report reading;
-        memcpy(&reading, record + 4, sizeof reading);
-        if (valid_battery_report(reading)) battery::report(reading);
+        if (need == 4) {
+          if (magic == kBatteryMagic) need += sizeof(battery::Report);
+          else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+          else break;
+          continue;
+        }
+        have = 0;
+        need = 4;
+        if (magic == kBatteryMagic) {
+          battery::Report reading;
+          memcpy(&reading, record + 4, sizeof reading);
+          if (valid_battery_report(reading)) battery::report(reading);
+        } else {
+          sensors::Report report;
+          memcpy(&report, record + 4, sizeof report);
+          sensors::report_location(report);
+        }
       }
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
@@ -487,6 +577,72 @@ void* battery_main(void*) {
   std::lock_guard<std::mutex> hold(g_battery_fds_lock);
   close(ls);
   g_battery_listener = -1;
+  return nullptr;
+}
+
+// ---- Wi-Fi ----
+
+constexpr uint32_t kWifiMagic = 0x46574449;  // 'IDWF'
+std::mutex g_wifi_fds_lock;
+int g_wifi_listener = -1;
+int g_wifi_client = -1;
+
+bool valid_wifi_report(const wifi::Report& r) {
+  return (r.powered == 0 || r.powered == 1) &&
+         (r.associated == 0 || r.associated == 1) &&
+         r.ssid_len <= 32 &&
+         r.security <= wifi::kSecEap;
+}
+
+void read_wifi_client(int fd) {
+  uint8_t record[4 + sizeof(wifi::Report)];
+  size_t have = 0;
+  while (true) {
+    ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    have += static_cast<size_t>(r);
+    if (have < sizeof record) continue;
+    have = 0;
+    uint32_t magic;
+    memcpy(&magic, record, 4);
+    if (magic != kWifiMagic) break;
+    wifi::Report reading;
+    memcpy(&reading, record + 4, sizeof reading);
+    if (valid_wifi_report(reading)) wifi::report(reading);
+  }
+}
+
+void* wifi_main(void*) {
+  const int ls = g_wifi_listener;
+  const uid_t uid = getuid();
+  while (true) {
+    pollfd ready{ls, POLLIN, 0};
+    if (poll(&ready, 1, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    int fd;
+    {
+      std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      g_wifi_client = fd;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid)
+      read_wifi_client(fd);
+    std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+    close(fd);
+    g_wifi_client = -1;
+  }
+  std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+  close(ls);
+  g_wifi_listener = -1;
   return nullptr;
 }
 
@@ -963,6 +1119,14 @@ int volume_open(bool cloexec) {
 
 void start() {
   if (g_port <= 0 || g_started.exchange(true)) return;
+  for (b1p::MetricId id : {b1p::hostlink_requests, b1p::hostlink_completions, b1p::hostlink_errors,
+                           b1p::hostlink_bytes_in, b1p::hostlink_bytes_out,
+                           b1p::panel_ingress_service, b1p::panel_egress_service})
+    b1p::declare(id, b1p::State::measured, b1p::Reason::panel_transport_only);
+  b1p::declare(b1p::hostlink_async_completion, b1p::State::unavailable, b1p::Reason::boundary_unobservable);
+  b1p::declare(b1p::input_events_delivered, b1p::State::not_exercised, b1p::Reason::panel_digitizer_queue_only);
+  b1p::declare(b1p::input_socket_to_guest_queue_us, b1p::State::not_exercised,
+               b1p::Reason::panel_digitizer_queue_only);
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -1000,6 +1164,39 @@ void battery_after_fork(bool child) {
     g_battery_client = g_battery_listener = -1;
   }
   g_battery_fds_lock.unlock();
+}
+
+void serve_wifi_client(int fd) { read_wifi_client(fd); }
+
+bool serve_wifi(const char* path) {
+  int fd = listen_unix(path, "wifi");
+  if (fd < 0) return false;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  g_wifi_listener = fd;
+  int err = create_host_thread(&t, &attr, wifi_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: wifi link: cannot start listener: errno %d", err);
+    close(fd);
+    g_wifi_listener = -1;
+    unlink(path);
+    return false;
+  }
+  return true;
+}
+
+void wifi_before_fork() { g_wifi_fds_lock.lock(); }
+
+void wifi_after_fork(bool child) {
+  if (child) {
+    if (g_wifi_client >= 0) close(g_wifi_client);
+    if (g_wifi_listener >= 0) close(g_wifi_listener);
+    g_wifi_client = g_wifi_listener = -1;
+  }
+  g_wifi_fds_lock.unlock();
 }
 
 bool serve_torch(const char* path) {

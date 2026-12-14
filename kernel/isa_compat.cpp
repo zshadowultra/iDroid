@@ -28,6 +28,7 @@ bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<int> g_hwcap_state{0};
 std::atomic<uint64_t> g_keep_lo{0};
 std::atomic<uint64_t> g_keep_hi{0};
+std::atomic<bool> g_cntpct{false};
 std::array<uint64_t, 2> g_generic_key;
 
 void ensure_hwcap() {
@@ -130,6 +131,13 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
   return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
 }
 
+// PACGA Xd, Xn, Xm|SP.
+bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+  if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+  m.pc += 4;
+  return true;
+}
+
 // ---- traps replaced by plain instructions ----
 //
 // Each instruction the processor lacks costs a signal and its return, some microseconds, every
@@ -141,11 +149,15 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
 plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
-plain_forms::Lacks lacks() { return {g_address_pac, g_rcpc}; }
+plain_forms::Lacks lacks() {
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+}
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -173,7 +185,8 @@ bool rewrite_page(uint64_t pc) {
 
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
-  if (!g_address_pac && !g_rcpc) return false;
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
   Hold hold(g_ranges_lock);
   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
@@ -304,7 +317,8 @@ bool sha3(mcontext_t& m, uint32_t insn) {
 
 void init() {
   ensure_hwcap();
-  if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
+  // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
+  if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
   if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
     ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
@@ -372,6 +386,10 @@ bool emulate(ucontext_t* uc) {
   if (plain_instruction(insn) && rewrite_page(m.pc)) return true;
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
+  if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
+    g_cntpct.store(true, std::memory_order_relaxed);
+    if (rewrite_page(m.pc)) return true;
+  }
   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
       op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
       op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
@@ -380,19 +398,17 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
+  // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
+  if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
+    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
-  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
-    const unsigned rd = insn & 31;
-    const unsigned rn = (insn >> 5) & 31;
-    const unsigned rm = (insn >> 16) & 31;
-    if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
-    m.pc += 4;
-    return true;
-  }
+  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u)
+    return generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31);
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
