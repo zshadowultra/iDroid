@@ -12,6 +12,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
 
 add_executable(ikernel
   kernel/main.cpp
+  kernel/diagnostics/b1p_shared.cpp
   kernel/log.cpp
   kernel/darwin.cpp
   kernel/exc.cpp

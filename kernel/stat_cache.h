@@ -32,12 +32,13 @@ void invalidate_bundle_cache_if_needed(const char* host_path);
 uint64_t current_bundle_gen();
 
 // Look up / store a cached stat64 result for (host_path, follow).
-bool lookup(const char* host_path, bool follow, darwin::stat64_* out);
+enum class Lookup { bypass, miss, hit };
+Lookup lookup(const char* host_path, bool follow, darwin::stat64_* out);
 void store(const char* host_path, bool follow, const darwin::stat64_& st);
 
 // Fast 4096-bit Bloom-gated exact negative lookup cache strictly for immutable
 // /System/Library/ misses (.lproj / bundle probes). Zero false positives.
-bool lookup_missing(const char* host_path, bool follow);
+Lookup lookup_missing(const char* host_path, bool follow);
 void store_missing(const char* host_path, bool follow);
 
 // Cross-process resolved guest path / symlink cache for path::resolve().

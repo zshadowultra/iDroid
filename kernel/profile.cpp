@@ -13,7 +13,10 @@
 #include <cstring>
 #include <ctime>
 
+#include "diagnostics/b1p_icons.h"
+#include "diagnostics/b1p_shared.h"
 #include "log.h"
+#include "path.h"
 
 namespace idroid::profile {
 namespace {
@@ -300,7 +303,13 @@ void prewarm_if_icon_cache(int fd, const char* host_path) {
   struct stat st{};
   if (fstat(fd, &st) != 0 || st.st_size <= 0) return;
   if (reserve_prewarm_budget(static_cast<uint64_t>(st.st_size))) {
-    posix_fadvise(fd, 0, st.st_size, POSIX_FADV_WILLNEED);
+    const bool observe = b1p::enabled() && b1p::icons_cache_path(host_path, path::root());
+    const auto sample = observe ? b1p::sample(b1p::icons_cache_fadvise_us, 1, b1p::monotonic_us) : b1p::Sample{};
+    const int result = posix_fadvise(fd, 0, st.st_size, POSIX_FADV_WILLNEED);
+    if (sample.chosen) {
+      b1p::finish_sample(b1p::icons_cache_fadvise_us, sample, b1p::monotonic_us);
+      if (result != 0) b1p::add(b1p::icons_cache_fadvise_failed);
+    }
   }
 }
 
@@ -313,7 +322,14 @@ void prewarm_mmap_if_icon_cache(int fd, void* addr, uint64_t len) {
   if (n <= 0) return;
   target[n] = '\0';
   if (path_matches_prewarm_asset(target) && reserve_prewarm_budget(len)) {
-    madvise(addr, static_cast<size_t>(len), MADV_WILLNEED);
+    const bool observe = b1p::enabled() && n < static_cast<ssize_t>(sizeof target - 1) &&
+                         b1p::icons_cache_path(target, path::root());
+    const auto sample = observe ? b1p::sample(b1p::icons_cache_madvise_us, 1, b1p::monotonic_us) : b1p::Sample{};
+    const int result = madvise(addr, static_cast<size_t>(len), MADV_WILLNEED);
+    if (sample.chosen) {
+      b1p::finish_sample(b1p::icons_cache_madvise_us, sample, b1p::monotonic_us);
+      if (result != 0) b1p::add(b1p::icons_cache_madvise_failed);
+    }
   }
 }
 

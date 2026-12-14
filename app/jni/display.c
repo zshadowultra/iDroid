@@ -381,6 +381,14 @@ static int64_t mono_ns(void) {
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+// Pair this clock read with Java timestamps for B1-P without touching the display state.
+JNIEXPORT jlong JNICALL Java_dev_idroid_panel_B1Session_nativeClockMonotonicNs(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
 // This revision uses the Android 13+ work-duration session API and omits the
 // Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
