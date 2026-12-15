@@ -3549,7 +3549,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
+      // A request to the credential manager can carry a credential: its own branch below
+      // logs the command's id, and the body stays out of the log.
+      if (log_on(Log::kMissing) && !gpu_call && !frame_call && cls != "AppleCredentialManager") {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
         for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
@@ -3939,6 +3941,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               inband_out = 0;
               break;
             case 0x19: case 0x29:
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);
               break;
