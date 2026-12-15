@@ -1193,11 +1193,8 @@ class Host {
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
     pthread_setname_np(pthread_self(), "gpu-service");
-    {
-      int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
-      perf_.boost_tid(tid, -8, true);
-      perf_.apply_placement();
-    }
+    perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), "gpu-service");
+    perf_.apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -1206,6 +1203,31 @@ class Host {
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
+      struct PendingReply {
+        uint64_t seqno;
+        uint32_t type;
+        std::vector<uint8_t> bytes;
+      };
+      std::vector<PendingReply> pending_replies;
+      bool copied = false;
+      auto flush_control = [&]() {
+        if (copied) {
+          copy_changed_.notify_all();
+          copied = false;
+        }
+        if (!pending_replies.empty()) {
+          std::lock_guard<std::mutex> hold(lock_);
+          for (auto& msg : pending_replies) {
+            auto it = waiters_.find(msg.seqno);
+            if (it != waiters_.end() && it->second.type == msg.type) {
+              it->second.reply = std::move(msg.bytes);
+              it->second.done = true;
+              it->second.changed.notify_one();
+            }
+          }
+          pending_replies.clear();
+        }
+      };
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -1223,28 +1245,29 @@ class Host {
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           memcpy(&h, bytes.data(), sizeof h);
           if (h.type == kPresentCopied) {
-            std::lock_guard<std::mutex> hold(present_lock_);
-            auto pending = copies_.find(h.seqno);
-            if (pending != copies_.end()) {
-              pending->second = CopyState::kDrawn;
-              copy_changed_.notify_all();
+            {
+              std::lock_guard<std::mutex> hold(present_lock_);
+              auto pending = copies_.find(h.seqno);
+              if (pending != copies_.end()) {
+                pending->second = CopyState::kDrawn;
+                copied = true;
+              }
             }
+            if (copied) flush_control();
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
-          std::lock_guard<std::mutex> hold(lock_);
-          auto it = waiters_.find(h.seqno);
-          if (it != waiters_.end() && it->second.type == h.type) {
-            it->second.reply = std::move(bytes);
-            it->second.done = true;
-            it->second.changed.notify_one();
-          }
+          pending_replies.push_back({h.seqno, h.type, std::move(bytes)});
+          if (pending_replies.size() >= 64) flush_control();
         }
+        flush_control();
         arm_control();
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
+      bool completed = false;
       {
+<<<<<<< HEAD
         // Fast completion publication: scan completion rings first and wake each client via its
         // decoupled per-client lock/condvar BEFORE running expensive verbose command-buffer parsing.
         std::vector<std::shared_ptr<Client>> to_wake;
@@ -1270,6 +1293,21 @@ class Host {
               // Publish monotonically with release ordering so guest sees all ring writes before wake.
               c->wakes_atomic.store(c->wakes, std::memory_order_release);
               to_wake.push_back(c);
+=======
+        std::lock_guard<std::mutex> hold(lock_);
+        for (auto& [id, c] : clients_) {
+          bool client_woke = false;
+          for (Queue& q : c->queues) {
+            volatile uint8_t* complete = region_ + q.create.complete_offset;
+            uint64_t producer = load64(complete + kProducer);
+            if (g_verbose) note_posted(*c, q);
+            if (producer == q.last_producer) continue;
+            completed |= note_completed(*c, q, complete, producer);
+            q.last_producer = producer;
+            if (producer != load64(complete + kConsumer)) {
+              c->wakes++;
+              client_woke = true;
+>>>>>>> 896d1e3ffd00fb1724f36110fefb13443b852839
             }
           }
           if (completed) queues_changed_.notify_all();
@@ -1289,6 +1327,7 @@ class Host {
           }
         }
       }
+      if (completed) queues_changed_.notify_all();
     }
   }
 
@@ -3562,9 +3601,17 @@ class Host {
   // source it read. A late notice belongs to that present even if the surface ID is reused.
   //
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
+<<<<<<< HEAD
   // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
   // took from there to the window's picture to the frame hint (frame_hint.hpp).
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, bool sample) {
+=======
+  // `period_ns` the panel's refresh period: a present reports to the frame hint (frame_hint.hpp)
+  // how long its frame took from there to the window's picture when it drew, or how long the
+  // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
+  // swap-to-picture statistics).
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
+>>>>>>> 896d1e3ffd00fb1724f36110fefb13443b852839
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -3615,6 +3662,7 @@ class Host {
     const int64_t gpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_gpu_end - p_cpu_end).count();
     const int64_t target_ns = display_out_->vsync_period_ns() > 0 ? display_out_->vsync_period_ns() : 16666666ll;
     hold.unlock();
+<<<<<<< HEAD
     // Report ADPF work durations strictly outside present_lock_ to avoid lock contention with JNI/Binder.
     if (g_frame_hint) {
       g_gpu_adpf.register_current_thread();
@@ -3640,6 +3688,15 @@ class Host {
       if (now - prev >= 2000000000ull &&
           last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed))
         perf_.apply_placement();
+=======
+    if (since_ns && period_ns && g_frame_hint) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+      if (now > since_ns)
+        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
+                           drawn);
+>>>>>>> 896d1e3ffd00fb1724f36110fefb13443b852839
     }
     return kIOReturnSuccess;
   }
