@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cao5555 <cao5555@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:30:06 +0800
+Subject: [PATCH] Runtime: fix ARM Mali black tiles and fast-scroll corruption
+ on non-coherent host imports
+
+On ARM Mali proprietary Vulkan drivers with non_coherent_host_import active
+(tested on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925, driver_id=9
+driver_version=0x0c401000, Android 17):
+
+1. Disable AFBC compression on single-sample 2D color OPTIMAL images by
+   probing EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE via ImageQuery.
+2. Disable narrowed render_area_hint on non-coherent Mali imports.
+3. Keep full cache maintenance for declared heaps (use_heap) on
+   non_coherent_host_import so rapid scrolling does not read stale tiles.
+
+Upstream-Status: Pending
+Signed-off-by: cao5555 <cao5555@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs |  6 ++++--
+ crates/metal2vulkan-runtime/src/pass.rs    |  2 +-
+ crates/metal2vulkan-runtime/src/texture.rs | 25 +++++++++++++++++++++-
+ 3 files changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index cfd58810a61e48c88768afafede1f6b3f0123793..98164e847a82e2ad120adf7d1d8a00c122cf4cde 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1950,8 +1950,10 @@ impl Building {
+     /// through addresses alone (`crate::coherence`).
+     pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
+         self.keep_block(heap);
+-        if let Some(held) = self.coherence() {
+-            held.heap(heap.memory.id);
++        if !self.device.core().imports.non_coherent_host_import {
++            if let Some(held) = self.coherence() {
++                held.heap(heap.memory.id);
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 243b2a44dfeba35e909caa4a251bdee8e622f17a..a443b19df93d24e98ff7121f174d3e4b7da290b2 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1704,7 +1704,7 @@ impl Pass {
+                 height: pass.reach[1],
+             },
+         };
+-        if let Some([hx, hy, hw, hh]) = d.render_area_hint {
++        if let Some([hx, hy, hw, hh]) = d.render_area_hint.filter(|_| !core.imports.non_coherent_host_import) {
+             let mut has_target = false;
+             let mut safe = !pass.resolving;
+             if safe {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 57232732d91734fb41c5ab9e12c2eecd57e27f47..2ac6c3a77a559f8c3487be01c76a154d5c74ec64 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5897,7 +5897,30 @@ impl Made {
+     ) -> Result<Objects, Unmade> {
+         let device = &core.device;
+         let mut list = plan.format_list();
+-        let info = image_info(d, shape, plan, &mut list);
++        let mut info = image_info(d, shape, plan, &mut list);
++        if core.imports.non_coherent_host_import
++            && info.tiling == vk::ImageTiling::OPTIMAL
++            && info.image_type == vk::ImageType::TYPE_2D
++            && info.samples == vk::SampleCountFlags::TYPE_1
++            && plan.aspects == vk::ImageAspectFlags::COLOR
++        {
++            let try_flags = info.flags
++                | vk::ImageCreateFlags::EXTENDED_USAGE
++                | vk::ImageCreateFlags::MUTABLE_FORMAT;
++            let try_usage = info.usage | vk::ImageUsageFlags::STORAGE;
++            let probe = crate::facts::ImageQuery {
++                format: info.format,
++                ty: info.image_type,
++                tiling: info.tiling,
++                usage: try_usage,
++                flags: try_flags,
++                view_formats: plan.view_formats.clone(),
++            };
++            if core.image_format_properties(&probe).is_some() {
++                info.flags = try_flags;
++                info.usage = try_usage;
++            }
++        }
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
+         let planes = explicit_planes(bind);
+         let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();

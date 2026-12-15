@@ -42,6 +42,7 @@ Allow-unordered-in-place-shader-blends-on-RGB10A8_2P.patch
 A-nearest-pixel-sampler-s-run-time-offset-moves-its-.patch
 A-declared-heap-that-no-command-reaches-by-address-i.patch
 Refresh-the-runtime-fingerprint-API-and-shader-table.patch
+Runtime-fix-ARM-Mali-black-tiles-and-fast-scroll-cor.patch
 metal2vulkan-runtime-background-idle-Vulkan-PSO-pre-.patch
 Liquid-Glass-blur-attachment-policy-and-the-TBDR-poo.patch
 Negotiate-optional-capabilities-for-Mali-and-other-m.patch
