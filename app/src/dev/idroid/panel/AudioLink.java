@@ -10,9 +10,8 @@ import android.os.Build;
 import android.util.Log;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -53,15 +52,15 @@ final class AudioLink {
         }
     }
 
-    private static native boolean nativeStart(int port);
+    private static native boolean nativeStart(String socketPath);
     private static native void nativeStop();
     private static native boolean nativeIsActive();
 
     private volatile boolean running = true;
     private volatile boolean usingNative = false;
     private boolean started;
-    private int port = PanelLink.PORT + 1;
-    private volatile Socket socket;
+    private File path;
+    private volatile HostSocket socket;
     private Thread thread;
     private volatile int latencyMs;
 
@@ -73,21 +72,22 @@ final class AudioLink {
         return latencyMs;
     }
 
-    void start() {
-        start(PanelLink.PORT + 1, true);
+    /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
+    static File socketPath(android.content.Context c) {
+        return new File(Kernel.home(c), "audio.sock");
     }
 
-    synchronized void start(int port) {
-        start(port, true);
+    synchronized void start(File path) {
+        start(path, true);
     }
 
-    synchronized void start(int port, boolean preferNativeAaudio) {
-        if (!running || started || port <= 0) return;
-        this.port = port;
+    synchronized void start(File path, boolean preferNativeAaudio) {
+        if (!running || started || path == null) return;
+        this.path = path;
         started = true;
         if (preferNativeAaudio && nativeLoaded) {
             try {
-                if (nativeStart(port)) {
+                if (nativeStart(path.getPath())) {
                     usingNative = true;
                     return;
                 }
@@ -113,12 +113,13 @@ final class AudioLink {
         if (usingNative && nativeLoaded) {
             running = false;
             usingNative = false;
+            latencyMs = 0;
             try {
                 nativeStop();
             } catch (UnsatisfiedLinkError ignored) { }
             return;
         }
-        Socket s;
+        HostSocket s;
         Thread t;
         synchronized (this) {
             running = false;
@@ -137,9 +138,7 @@ final class AudioLink {
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {
             AudioTrack track = null;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);  // the port after the panel's
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {
                     if (!running) break;
                     socket = s;
@@ -211,7 +210,12 @@ final class AudioLink {
                     try {
                         n = in.read(buf, carry, buf.length - carry);
                     } catch (SocketTimeoutException e) {
-                        if (trackActive) {
+                        n = 0;
+                    }
+                    // A clean speaker close can follow the final PCM write immediately.
+                    // Drain on EOF too, before release discards the queued frames.
+                    if (n <= 0) {
+                        if (trackActive && running) {
                             // Older releases wait for a full buffer before starting. Finish
                             // priming short clips with silence so their first frames play.
                             if (Build.VERSION.SDK_INT < 31 && written < bufFrames) {
@@ -230,7 +234,16 @@ final class AudioLink {
                             long remaining = written - played - Math.max(0, delta);
                             if (remaining > 0 && now < drainDeadline) {
                                 int waitMs = (int) Math.min(IDLE_MS, (remaining * 1000 + rate - 1) / rate);
-                                s.setSoTimeout(Math.max(1, waitMs));
+                                if (n < 0) {
+                                    // EOF reads return immediately. Wait for the head instead.
+                                    try {
+                                        Thread.sleep(waitMs);
+                                    } catch (InterruptedException stop) {
+                                        return;
+                                    }
+                                } else {
+                                    s.setSoTimeout(waitMs);
+                                }
                                 continue;
                             }
                             track.stop();
@@ -244,9 +257,9 @@ final class AudioLink {
                             played = 0;
                             s.setSoTimeout(0);
                         }
+                        if (n < 0) break;
                         continue;
                     }
-                    if (n < 0) break;
                     if (drainDeadline != 0) {
                         drainDeadline = 0;
                         if (trackActive) s.setSoTimeout(IDLE_MS);

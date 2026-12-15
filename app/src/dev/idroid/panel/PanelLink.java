@@ -3,10 +3,10 @@
 package dev.idroid.panel;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -16,8 +16,6 @@ import java.nio.ByteOrder;
  * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
-    /** The port a system serves the link on unless another program has it (Kernel.panelPort). */
-    static final int PORT = 27042;
     private static final int FRAME = 0x42464449;         // 'IDFB'
     private static final int DIRTY_FRAME = 0x44464449;   // 'IDFD'
     private static final int DIRTY_ENABLE = 0x52444449;  // 'IDDR'
@@ -32,6 +30,9 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
+    private static final int CURSOR_IMAGE = 0x42434449;   // 'IDCB'
+    private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
     private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
 
@@ -53,15 +54,18 @@ final class PanelLink {
             USAGE_PLAY_PAUSE = 0xCD, USAGE_MUTE = 0xE2;
 
     interface Listener {
-        /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
-        void onFrame(int width, int height, ByteBuffer pixels);
+        /** A frame: width * height RGBA pixels, valid until return. True if the bitmap path used it. */
+        boolean onFrame(int width, int height, ByteBuffer pixels);
         /** A dirty row band [y0, y0 + dirtyHeight) of RGBA pixels (valid until the call returns). */
         default void onDirtyFrame(int width, int height, int y0, int dirtyHeight, ByteBuffer pixels) {
             if (y0 == 0 && dirtyHeight == height) onFrame(width, height, pixels);
         }
         /** Power and maximum refresh rate from the same display notification. */
         void onPower(PanelLink source, boolean on, int hz);
+        void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, boolean connected);
+        default void onCursorImage(int width, int height, ByteBuffer pixels) {}
+        default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
     }
 
     private final Listener listener;
@@ -76,8 +80,8 @@ final class PanelLink {
     private int pendingTouches;  // touches queued in the outbox, B1 or not (guarded by queueLock)
     private volatile boolean running = true;
     private boolean started;
-    private int port = PORT;
-    private volatile Socket socket;
+    private File path;
+    private volatile HostSocket socket;
     private boolean firstTouch;
     private B1Session benchmark;  // assigned before starting the reader
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
@@ -89,9 +93,18 @@ final class PanelLink {
         this.context = context;
     }
 
-    synchronized void start(int port, B1Session benchmark) {
-        if (!running || started || port <= 0) return;
-        this.port = port;
+    /** The socket a system serves the link on, beside the device's root (--panel-socket). */
+    static File socketPath(android.content.Context c) {
+        return new File(Kernel.home(c), "panel.sock");
+    }
+
+    synchronized void start(File path) {
+        start(path, null);
+    }
+
+    synchronized void start(File path, B1Session benchmark) {
+        if (!running || started || path == null) return;
+        this.path = path;
         this.benchmark = benchmark;
         started = true;
         sensors = new MotionSensors(context, this);
@@ -108,8 +121,13 @@ final class PanelLink {
         if (ms != null) ms.refreshDisplayRotation();
     }
 
+    /** True once the activity has retired this link, not on a temporary disconnect. */
+    boolean stopped() {
+        return !running;
+    }
+
     void stop() {
-        Socket s;
+        HostSocket s;
         Thread r, w;
         MotionSensors ms;
         synchronized (this) {
@@ -249,6 +267,14 @@ final class PanelLink {
         send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
     }
 
+    // One outbox entry: a reconnect or batch boundary must not split the two key records.
+    void tapReturn() {
+        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        send(pair);
+    }
+
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
     void ringer(boolean ring) {
         if (ringerSet && ringer == ring) return;
@@ -295,15 +321,61 @@ final class PanelLink {
         }
     }
 
+    // Keep the staging buffer across software frames. On GPU handoff it can go:
+    // any late packets (including the first on reconnect) reuse it only until GC.
+    private volatile ByteBuffer frameBuffer;
+    private WeakReference<ByteBuffer> spare = new WeakReference<>(null);
+
+    void releaseFrameBuffer() {
+        frameBuffer = null;
+    }
+
+    private void readFrame(DataInputStream in, int width, int height) throws IOException {
+        int size = width * height * 4;
+        ByteBuffer pixels = frameBuffer;
+        if (pixels == null) pixels = spare.get();
+        if (pixels == null || pixels.capacity() != size) {
+            pixels = ByteBuffer.allocate(size);
+            spare = new WeakReference<>(pixels);
+        }
+        // Only the reader touches the bytes. Publish before the callback so a
+        // concurrent handoff can drop the cache without interrupting this read.
+        frameBuffer = pixels;
+        in.readFully(pixels.array(), 0, size);
+        if (benchmark != null) {
+            benchmark.input.frameReceived(this, B1Session.nowUs(), false);
+            benchmark.panelFrameReceived(false);
+        }
+        pixels.rewind();
+        if (!listener.onFrame(width, height, pixels)) releaseFrameBuffer();
+    }
+
+    private void readDirtyFrame(DataInputStream in, int width, int height, int y0, int dirtyHeight)
+            throws IOException {
+        int size = width * dirtyHeight * 4;
+        ByteBuffer pixels = frameBuffer;
+        if (pixels == null) pixels = spare.get();
+        if (pixels == null || pixels.capacity() < size) {
+            pixels = ByteBuffer.allocate(size);
+            spare = new WeakReference<>(pixels);
+        }
+        frameBuffer = pixels;
+        in.readFully(pixels.array(), 0, size);
+        if (benchmark != null) {
+            benchmark.input.frameReceived(this, B1Session.nowUs(), true);
+            benchmark.panelFrameReceived(true);
+        }
+        pixels.clear();
+        pixels.limit(size);
+        listener.onDirtyFrame(width, height, y0, dirtyHeight, pixels);
+    }
+
     private void readLoop() {
-        ByteBuffer pixels = null;
+        ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
         while (running) {
             boolean notified = false;
-            try (Socket s = new Socket()) {
-                s.setReceiveBufferSize(4 * 1024 * 1024);
-                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {
@@ -319,57 +391,61 @@ final class PanelLink {
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 // Opt into dirty-strip frame updates ('IDFD') so partial UI updates skip unchanged rows.
                 send(packet(DIRTY_ENABLE).putInt(1).putInt(0).putInt(0).putInt(0));
+                send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
                 sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
+                int power = -1, rate = -1, percent = -1;
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        listener.onPower(this, a != 0, b);
+                        if (a != power || b != rate) {
+                            power = a;
+                            rate = b;
+                            listener.onPower(this, a != 0, b);
+                        }
+                        int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
+                        if (level != percent) {
+                            percent = level;
+                            listener.onBrightness(this, level);
+                        }
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
-                        long byteSize = (long) a * b * 4L;
-                        if (byteSize > 268_435_456L) {
+                        if ((long) a * b * 4L > 268_435_456L) {
                             if (benchmark != null) benchmark.panelFrameInvalid(false);
                             throw new IOException("frame too large");
                         }
-                        int size = (int) byteSize;
-                        if (pixels == null || pixels.capacity() < size) pixels = ByteBuffer.allocate(size);
-                        in.readFully(pixels.array(), 0, size);
-                        if (benchmark != null) {
-                            benchmark.input.frameReceived(this, B1Session.nowUs(), false);
-                            benchmark.panelFrameReceived(false);
-                        }
-                        pixels.clear();
-                        pixels.limit(size);
-                        listener.onFrame(a, b, pixels);
+                        readFrame(in, a, b);
                     } else if (magic == DIRTY_FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         int y0 = c & 0xFFFF;
                         int dirtyH = (c >>> 16) & 0xFFFF;
-                        if (dirtyH <= 0 || y0 + dirtyH > b) {
+                        if (dirtyH <= 0 || y0 + dirtyH > b || (long) a * dirtyH * 4L > 268_435_456L) {
                             if (benchmark != null) benchmark.panelFrameInvalid(true);
                             throw new IOException("invalid dirty strip y0=" + y0 + " h=" + dirtyH + " total=" + b);
                         }
-                        long byteSize = (long) a * dirtyH * 4L;
-                        if (byteSize > 268_435_456L) {
-                            if (benchmark != null) benchmark.panelFrameInvalid(true);
-                            throw new IOException("dirty frame too large");
+                        readDirtyFrame(in, a, b, y0, dirtyH);
+                    } else if (magic == CURSOR_IMAGE && a > 0 && b > 0 && a <= 1024 && b <= 1024) {
+                        int size = a * b * 4;
+                        if (cursorPixels == null || cursorPixels.capacity() != size) {
+                            cursorPixels = ByteBuffer.allocate(size);
                         }
-                        int size = (int) byteSize;
-                        if (pixels == null || pixels.capacity() < size) pixels = ByteBuffer.allocate(size);
-                        in.readFully(pixels.array(), 0, size);
-                        if (benchmark != null) {
-                            benchmark.input.frameReceived(this, B1Session.nowUs(), true);
-                            benchmark.panelFrameReceived(true);
-                        }
-                        pixels.clear();
-                        pixels.limit(size);
-                        listener.onDirtyFrame(a, b, y0, dirtyH, pixels);
+                        in.readFully(cursorPixels.array(), 0, size);
+                        cursorPixels.rewind();
+                        listener.onCursorImage(a, b, cursorPixels);
+                    } else if (magic == CURSOR_POS) {
+                        int x = (short) (a & 0xFFFF);
+                        int y = (short) ((a >>> 16) & 0xFFFF);
+                        int w = b & 0xFFFF;
+                        int hPx = (b >>> 16) & 0xFFFF;
+                        int panelW = c & 0xFFFF;
+                        int panelH = (c >>> 16) & 0x7FFF;
+                        boolean visible = (c & 0x80000000) != 0;
+                        listener.onCursorPos(x, y, w, hPx, panelW, panelH, visible);
                     } else {
                         if (benchmark != null && (magic == FRAME || magic == DIRTY_FRAME))
                             benchmark.panelFrameInvalid(magic == DIRTY_FRAME);
@@ -379,6 +455,7 @@ final class PanelLink {
             } catch (IOException e) {
                 // Not running yet, or gone: try again.
             } finally {
+                releaseFrameBuffer();
                 sensors.off();
                 synchronized (this) {
                     synchronized (queueLock) {
@@ -421,7 +498,7 @@ final class PanelLink {
         byte[] batch = new byte[4096];
         while (true) {
             int len;
-            Socket s;
+            HostSocket s;
             synchronized (queueLock) {
                 while (running && (socket == null || outbox.isEmpty())) {
                     try {

@@ -110,7 +110,7 @@ bool knows(const iosurface::Props& p) {
   if (f.kind == Kind::kNone || !p.width || !p.height || p.width > 16384 || p.height > 16384) return false;
   if (f.kind == Kind::kRgb32)
     return p.plane_count == 0 && p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
-           rows_fit(0, p.bytes_per_row, p.height, p.width * 4, p.alloc_size);
+           rows_fit(p.offset, p.bytes_per_row, p.height, p.width * 4, p.alloc_size);
   // Two planes, linear: luma of one component, chroma of two at half the width and height.
   const uint64_t unit = f.kind == Kind::kYuv10 ? 2 : 1;
   if (p.plane_count != 2) return false;
@@ -139,7 +139,7 @@ Image image_of(const iosurface::Props& p, const uint8_t* base) {
       m.pl[i] = {b + p.planes[i].offset, p.planes[i].bytes_per_row, i ? (m.w + 1) / 2 : m.w, i ? (m.h + 1) / 2 : m.h,
                  p.planes[i].bytes_per_element};
   } else {
-    m.pl[0] = {b, p.bytes_per_row, m.w, m.h, 4};
+    m.pl[0] = {b + p.offset, p.bytes_per_row, m.w, m.h, 4};  // IOSurfaceOffset: its pixel (0, 0)
   }
   return m;
 }
@@ -562,12 +562,12 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
   // in the source rectangle. Affine, so three points give it.
   auto src_at = [&](double X, double Y, double* sx, double* sy) {
     double u = (X - to.x) / to.w, v = (Y - to.y) / to.h;
-    if (transform & kMirrorX) u = 1 - u;
-    if (transform & kMirrorY) v = 1 - v;
-    if (transform & kTurn) {  // a quarter turn clockwise took (a, b) to (1 - b, a)
+    if (transform & kTurn) {  // a quarter turn clockwise took (a, b) to (1 - b, a); it came last
       const double a = v, b = 1 - u;
       u = a, v = b;
     }
+    if (transform & kMirrorX) u = 1 - u;
+    if (transform & kMirrorY) v = 1 - v;
     *sx = from.x + u * from.w, *sy = from.y + v * from.h;
   };
   double ox, oy, ax, ay, bx, by;

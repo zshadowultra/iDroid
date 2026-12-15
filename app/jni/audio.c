@@ -1,24 +1,22 @@
 // Low-latency native AAudio output sink for iDroid CoreAudio offload (IPC Crossover Rule).
 //
-// Connects to ikernel's loopback audio socket (127.0.0.1:PORT, 'IDAU' header + 16-bit PCM),
+// Connects to ikernel's audio Unix socket (--audio-socket path, 'IDAU' header + 16-bit PCM),
 // buffers samples into a lock-free SPSC ring buffer, and serves AAudio's real-time callback
 // with strictly zero locks, zero syscalls, and zero heap allocations on the audio thread.
 //
 // Dynamically loads libaaudio.so via dlopen/dlsym so Android builds without AAudio or older
 // runtimes degrade cleanly to Java AudioTrack in AudioLink.java.
 #include <android/log.h>
-#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <jni.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define AUDIO_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroidAudio", __VA_ARGS__)
@@ -97,7 +95,7 @@ struct AudioEngine {
   _Atomic uint32_t read_pos;
   _Atomic int running;
   _Atomic int active;
-  int port;
+  char socket_path[sizeof(((struct sockaddr_un*)0)->sun_path)];
   int sock_fd;
   int32_t channels;
   pthread_t thread;
@@ -197,20 +195,23 @@ static void* audio_rx_main(void* arg) {
   struct AudioEngine* e = (struct AudioEngine*)arg;
   uint8_t chunk[4096];
   while (atomic_load_explicit(&e->running, memory_order_acquire)) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) { usleep(250000); continue; }
-    struct sockaddr_in sa;
+    struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)e->port);
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sun_family = AF_UNIX;
+    size_t path_len = strlen(e->socket_path);
+    if (path_len == 0 || path_len >= sizeof sa.sun_path) {
+      close(fd);
+      usleep(250000);
+      continue;
+    }
+    memcpy(sa.sun_path, e->socket_path, path_len + 1);
     if (connect(fd, (struct sockaddr*)&sa, sizeof sa) != 0) {
       close(fd);
       usleep(250000);
       continue;
     }
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     e->sock_fd = fd;
 
     uint32_t hdr[4];
@@ -253,19 +254,29 @@ static void* audio_rx_main(void* arg) {
   return NULL;
 }
 
-JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_AudioLink_nativeStart(JNIEnv* env, jclass cls, jint port) {
-  (void)env;
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_AudioLink_nativeStart(JNIEnv* env, jclass cls, jstring socket_path) {
   (void)cls;
+  if (!socket_path) return JNI_FALSE;
+  const char* path = (*env)->GetStringUTFChars(env, socket_path, NULL);
+  if (!path) return JNI_FALSE;
+  size_t path_len = strlen(path);
+  if (path_len == 0 || path_len >= sizeof g_audio.socket_path) {
+    (*env)->ReleaseStringUTFChars(env, socket_path, path);
+    return JNI_FALSE;
+  }
   pthread_mutex_lock(&g_audio_ctl);
   if (!resolve_aaudio()) {
     pthread_mutex_unlock(&g_audio_ctl);
+    (*env)->ReleaseStringUTFChars(env, socket_path, path);
     return JNI_FALSE;
   }
   if (atomic_load_explicit(&g_audio.running, memory_order_acquire)) {
     pthread_mutex_unlock(&g_audio_ctl);
+    (*env)->ReleaseStringUTFChars(env, socket_path, path);
     return JNI_TRUE;
   }
-  g_audio.port = port;
+  memcpy(g_audio.socket_path, path, path_len + 1);
+  (*env)->ReleaseStringUTFChars(env, socket_path, path);
   g_audio.sock_fd = -1;
   g_audio.channels = 2;
   atomic_store_explicit(&g_audio.running, 1, memory_order_release);

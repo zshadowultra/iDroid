@@ -64,7 +64,7 @@ final class GuestClipboard {
         items.add(a.getString(R.string.share_install));
         boolean clip = hasHelper(a);
         if (clip) items.add(a.getString(R.string.clip_install));
-        new AlertDialog.Builder(a, R.style.Idroid_Dialog).setTitle(R.string.clip_title)
+        Dialogs.builder(a).setTitle(R.string.clip_title)
                 .setItems(items.toArray(new String[0]), (dialog, i) -> {
                     switch (i) {
                         case 0: copy(a, Destination.IOS); break;
@@ -85,7 +85,7 @@ final class GuestClipboard {
     }
 
     private static void previewMessage(Activity a, String body) {
-        new AlertDialog.Builder(a).setTitle(R.string.clip_message_preview).setMessage(body)
+        Dialogs.builder(a).setTitle(R.string.clip_message_preview).setMessage(body)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.clip_message_open, (dialog, which) -> {
                     try {

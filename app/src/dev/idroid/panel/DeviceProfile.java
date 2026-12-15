@@ -473,8 +473,15 @@ final class DeviceProfile {
             android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
             saving = power != null && power.isPowerSaveMode();
         }
+        android.hardware.display.DisplayManager dm =
+                c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display d = dm == null ? null
+                : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        android.view.Display.Mode mode = d == null ? null : d.getMode();
+        int w = mode == null ? 0 : mode.getPhysicalWidth();
+        int h = mode == null ? 0 : mode.getPhysicalHeight();
         return PhoneDisplay.resolve(prefs.getInt(PhoneDisplay.WIDTH, 390), stored,
-                prefer2x(cfg, probeHardware(c)), saving);
+                prefer2x(cfg, probeHardware(c)), saving, Math.min(w, h), Math.max(w, h));
     }
 
     /** Persisted preferences Auto preserves over its hardware defaults (plan 3.3). */

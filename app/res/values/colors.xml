@@ -30,4 +30,7 @@
     <color name="liquid_pill_bottom">#EA191C24</color>
     <color name="liquid_rim_top">#44FFFFFF</color>
     <color name="liquid_rim_bottom">#14FFFFFF</color>
+    <!-- Dialog text and filled input fields. -->
+    <color name="dialog_message">#FFD1D1D6</color>
+    <color name="dialog_input_fill">#FF2C2C2E</color>
 </resources>
