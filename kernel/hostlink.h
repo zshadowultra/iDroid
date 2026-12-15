@@ -14,7 +14,8 @@
 //   a dirty-strip frame (when client opted in via 'IDDR'): u32 'IDFD', u32 width, u32 height,
 //     u32 (dirty_height << 16) | y0, then width * dirty_height * 4 bytes of RGBA for rows
 //     [y0, y0 + dirty_height);
-//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 0 (off: the screen is dark
+//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 slider + 1
+//     (0: unavailable, otherwise 1..65537. Off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
@@ -176,6 +177,7 @@ struct TorchSession {
 
 // The panel is switched on or off (it starts on).
 void power(bool on);
+void brightness(uint32_t slider);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);
