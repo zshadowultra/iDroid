@@ -528,40 +528,6 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 25:  // TASK_WAIT_STATE_INFO (osfmk/mach/task_info.h: 2 u64 + 4 u32 = 8 words)
       return cap < 8 ? 0 : 8;
-    case 1: case 21: case 26: {  // TASK_ABSOLUTETIME_INFO, TASK_POWER_INFO[_V2]
-      int hp = proc::host_pid_of(ipc::pid_of_task(task));
-      if (hp <= 0) return 0;
-      uint8_t counters[96] = {};
-      trap::task_counters(hp, counters, false);
-      uint32_t count = flavor == 1 ? 8 : flavor == 21 ? 12 : 26;
-      if (count > cap) count = cap;
-      memcpy(out, counters + 16, count < 4 ? count * 4 : 16);
-      if (flavor == 1 && count >= 8)
-        memcpy(out + 4, counters + 16, 16);  // threads_user, threads_system
-      if (flavor == 26 && count >= 22) {
-        uint64_t u = 0, s = 0;
-        memcpy(&u, counters + 16, 8);
-        memcpy(&s, counters + 24, 8);
-        uint64_t energy = (u + s) * 40;  // nanojoules estimate
-        memcpy(out + 20, &energy, 8);    // task_energy (arm64 offset 80)
-      }
-      return count;
-    }
-    case 23: {  // TASK_VM_INFO_PURGEABLE (task_vm_info_data_t rev1, 38 words)
-      proc::Memory m{};
-      if (!proc::memory(proc::host_pid_of(ipc::pid_of_task(task)), m)) return 0;
-      uint64_t v[19] = {};
-      v[0] = m.size;
-      v[1] = 16384ull << 32;  // region_count, page_size
-      v[2] = m.resident;
-      v[3] = m.peak;
-      v[6] = m.anon;
-      v[8] = m.file;
-      v[18] = m.footprint();  // phys_footprint at byte 144
-      if (cap > 38) cap = 38;
-      memcpy(out, v, cap * 4);
-      return cap;
-    }
     case 20: {  // MACH_TASK_BASIC_INFO (12 integer_t = 48 bytes)
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
