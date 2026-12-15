@@ -9,6 +9,10 @@ set -e
 cd "$(dirname "$0")/.."
 # The shell tools test needs no cross build: it runs here, on the host.
 sh tests/host/triagelogtest.sh
+# So do the fwprep Go tests, where this machine has Go (not the device).
+if command -v go >/dev/null 2>&1; then
+  (cd tools/fwprep && go test ./...)
+fi
 
 # Keep these lists one test per line so concurrent PRs adding host tests do not
 # collide on a single line. PREBUILT_TESTS is sorted; HOST_TESTS preserves the

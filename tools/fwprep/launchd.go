@@ -517,7 +517,23 @@ func pruneLaunchdCache(root string, profile ...bool) error {
 			return fmt.Errorf("read launchd.plist.orig: %w", err)
 		}
 		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+			// The preserved copy can be the zero-filled one a crash left (#1200) while
+			// the cache is whole: prune the cache then, and make .orig whole again so
+			// the next run reads it. A boot without a usable launchd.plist cannot
+			// start (#1002).
+			if cacheErr != nil {
+				return fmt.Errorf("unmarshal launchd.plist.orig: %w", err)
+			}
+			doc = nil
+			if raw, err = os.ReadFile(cachePath); err != nil {
+				return fmt.Errorf("read launchd.plist: %w", err)
+			}
+			if _, err := plist.Unmarshal(raw, &doc); err != nil {
+				return fmt.Errorf("unmarshal launchd.plist: %w", err)
+			}
+			if err := writeFileAtomic(origPath, raw); err != nil {
+				return fmt.Errorf("backup launchd.plist: %w", err)
+			}
 		}
 	} else if os.IsNotExist(origErr) {
 		if cacheErr != nil {
