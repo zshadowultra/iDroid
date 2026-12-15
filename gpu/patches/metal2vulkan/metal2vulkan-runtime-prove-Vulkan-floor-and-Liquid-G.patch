@@ -228,7 +228,7 @@ index a3184db0e140b27399d56fc879dce52cd75fff24..27513bdf52489e0903e2026c92b3232d
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 70300c670c2fa1e7e6fec7e72261edcc7c249143..d8b30e787a6bff8853bb0263cdbe14aafc0a0c4e 100644
+index a9b4455b0bb4fdd1ebe339eb46535911a8daea9c..e41d221ba872c49a43f56d56b4e43de1b9731d08 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -953,6 +953,9 @@ pub struct RenderCommandEncoder {
@@ -321,7 +321,7 @@ index 70300c670c2fa1e7e6fec7e72261edcc7c249143..d8b30e787a6bff8853bb0263cdbe14aa
          }
          if self.base.as_ref().is_some_and(|set| set.is(state)) {
              return Ok(());
-@@ -6090,6 +6121,7 @@ impl RenderCommandEncoder {
+@@ -6094,6 +6125,7 @@ impl RenderCommandEncoder {
              let count = self.viewport_count;
              if dirty & VIEWPORT != 0 {
                  let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
@@ -329,7 +329,7 @@ index 70300c670c2fa1e7e6fec7e72261edcc7c249143..d8b30e787a6bff8853bb0263cdbe14aa
                  for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
                      *at = vk_viewport(viewport);
                      // The render pass has already begun. Scale the full-target raster area
-@@ -6103,6 +6135,7 @@ impl RenderCommandEncoder {
+@@ -6107,6 +6139,7 @@ impl RenderCommandEncoder {
                              at.width = width as f32;
                              at.height = -(height as f32);
                              at.y = height as f32;
@@ -337,7 +337,7 @@ index 70300c670c2fa1e7e6fec7e72261edcc7c249143..d8b30e787a6bff8853bb0263cdbe14aa
                          }
                      }
                      // The depth range twin's vertex function folds the range into its position.
-@@ -6111,6 +6144,9 @@ impl RenderCommandEncoder {
+@@ -6115,6 +6148,9 @@ impl RenderCommandEncoder {
                      }
                  }
                  device.cmd_set_viewport_with_count(command, &viewports[..count]);

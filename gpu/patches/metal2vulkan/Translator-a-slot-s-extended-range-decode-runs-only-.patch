@@ -16,7 +16,7 @@ are unchanged.
 The pixel-coordinate scaling this patch also gated before the series
 moved is left to upstream's own rework of that path.
 
-SEMANTICS_VERSION 2469 -> 2470: module words change.
+SEMANTICS_VERSION 2477 -> 2478: module words change.
 
 Upstream-Status: Pending
 Signed-off-by: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
@@ -28,15 +28,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 154 insertions(+), 27 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0ae222b522a99749fb37abd945470c7daca1e69e..2be8a45567a5e1412612382b55e3b5dfc2c287e2 100644
+index 68fdad10e3ddd922b8e62fe6010cdb214bedb170..9214f6035f8befc953af92bc88f5bfe8af3da26a 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2469;
-+pub const SEMANTICS_VERSION: u32 = 2470;
+-pub const SEMANTICS_VERSION: u32 = 2477;
++pub const SEMANTICS_VERSION: u32 = 2478;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

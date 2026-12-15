@@ -459,7 +459,7 @@ index 867f0595540cbb48f5f252e96bd3a30281dc7cfc..a3184db0e140b27399d56fc879dce52c
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..cf8bc9e3b04c56b9deb11deca6479acc2ec51283 100644
+index a58e5d94e6ee9ecbf956c759d3cfddf10dea19f4..20c570e48391bfb4f6bd13d5f7fe23b74134cb49 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -3396,7 +3396,7 @@ impl RenderCompiled {
