@@ -90,7 +90,7 @@ public final class SettingsActivity extends Activity {
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
     private static final int REQUEST_LAN = 37;
-    private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
+    private static final String LAN = "android.permission.ACCESS_LOCAL_NETWORK"; // API 37 symbol, literal for older compile jars
     private TextView lanDetail;
     private DisplayManager displayManager;
     private android.content.SharedPreferences panelPrefs;
