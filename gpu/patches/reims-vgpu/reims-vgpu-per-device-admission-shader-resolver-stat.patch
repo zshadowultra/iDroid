@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agent <agent@example.com>
+Date: Mon, 14 Dec 2026 20:49:07 +0000
+Subject: [PATCH] reims-vgpu: per-device admission, shader-resolver state and
+ glass hook evidence
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+open() logs every listed physical device with its identity, effective API and floor verdict, then the chosen candidate; the shader-diag line states the effective replacement environment and that the resolver is not wired (calls and hits provably zero); rvg_set_liquid_glass_scale logs on change. No selection or rendering change.
+
+Signed-off-by: agent <agent@example.com>
+---
+ .../src/rt_platform/device.rs                 | 72 +++++++++++++++++--
+ 1 file changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 63232da79f5990ac1424d26e16b4a4f73c417c4c..a6e61ca5ee9bc0f4cdf29aab24018d41f0002a64 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2539,6 +2539,15 @@ impl Unopened {
+ // SAFETY: this is the sole definition of the host's C ABI symbol.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn rvg_set_liquid_glass_scale(permille: u32) {
++    // Diagnostics: prove the hook is reached and what scale it carried,
++    // logging only on change so pressure updates cannot flood the log.
++    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
++    if LAST.swap(permille, std::sync::atomic::Ordering::Relaxed) != permille {
++        use std::io::Write as _;
++        let mut err = std::io::stderr().lock();
++        let _ = writeln!(err, "reims-vgpu: glass-diag hook=present scale_permille={permille}");
++        let _ = err.flush();
++    }
+     rt::set_liquid_glass_scale(permille);
+ }
+ 
+@@ -2560,17 +2569,66 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     let (_, raw) = instance.raw();
+     let mut below = Vec::new();
+     let mut candidates = Vec::new();
+-    for physical in listed {
++    for (index, physical) in listed.into_iter().enumerate() {
+         // SAFETY: the instance listed the device and is alive.
+         let properties = unsafe { raw.get_physical_device_properties(physical.raw()) };
+         let name = (properties.device_name_as_c_str())
+             .map(|name| name.to_string_lossy().into_owned())
+             .unwrap_or_default();
+-        match physical.check() {
+-            Ok(floor) => candidates.push((physical, floor)),
+-            Err(why) => below.push(format!("{name}: {why}")),
++        // Diagnostics (Phase 2 Package 3): every listed device's raw identity
++        // and floor verdict, flushed, so a refusal names its device and reason
++        // instead of collapsing into a single below-floor summary. These are
++        // the properties as this loader presents them (post-adapter where the
++        // shim adapted); the shim logs the raw API beside them.
++        let verdict = match physical.check() {
++            Ok(floor) => {
++                candidates.push((physical, floor));
++                "candidate".to_owned()
++            }
++            Err(why) => {
++                let line = format!("{name}: {why}");
++                below.push(line);
++                format!("refused reason={why}")
++            }
++        };
++        {
++            use std::io::Write as _;
++            let mut err = std::io::stderr().lock();
++            let _ = writeln!(
++                err,
++                "reims-vgpu: admission index={index} name='{name}' vendor=0x{:04x} \
++                 device=0x{:04x} driver_ver=0x{:08x} effective_api={}.{}.{} {verdict}",
++                properties.vendor_id,
++                properties.device_id,
++                properties.driver_version,
++                vk::api_version_major(properties.api_version),
++                vk::api_version_minor(properties.api_version),
++                vk::api_version_patch(properties.api_version),
++            );
++            let _ = err.flush();
+         }
+     }
++    {
++        // The shader-replacement resolvers in this tree and in
++        // metal2vulkan-runtime are definitions with no caller, so replacement
++        // cannot have run: say so at the translator boundary, with the
++        // effective environment gpu-host settled, rather than leaving a zero
++        // hit count ambiguous between disabled, unwired and lookup-miss.
++        use std::io::Write as _;
++        let replace = std::env::var("IDROID_SHADER_REPLACE").unwrap_or_else(|_| "unset".into());
++        let dir = std::env::var("IDROID_SHADERS_DIR").unwrap_or_else(|_| "unset".into());
++        let dir_enabled = dir != "unset" && !dir.is_empty() && dir != "0";
++        let mut err = std::io::stderr().lock();
++        let _ = writeln!(
++            err,
++            "reims-vgpu: shader-diag shader_replace_requested={} shader_dir_enabled={} \
++             shader_resolver_state=not_wired shader_resolver_calls=0 shader_replace_hits=0 \
++             shader_replace_failures=0",
++            u8::from(replace != "0"),
++            u8::from(dir_enabled),
++        );
++        let _ = err.flush();
++    }
+     for line in &below {
+         log::info!(target: TARGET, "not a candidate for the rt platform's device: {line}");
+     }
+@@ -2636,6 +2694,12 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     {
+         use std::io::Write as _;
+         let mut err = std::io::stderr().lock();
++        let _ = writeln!(
++            err,
++            "reims-vgpu: admission chosen_candidate={at} candidates={} refused={}",
++            candidates.len(),
++            below.len()
++        );
+         let _ = writeln!(err, "reims-vgpu: opening rt::Device candidate {at}");
+         let _ = err.flush();
+     }

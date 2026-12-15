@@ -127,18 +127,15 @@ final class LogShare {
         } catch (IOException | RuntimeException e) {
             DiagnosticsStore.recordError(home, "persist_summary", String.valueOf(e.getMessage()));
         }
-        File dir = LogProvider.dir(c);
         try {
-            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
-            File[] old = dir.listFiles();
-            if (old != null) for (File f : old) if (f.getName().endsWith(".zip")) f.delete();  // an archive is shared once
-
-            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-            File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
-            writeArchive(zip, home, "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
-                    + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
-                    + "\n\n" + listing(home),
-                    performance, probe, LogShare::logcat);
+            // Upstream archive(): serialized, unique name, previous archive kept
+            // until the new one has closed (a recipient may still be opening it).
+            File zip = archive(LogProvider.dir(c), out -> writeContents(out, home,
+                    "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
+                            + "- Saved IPv4 default route: "
+                            + NetworkSummary.ipv4(new File(home, "network-v4"))
+                            + "\n\n" + listing(home),
+                    performance, probe, LogShare::logcat));
             DiagnosticsStore.clearError(home);
             return zip;
         } catch (IOException | RuntimeException e) {
@@ -155,18 +152,58 @@ final class LogShare {
     static void writeArchive(File zip, File home, String device, String report, B1Probe.Snapshot probe,
                              LogcatWriter logcat) throws IOException {
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
-            text(out, PARENT_ENTRY, probe.archiveText());
-            text(out, ENTRY, report);
-            for (String name : new String[] {DiagnosticsStore.LATEST, DiagnosticsStore.PREVIOUS,
-                    DiagnosticsStore.LAST_ERROR})
-                tail(out, DiagnosticsStore.DIR + "/" + name,
-                        new File(DiagnosticsStore.dir(home), name), DiagnosticsStore.MAX_SUMMARY_BYTES);
-            text(out, "device.txt", device);
-            for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
-            for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
-            logcat.write(out);
-            for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
+            writeContents(out, home, device, report, probe, logcat);
         }
+    }
+
+    private static void writeContents(ZipOutputStream out, File home, String device, String report,
+                                      B1Probe.Snapshot probe, LogcatWriter logcat) throws IOException {
+        text(out, PARENT_ENTRY, probe.archiveText());
+        text(out, ENTRY, report);
+        for (String name : new String[] {DiagnosticsStore.LATEST, DiagnosticsStore.PREVIOUS,
+                DiagnosticsStore.LAST_ERROR})
+            tail(out, DiagnosticsStore.DIR + "/" + name,
+                    new File(DiagnosticsStore.dir(home), name), DiagnosticsStore.MAX_SUMMARY_BYTES);
+        text(out, "device.txt", device);
+        for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
+        for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
+        logcat.write(out);
+        for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
+    }
+
+    interface Contents {
+        void write(ZipOutputStream out) throws IOException;
+    }
+
+    private static File lastArchive;  // break ties on filesystems with coarse modification times
+
+    // A recipient may still be opening the previous URI. Serialize collectors across
+    // activity recreations, never reuse a name and rotate only after a successful close.
+    static synchronized File archive(File dir, Contents contents) throws IOException {
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        File zip = File.createTempFile("idroid-logs-" + stamp + "-", ".zip", dir);
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            contents.write(out);
+        } catch (IOException | RuntimeException e) {
+            zip.delete();
+            throw e;
+        }
+        File previous = null;
+        File[] files = dir.listFiles();
+        if (files != null) for (File f : files) {
+            String name = f.getName();
+            if (f.equals(zip) || !name.startsWith("idroid-logs-") || !name.endsWith(".zip")) continue;
+            if (previous == null || f.equals(lastArchive)
+                    || (!previous.equals(lastArchive) && f.lastModified() > previous.lastModified())) {
+                if (previous != null) previous.delete();
+                previous = f;
+            } else {
+                f.delete();
+            }
+        }
+        lastArchive = zip;
+        return zip;
     }
 
     static void shareSummary(Activity a, String text) {

@@ -39,19 +39,30 @@ final class HomeReady {
     private final File dir;
     private final PanelView panel;
     private final GuestShare share;
+    private final Runnable onHomeReady;
     private FileObserver observer;
     private boolean idleTriggered;
     private volatile B1Session session;
+    private long lastNotifiedStamp = -1L;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
+        this(c, panel, share, null);
+    }
+
+    HomeReady(Context c, PanelView panel, GuestShare share, Runnable onHomeReady) {
         this.app = c.getApplicationContext();
         this.dir = dir(c);
         this.panel = panel;
         this.share = share;
+        this.onHomeReady = onHomeReady;
     }
 
     /** Tells the panel now, and when the file comes. */
     @SuppressWarnings("deprecation")  // FileObserver(File, int) is Android 10's
+    synchronized void start() {
+        start(null);
+    }
+
     synchronized void start(B1Session session) {
         stop();
         this.session = session;
@@ -79,12 +90,20 @@ final class HomeReady {
         File f = new File(dir, NAME);
         boolean ready = f.exists();
         if (ready && observedSession != null) observedSession.homeMarkerObserved();
-        panel.onReady(ready, ready ? f.lastModified() : 0L);
-        if (ready) share.start();
-        if (ready && !idleTriggered) {
-            idleTriggered = true;
-            ShaderBaker.scheduleIdleWarm(app);
-        } else if (!ready) {
+        long stamp = ready ? f.lastModified() : 0L;
+        panel.onReady(ready, stamp);
+        if (ready) {
+            share.start();
+            if (stamp != lastNotifiedStamp) {
+                lastNotifiedStamp = stamp;
+                if (onHomeReady != null) onHomeReady.run();
+            }
+            if (!idleTriggered) {
+                idleTriggered = true;
+                ShaderBaker.scheduleIdleWarm(app);
+            }
+        } else {
+            lastNotifiedStamp = -1L;
             idleTriggered = false;
         }
     }

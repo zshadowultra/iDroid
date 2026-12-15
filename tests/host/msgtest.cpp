@@ -20,6 +20,7 @@
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/memobj.h"
+#include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
@@ -337,6 +338,20 @@ int main() {
     check(ipc::pid_of_task(next) == -1, "current owner can retire task");
   }
 
+  {
+    // bsdthread_terminate ends the thread whose port its name stands for, and nothing else:
+    // a semaphore under that name (the thread's own name let go of and reused) lives on.
+    uint32_t sem = ipc::semaphore_create(0);
+    ipc::kobject_destroy(sem);
+    check(ipc::kobject_of(sem) == mig::Kobj::kSemaphore, "a semaphore outlives kobject_destroy");
+    check(ipc::semaphore_signal(sem, false) == 0, "the semaphore still signals");
+    check(ipc::semaphore_wait(sem, 0) == 0, "and its count is still there to take");
+    check(ipc::semaphore_destroy(sem) == 0, "its owner can still destroy it");
+    uint32_t thread = ipc::kobject_port(mig::Kobj::kThread, 0);
+    ipc::kobject_destroy(thread);
+    check(ipc::kobject_of(thread) == mig::Kobj::kNone, "a thread's port dies with it");
+  }
+
   // Handle-only kernel objects (kWorkInterval, kAuditSession) must drop their backing
   // port on last send-right release and on task teardown rather than leaking orphans.
   {
@@ -508,7 +523,7 @@ int main() {
                             &omore) == 0 &&
               omember == m2 && !omore,
           "receive_into reports final member and drained state");
-    ipc::clear_ready_hook(pset);
+    ipc::clear_ready_hook(pset, 0xfeedfaceULL);
   }
 
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend

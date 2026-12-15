@@ -6,6 +6,7 @@
 //   scripts/test-host.sh
 #include <pthread.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,16 @@ iosurface::Props bgra(uint64_t w, uint64_t h) {
   return p;
 }
 
+// A BGRA surface with extended pixels around it (as #1310 lays out a 640x360 one): its
+// pixel (0, 0) is IOSurfaceOffset into the allocation, 64 rows and 64 pixels in.
+iosurface::Props bordered() {
+  iosurface::Props p = bgra(640, 360);
+  p.bytes_per_row = 3072;
+  p.offset = 0x30100;
+  p.alloc_size = 0x16e040;
+  return p;
+}
+
 iosurface::Props yuv(uint64_t w, uint64_t h, uint32_t format) {
   const bool ten = format == kX420 || format == kXf20;
   iosurface::Props p{};
@@ -94,7 +105,7 @@ void fill_yuv(const iosurface::Props& p, std::vector<uint8_t>& m, uint32_t y, ui
 
 // The BGRA pixel at (x, y), as R, G, B, A.
 void rgba_at(const iosurface::Props& p, const std::vector<uint8_t>& m, uint64_t x, uint64_t y, int out[4]) {
-  const uint8_t* q = m.data() + y * p.bytes_per_row + x * 4;
+  const uint8_t* q = m.data() + p.offset + y * p.bytes_per_row + x * 4;
   out[0] = q[2], out[1] = q[1], out[2] = q[0], out[3] = q[3];
 }
 
@@ -143,6 +154,44 @@ int main() {
     p = bgra(64, 32);
     p.pixel_format = 0x4c303038;  // 'L008'
     expect(!scaler::knows(p), "refuses a format it does not convert");
+  }
+
+  // A surface whose visible pixels start at IOSurfaceOffset: a copy out of it reads them, not
+  // the border before them, and one into it writes them and leaves the border as it was.
+  {
+    const iosurface::Props e = bordered();
+    expect(scaler::knows(e), "knows BGRA with IOSurfaceOffset");
+    iosurface::Props past = e;
+    past.offset = past.alloc_size - past.bytes_per_row;
+    expect(!scaler::knows(past), "refuses BGRA whose rows run past the allocation from its offset");
+    const auto visible = [&e](size_t i) {
+      if (i < e.offset) return false;
+      const uint64_t at = i - e.offset;
+      return at / e.bytes_per_row < e.height && at % e.bytes_per_row < e.width * 4;
+    };
+    std::vector<uint8_t> em(e.alloc_size);
+    for (size_t i = 0; i < em.size(); i += 4) {
+      const bool v = visible(i);  // visible red, border green
+      em[i] = 0, em[i + 1] = v ? 0 : 255, em[i + 2] = v ? 255 : 0, em[i + 3] = 255;
+    }
+    const iosurface::Props a = bgra(640, 360);
+    std::vector<uint8_t> am(a.alloc_size);
+    scaler::copy(e, em.data(), {0, 0, 640, 360}, a, am.data(), {0, 0, 640, 360}, 0);
+    int px[4], corner[4];
+    rgba_at(a, am, 0, 0, corner);
+    rgba_at(a, am, 639, 359, px);
+    expect(near(corner, 255, 0, 0) && near(px, 255, 0, 0), "a copy out of it reads its visible pixels");
+    for (size_t i = 0; i < am.size(); i += 4) am[i] = 255, am[i + 1] = 0, am[i + 2] = 0, am[i + 3] = 255;  // blue
+    std::fill(em.begin(), em.end(), 0xab);
+    scaler::copy(a, am.data(), {0, 0, 640, 360}, e, em.data(), {0, 0, 640, 360}, 0);
+    bool border = true, shown = true;
+    for (size_t i = 0; i < em.size(); ++i)
+      if (!visible(i))
+        border = border && em[i] == 0xab;
+      else if (i % 4 == 0)
+        shown = shown && em[i] == 255 && em[i + 1] == 0 && em[i + 2] == 0;
+    expect(shown, "a copy into it writes all its visible pixels");
+    expect(border, "a copy into it leaves the border as it was");
   }
 
   // A plane that declares more than 4:2:0 gives it (a chroma plane twice as wide as its rows
@@ -228,6 +277,42 @@ int main() {
     expect(near(px, 255, 0, 0), "turned clockwise: the left comes to the top");
     rgba_at(t, tm, 2, 6, px);
     expect(near(px, 0, 0, 255), "turned clockwise: the right comes to the bottom");
+  }
+
+  // The turn with a mirror: the mirror first, then the turn (a back camera asks for 6), on a
+  // picture of four quarters: red, blue above green, white.
+  {
+    const iosurface::Props s = bgra(8, 4), t = bgra(4, 8);
+    std::vector<uint8_t> sm(s.alloc_size), tm(t.alloc_size);
+    for (uint64_t r = 0; r < 4; ++r)
+      for (uint64_t x = 0; x < 8; ++x) {
+        uint8_t* q = sm.data() + r * s.bytes_per_row + x * 4;
+        const bool right = x >= 4, bottom = r >= 2;
+        const int R = bottom == right ? 255 : 0, G = bottom ? 255 : 0, B = right ? 255 : 0;
+        q[0] = uint8_t(B), q[1] = uint8_t(G), q[2] = uint8_t(R), q[3] = 255;
+      }
+    // Each case: the colours at the top left, top right, bottom left and bottom right.
+    struct Case { uint32_t transform; int rgb[4][3]; const char* what; };
+    const Case cases[] = {
+        {scaler::kTurn, {{0, 255, 0}, {255, 0, 0}, {255, 255, 255}, {0, 0, 255}}, "turned"},
+        {scaler::kTurn | scaler::kMirrorY, {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}},
+         "mirrored top to bottom, then turned"},
+        {scaler::kTurn | scaler::kMirrorX, {{255, 255, 255}, {0, 0, 255}, {0, 255, 0}, {255, 0, 0}},
+         "mirrored left to right, then turned"},
+        {scaler::kTurn | scaler::kMirrorX | scaler::kMirrorY,
+         {{0, 0, 255}, {255, 255, 255}, {255, 0, 0}, {0, 255, 0}}, "turned three quarters"},
+    };
+    const uint64_t at[4][2] = {{0, 1}, {3, 1}, {0, 6}, {3, 6}};
+    for (const Case& c : cases) {
+      scaler::copy(s, sm.data(), {0, 0, 8, 4}, t, tm.data(), {0, 0, 4, 8}, c.transform);
+      bool ok = true;
+      int px[4];
+      for (int i = 0; i < 4; ++i) {
+        rgba_at(t, tm, at[i][0], at[i][1], px);
+        ok = ok && near(px, c.rgb[i][0], c.rgb[i][1], c.rgb[i][2]);
+      }
+      expect(ok, c.what);
+    }
   }
 
   // Over: a premultiplied picture half transparent over grey.

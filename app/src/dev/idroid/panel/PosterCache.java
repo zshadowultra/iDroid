@@ -30,7 +30,7 @@ final class PosterCache {
     // caches, never their settings, user images, or links out of the guest root.
     static void refresh(File root) throws IOException {
         for (String provider : new String[]{"com.apple.MercuryPoster", "com.apple.WallpaperKit.CollectionsPoster"})
-            setAside(new File(extensions(root), provider), "SnapshotCache.before-png", PosterCache::isTexture, true);
+            setAside(new File(extensions(root), provider), "SnapshotCache.before-png", true, PosterCache::isTexture);
     }
 
     // With a GPU for everything: v0.8 took each snapshot in the P3 gamut, which came out
@@ -38,7 +38,7 @@ final class PosterCache {
     // PosterBoard takes new ones as it needs them.
     static void refreshEmpty(File root) throws IOException {
         for (File provider : children(extensions(root)))
-            setAside(provider, "SnapshotCache.empty", PosterCache::isEmpty, false);
+            setAside(provider, "SnapshotCache.empty", false, PosterCache::isEmpty);
     }
 
     private static File extensions(File root) throws IOException {
@@ -46,16 +46,16 @@ final class PosterCache {
                 + "PRBPosterExtensionDataStore/61/Extensions");
     }
 
-    private static void setAside(File provider, String as, Check check, boolean repeat) throws IOException {
+    // As `as` and, where `again`, -2, -3 and so on: an older build can regenerate ATX after an
+    // upgrade. Preserve any earlier backup.
+    private static void setAside(File provider, String as, boolean again, Check check) throws IOException {
         for (String kind : GENERATED) {
             for (File item : children(new File(provider, kind))) {
                 for (File version : children(new File(item, "versions"))) {
                     File scratch = new File(version, "scratch");
                     File cache = new File(scratch, "SnapshotCache.cachedb");
                     Path saved = new File(scratch, as).toPath();
-                    if (!repeat && Files.exists(saved, LinkOption.NOFOLLOW_LINKS)) continue;
-                    if (!has(cache, check)) continue;
-                    // An older build can regenerate ATX after an upgrade. Keep every backup.
+                    if (!again && Files.exists(saved, LinkOption.NOFOLLOW_LINKS) || !has(cache, check)) continue;
                     for (int n = 2; Files.exists(saved, LinkOption.NOFOLLOW_LINKS); n++)
                         saved = new File(scratch, as + "-" + n).toPath();
                     Files.move(cache.toPath(), saved);
