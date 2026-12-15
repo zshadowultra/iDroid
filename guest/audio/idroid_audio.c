@@ -583,7 +583,6 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #if !IDROID_AUDIO_MAC
     case kObjMic:
     case kObjActuatorStream:
-    case kObjMic:
 #endif
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
@@ -593,6 +592,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioStreamPropertyIsActive: PUT(UInt32, 1);
         case kAudioStreamPropertyDirection: PUT(UInt32, input);
         case kAudioStreamPropertyTerminalType:
+#if IDROID_AUDIO_MAC
           PUT(UInt32, kAudioStreamTerminalTypeSpeaker);
 #else
           PUT(UInt32, input ? kAudioStreamTerminalTypeMicrophone :
