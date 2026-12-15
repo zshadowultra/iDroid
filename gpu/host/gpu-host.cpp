@@ -1267,11 +1267,9 @@ class Host {
       take_display_ring();
       bool completed = false;
       {
-<<<<<<< HEAD
         // Fast completion publication: scan completion rings first and wake each client via its
         // decoupled per-client lock/condvar BEFORE running expensive verbose command-buffer parsing.
         std::vector<std::shared_ptr<Client>> to_wake;
-        bool completed = false;
         {
           std::lock_guard<std::mutex> hold(lock_);
           to_wake.reserve(clients_.size());
@@ -1293,24 +1291,8 @@ class Host {
               // Publish monotonically with release ordering so guest sees all ring writes before wake.
               c->wakes_atomic.store(c->wakes, std::memory_order_release);
               to_wake.push_back(c);
-=======
-        std::lock_guard<std::mutex> hold(lock_);
-        for (auto& [id, c] : clients_) {
-          bool client_woke = false;
-          for (Queue& q : c->queues) {
-            volatile uint8_t* complete = region_ + q.create.complete_offset;
-            uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
-            if (producer == q.last_producer) continue;
-            completed |= note_completed(*c, q, complete, producer);
-            q.last_producer = producer;
-            if (producer != load64(complete + kConsumer)) {
-              c->wakes++;
-              client_woke = true;
->>>>>>> 896d1e3ffd00fb1724f36110fefb13443b852839
             }
           }
-          if (completed) queues_changed_.notify_all();
         }
         // Wake each client strictly outside Host::lock_ to eliminate lock convoys.
         for (const std::shared_ptr<Client>& c : to_wake) {
@@ -1319,15 +1301,16 @@ class Host {
           }
           c->wake_cv.notify_all();
         }
-        // Trace-only command buffer inspection runs AFTER completions are published and woken.
-        if (g_trace) {
+        if (completed) queues_changed_.notify_all();
+        // Verbose/trace command buffer inspection runs AFTER completions are published and
+        // woken, so it cannot delay the wake; --trace implies g_verbose.
+        if (g_verbose) {
           std::lock_guard<std::mutex> hold(lock_);
           for (auto& [id, c] : clients_) {
             for (Queue& q : c->queues) note_posted(*c, q);
           }
         }
       }
-      if (completed) queues_changed_.notify_all();
     }
   }
 
@@ -3601,17 +3584,11 @@ class Host {
   // source it read. A late notice belongs to that present even if the surface ID is reused.
   //
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
-<<<<<<< HEAD
-  // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
-  // took from there to the window's picture to the frame hint (frame_hint.hpp).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, bool sample) {
-=======
   // `period_ns` the panel's refresh period: a present reports to the frame hint (frame_hint.hpp)
   // how long its frame took from there to the window's picture when it drew, or how long the
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
   // swap-to-picture statistics).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
->>>>>>> 896d1e3ffd00fb1724f36110fefb13443b852839
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, bool sample) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -3662,7 +3639,6 @@ class Host {
     const int64_t gpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(p_gpu_end - p_cpu_end).count();
     const int64_t target_ns = display_out_->vsync_period_ns() > 0 ? display_out_->vsync_period_ns() : 16666666ll;
     hold.unlock();
-<<<<<<< HEAD
     // Report ADPF work durations strictly outside present_lock_ to avoid lock contention with JNI/Binder.
     if (g_frame_hint) {
       g_gpu_adpf.register_current_thread();
@@ -3676,19 +3652,6 @@ class Host {
       b1p::display_frame_span(Stage::gpu_control_post, post_begin, post_end);
       b1p::display_frame_span(Stage::gpu_copy_ack, post_end, ack_end);
     }
-    if (drawn && since_ns && period_ns && g_frame_hint) {
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
-      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*) that appear
-      // after QueueCreate or within apply_placement()'s 500 ms cooldown.
-      static std::atomic<uint64_t> last_placement_ns{0};
-      uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
-      if (now - prev >= 2000000000ull &&
-          last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed))
-        perf_.apply_placement();
-=======
     if (since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -3696,7 +3659,13 @@ class Host {
       if (now > since_ns)
         frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
                            drawn);
->>>>>>> 896d1e3ffd00fb1724f36110fefb13443b852839
+      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*) that appear
+      // after QueueCreate or within apply_placement()'s 500 ms cooldown.
+      static std::atomic<uint64_t> last_placement_ns{0};
+      uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
+      if (now - prev >= 2000000000ull &&
+          last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+        perf_.apply_placement();
     }
     return kIOReturnSuccess;
   }
