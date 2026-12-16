@@ -80,7 +80,12 @@ The same processors skip the PAC key-control prctl, so Linux 5.4 is enough for t
 
 ## GPU
 
-Android 10 uses CPU rendering. The GPU host and its Vulkan library need Android 11 or
+A device whose GPU cannot draw for iOS is not supported: the setup guide stops at its GPU
+step. CPU rendering can be chosen there. It is slow: animations and scrolling stutter, and
+some screens and apps do not draw correctly. That is expected, and reports of it are not
+looked into. Earlier versions drew on the CPU there without asking.
+
+Android 10 is among those devices: the GPU host and its Vulkan library need Android 11 or
 later, independent of the Linux kernel version.
 
 | GPU | State |

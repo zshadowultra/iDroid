@@ -15,6 +15,7 @@
 #   HOST_ENV    variables for gpu-host (REIMS_VGPU_LOG=…)     IKERNEL_ENV  for ikernel
 #   REFRESH     the panel's refresh rate (the screen's fastest)
 #   DISPLAY_LINK=0  frames over the panel link alone
+#   GPU_CPU=1       mirror the app's GPU_CPU mode (RenderBox/blur/backdrop compute off)
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 : "${ANDROID_SERIAL:?the device to boot on}"
@@ -52,15 +53,25 @@ adb shell "sh $M/kill-fast.sh; host() { grep -q gpu-host /proc/\$1/cmdline 2>/de
 # over such bytes (newTextureWithBytesNoCopy:length:descriptor:deallocator:), this one cannot.
 # And no GPU for cameracaptured: it compiles some 470 video pipelines as it starts, and a few of
 # them end Adreno's shader compiler (a null pointer in libllvm-qgl), in the host's process.
-# And SwiftUI's RenderBox on the CPU: its shaders read the attachment they draw into (framebuffer
+# And, in GPU_CPU mode only, SwiftUI's RenderBox on the CPU: its shaders read the attachment they draw into (framebuffer
 # fetch), refused the same way, and what it then draws is black (widgets, rounded corners).
-# And Core Animation's blurs and backdrops as render passes, not as compute kernels: the
+# And, in GPU_CPU mode only, Core Animation's blurs and backdrops as render passes, not as compute kernels: the
 # kernels keep their tile in an imageblock, which Vulkan has none of, so metal2vulkan gives each
 # 32 by 32 threadgroup memory and barriers for it, and on Adreno one such pass over the screen
 # takes 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame:
 # one frame in seven took over 16 ms, one in twenty with the render passes, the same picture;
 # disabling backdrop compute similarly avoids heavy compute dispatch bursts on mobile GPUs.
-GPU="--gpu $SOCKET --gpu-not cameracaptured --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env CA_DISABLE_DETACHED=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1"
+# Its variable blurs (under the Dock, App Library and Control Center) the same way: their copy
+# of the base mip and their downsample are kernels with 32 by 32 and 16 by 32 tiles in an
+# imageblock, and on a Mali-G715 (Pixel 9) one such pass took 9 to 16 ms. Paging the Home
+# Screen into App Library and opening Control Center gave the compositor 194 and 198 command
+# buffers over 16.7 ms in two runs, all but one of them with such a kernel; 33 and 31 with the
+# render passes, the same picture. Those two stay off unconditionally, as in Gpu.java.
+# RenderBox and Core Animation's blur/backdrop compute stay on with the GPU (Liquid Glass),
+# as in Gpu.java; GPU_CPU=1 mirrors the app's GPU_CPU mode, which alone turns them off, as
+# guest env. CA_DISABLE_DETACHED is the iOS guest env Gpu.java gives; this boot is iOS.
+GPU="--gpu $SOCKET --gpu-not cameracaptured --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env CA_DISABLE_DETACHED=1 --system-env CA_DISABLE_COMPUTE_COPY_BASE_MIP=1 --system-env CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1"
+if [ "${GPU_CPU:-0}" = 1 ]; then GPU="$GPU --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1"; fi
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.

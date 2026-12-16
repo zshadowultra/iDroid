@@ -259,6 +259,18 @@ static void adpf_register_self_tid_locked(int32_t tid) {  // g_lock held
   if (!g_adpf_mgr) return;
   if (!g_adpf_session) {
     g_adpf_session = fn_adpf_create_session(g_adpf_mgr, g_adpf_tids, g_adpf_tid_count, g_adpf_target_ns);
+    if (!g_adpf_session) {
+      // Upstream: a refused session (preferred rate -1) means the power HAL has no hint
+      // sessions at all. Log once; creation is retried on the next report.
+      static int refused_logged;
+      if (!refused_logged) {
+        refused_logged = 1;
+        int64_t (*rate)(APerformanceHintManager*) = (int64_t (*)(APerformanceHintManager*))
+            dlsym(RTLD_DEFAULT, "APerformanceHint_getPreferredUpdateRateNanos");
+        LOGI("display link: ADPF hint session refused (preferred rate %lld ns)",
+             rate ? (long long)rate(g_adpf_mgr) : 0LL);
+      }
+    }
   } else if (fn_adpf_set_threads) {
     fn_adpf_set_threads(g_adpf_session, g_adpf_tids, g_adpf_tid_count);
   }

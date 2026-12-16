@@ -24,6 +24,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "isa_compat.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -56,7 +57,7 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--affinity auto|off] [--low-ram] [--stat-cache 0|1] [--fast-launch 0|1] "
-          "[--patch-cache DIR] [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--patch-cache DIR] [--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -150,6 +151,7 @@ int main(int argc, char** argv) {
       probe_add(addr, hits, reg, off, off2);
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
@@ -298,6 +300,7 @@ int main(int argc, char** argv) {
   b1p::observe(b1p::shared_arena_init_begin, arena_begin);
   b1p::begin_stage(b1p::shared_arena_init);
   shm::init();
+  trap::init_status_lock();  // serialize file status flag updates across guest processes
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   const uint64_t arena_end = b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time;
   b1p::observe(b1p::shared_arena_init_end, arena_end);

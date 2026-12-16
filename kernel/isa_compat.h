@@ -10,6 +10,13 @@
 namespace idroid::isa_compat {
 
 void init();
+bool emulates_address_pac();
+// Software PACGA (a host without FEAT_PAuth): its key, and whether trapping sites are
+// rewritten to stubs (on unless --pacga-trap; kernel/pacga.h).
+bool emulates_generic_pac();
+const uint64_t* generic_key();
+void set_pacga_stubs(bool on);
+bool pacga_stubs();
 bool emulate(ucontext_t* uc);
 // Returns the equivalent plain ARM64 instruction if `insn` is safe to rewrite
 // unconditionally (e.g. CNTPCT_EL0 -> CNTVCT_EL0, or PAuth/RCpc instructions on a

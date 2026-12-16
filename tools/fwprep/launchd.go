@@ -16,14 +16,15 @@ import (
 // launchdMinimalServicesDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data` or `fwprep job`. The stamp is
-// per profile: switching profiles re-prunes from .orig. v22 adds upstream's
-// homed re-enable (#2364, upstream alone stamped it p1-2-v21) to the fork's
-// per-profile v21 union, so roots stamped by either side must re-prune.
+// per profile: switching profiles re-prunes from .orig. v23 adds upstream's
+// biomed/spotlight.IndexAgent re-enable (upstream alone stamped it p1-2-v22)
+// to the fork's per-profile v22 union (which added upstream's homed re-enable,
+// #2364), so roots stamped by either side must re-prune.
 const (
-	launchdPruneVersionStd       = "p1-2-v22-std\n"
-	launchdPruneVersionStdMin    = "p1-2-v22-std-min\n"
-	launchdPruneVersionLowRam    = "p1-2-v22-lowram\n"
-	launchdPruneVersionLowRamMin = "p1-2-v22-lowram-min\n"
+	launchdPruneVersionStd       = "p1-2-v23-std\n"
+	launchdPruneVersionStdMin    = "p1-2-v23-std-min\n"
+	launchdPruneVersionLowRam    = "p1-2-v23-lowram\n"
+	launchdPruneVersionLowRamMin = "p1-2-v23-lowram-min\n"
 )
 
 // launchdPruneVersion is the stamp a standard prune writes.
@@ -176,7 +177,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ap.adprivacyd",
 
 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
 	"com.apple.suggestd",
@@ -267,7 +267,6 @@ var launchdDisabledLabels = []string{
 	// Widgets / Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
 	"com.apple.corespotlightservice",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -367,7 +366,12 @@ var accountServiceLabels = []string{
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
 //	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
+//	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
+//	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
+//	Both start on demand only.
 var launchdReenabledLabels = append([]string{
+	"com.apple.biomed",
+	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -593,6 +597,8 @@ var watchOwnLabels = map[string]bool{
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
+	"com.apple.biomed",
+	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.healthlited",
 	"com.apple.locationd",
@@ -826,6 +832,9 @@ func jobCmd(args []string) error {
 		if err := refreshMacLoginHint(*root); err != nil {
 			return err
 		}
+		if err := refreshMacSetuidModes(*root); err != nil {
+			return err
+		}
 		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
@@ -868,5 +877,6 @@ func jobCmd(args []string) error {
 	}
 	// The app runs this before every boot.
 	clearSetAside(*root)
-	return nil
+	// Last: a failure here must not hold the other jobs back.
+	return quarantineBrokenPosters(*root)
 }
