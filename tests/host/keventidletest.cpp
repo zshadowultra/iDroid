@@ -19,11 +19,19 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
+#include <sys/stat.h>
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
 #include "../../kernel/trap.h"
+
+namespace idroid::path {
+const char* root() { return ""; }
+}  // namespace idroid::path
+namespace idroid::iokit {
+bool fd_is_disk(int, struct stat*, uint32_t*) { return false; }
+}  // namespace idroid::iokit
 
 namespace idroid {
 
@@ -76,6 +84,7 @@ static std::atomic<int> g_necp_ticks{0};
 bool necp_has_route_watch() { return g_necp_watch.load(std::memory_order_acquire); }
 void necp_route_event() {}
 void necp_route_tick() { g_necp_ticks.fetch_add(1, std::memory_order_acq_rel); }
+bool icmp_poll_err_is_readable(int) { return false; }
 }  // namespace trap
 
 }  // namespace idroid

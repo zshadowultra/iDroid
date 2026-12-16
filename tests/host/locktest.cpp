@@ -20,6 +20,7 @@
 
 #include "../../kernel/bsd_lock.h"
 #include "../../kernel/commpage.h"
+#include "../../kernel/darwin.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
@@ -66,7 +67,8 @@ struct DFlock {
   int16_t type, whence;
 };
 enum : int16_t { kRead = 1, kUnlock = 2, kWrite = 3 };
-enum : int { kGetlk = 7, kSetlk = 8, kOfdSetlk = 90, kOfdGetlk = 92 };
+enum : int { kGetlk = 7, kSetlk = 8, kSetlkwTimeout = 10,
+             kOfdSetlk = 90, kOfdGetlk = 92, kOfdSetlkwTimeout = 93 };
 
 static DFlock* g_lock_buf;  // a page in the guest's address range
 
@@ -76,6 +78,21 @@ static trap::Sys guest_lock(int fd, int cmd, DFlock& df) {
   trap::Sys r = trap::do_fcntl_lock(fd, cmd, reinterpret_cast<uint64_t>(g_lock_buf));
   memcpy(&df, g_lock_buf, sizeof df);
   return r;
+}
+
+// A different open description holds an OFD write lock throughout this wait.
+// Darwin's flocktimeout appends a timespec to the flock written by guest_lock.
+static void check_timeout(int fd, int cmd, int& failures) {
+  const timespec timeout{0, 750000};
+  memcpy(g_lock_buf + 1, &timeout, sizeof timeout);
+  DFlock df{120, 1, 0, kWrite, SEEK_SET};
+  const double start = now();
+  const auto r = guest_lock(fd, cmd, df);
+  const double elapsed = now() - start;
+  // Scheduling can lengthen a wait, but it must not expire early.
+  const bool ok = r.err == darwin::ETIMEDOUT_ && elapsed >= timeout.tv_nsec / 1e9;
+  printf("timed lock %d: %s (err %d, %.1f us)\n", cmd, ok ? "ok" : "FAILED", r.err, elapsed * 1e6);
+  if (!ok) failures++;
 }
 
 // What a query found: type, owner pid and range. A query that finds nothing reports
@@ -208,6 +225,8 @@ int main() {
       } else {
         check_query("F_OFD_GETLK: no process named for an OFD lock", name, ofd, kOfdGetlk,
                     DFlock{0, 0, 0, kRead, SEEK_SET}, {kWrite, -1, 0, 0}, failures);
+        check_timeout(fd, kSetlkwTimeout, failures);
+        check_timeout(fd, kOfdSetlkwTimeout, failures);
         guest_lock(ofd, kOfdSetlk, unlocked);
       }
       check_query("F_GETLK: no lock when nothing holds one", nullptr, fd, kGetlk,
@@ -301,6 +320,76 @@ int main() {
       printf("protected_daemon(%s): FAILED (expected false)\n", p ? p : "null");
       failures++;
     }
+  }
+  const char* account_daemons[] = {
+      "/System/Library/PrivateFrameworks/AuthKit.framework/akd",
+      "/usr/libexec/adid",
+      "/usr/libexec/appleaccountd",
+      "/usr/libexec/cdpd",
+      "/usr/libexec/appleidsetupd",
+  };
+  for (const char* p : account_daemons) {
+    if (!proc::is_account_daemon(p) || proc::is_protected_daemon(p)) {
+      printf("account_daemon(%s): FAILED (expected last-resort eligibility)\n", p);
+      failures++;
+    }
+  }
+  if (proc::is_account_daemon(nullptr) || proc::is_account_daemon("") ||
+      proc::is_account_daemon("/usr/libexec/akd-helper") ||
+      proc::is_account_daemon("/usr/libexec/securityd")) {
+    printf("account_daemon(non-account): FAILED (expected false)\n");
+    failures++;
+  }
+  // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
+  if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
+      !proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
+      !proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
+      !proc::is_early_shed_appex("/Applications/Clock.app/PlugIns/ClockComplication.appex/ClockComplication")) {
+    printf("is_early_shed_appex(widget/poster/wallpaper/complication): FAILED (expected true)\n");
+    failures++;
+  }
+  if (proc::is_early_shed_appex(nullptr) ||
+      proc::is_early_shed_appex("") ||
+      proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Share.appex/Share") ||
+      proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Folder.appex/Folder") ||
+      proc::is_early_shed_appex("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent") ||
+      proc::is_early_shed_appex("/Applications/MobileSafari.app/MobileSafari")) {
+    printf("is_early_shed_appex(interactive/webkit/app): FAILED (expected false)\n");
+    failures++;
+  }
+  // ZRAM-aware tier-0 .appex shedding policy:
+  if (proc::should_shed_tier0(0, 0, 0, 0, 100)) {
+    printf("should_shed_tier0(total_kb=0): FAILED (expected false)\n");
+    failures++;
+  }
+  if (!proc::should_shed_tier0(16000000, 1600000, 0, 0, 0)) {
+    printf("should_shed_tier0(pct=10%%): FAILED (expected true)\n");
+    failures++;
+  }
+  // Paired swap-threshold boundary test (independent of the >32 count trigger):
+  if (proc::should_shed_tier0(16000000, 3520000, 16000000, 12000001, 17)) {
+    printf("should_shed_tier0(swap_used=3999999 < 25%% + 17 appex at 22%% avail): FAILED (expected false)\n");
+    failures++;
+  }
+  if (!proc::should_shed_tier0(16000000, 3520000, 16000000, 12000000, 17)) {
+    printf("should_shed_tier0(swap_used=4000000 == 25%% + 17 appex at 22%% avail): FAILED (expected true)\n");
+    failures++;
+  }
+  if (proc::should_shed_tier0(15447572, 3423420, 16777212, 4600000, 16)) {
+    printf("should_shed_tier0(ZRAM 78%% but <=16 appex): FAILED (expected false)\n");
+    failures++;
+  }
+  if (!proc::should_shed_tier0(16000000, 3520000, 0, 0, 33)) {
+    printf("should_shed_tier0(no swap + 33 appex at 22%% avail): FAILED (expected true)\n");
+    failures++;
+  }
+  if (proc::should_shed_tier0(16000000, 3520000, 0, 0, 32)) {
+    printf("should_shed_tier0(no swap + 32 appex at 22%% avail): FAILED (expected false)\n");
+    failures++;
+  }
+  if (proc::should_shed_tier0(16000000, 5600000, 16000000, 8000000, 48)) {
+    printf("should_shed_tier0(35%% avail): FAILED (expected false)\n");
+    failures++;
   }
 
   // 7. shm::quiesce_others() drains active sibling shm::Lock holders (including nested

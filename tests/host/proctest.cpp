@@ -43,12 +43,8 @@ void logf(const char* fmt, ...) {
 struct ThreadHost;
 ThreadHost* current_thread() { return nullptr; }
 
-namespace darwin {
-int err(int linux_errno) { return linux_errno; }
-}
-
 namespace ipc {
-int task_create_for_spawn(int32_t, int) { return 0; }
+int task_create_for_spawn(int32_t, int, bool) { return 0; }
 void become_task(int) {}
 void task_destroy(int) {}
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
@@ -60,11 +56,23 @@ void after_fork(bool) {}
 }
 
 namespace hostlink {
+void wifi_before_fork() {}
+void wifi_after_fork(bool) {}
 void battery_before_fork() {}
 void battery_after_fork(bool) {}
 void volume_before_fork() {}
 void volume_after_fork(bool) {}
 }
+
+
+void probes_before_fork() {}
+void probes_after_fork() {}
+namespace wifi { void before_fork() {} void after_fork(bool) {} }
+namespace gpu { void before_fork() {} void after_fork(bool) {} }
+namespace iosurface { void before_fork() {} void after_fork(bool) {} void finish_fork_cleanup() {} }
+namespace vm { void before_fork() {} void after_fork() {} }
+namespace kevent { void watch_processes() {} }
+namespace trap { bool entitlement(const char*, const char*, char*, unsigned long) { return false; } }
 
 namespace threads {
 void reset_after_fork() {}

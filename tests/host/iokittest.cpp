@@ -38,6 +38,8 @@
 // so is path resolution (kernel/path.cpp), which finds the registry.
 namespace idroid {
 
+char g_exe_path[1024] = {};
+
 static int g_thread_spawns = 0;
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
   ++g_thread_spawns;
@@ -92,6 +94,9 @@ uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t, uint64_t) {}
+gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {
+  return gpulink::SwapResult::Separate;
+}
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t, bool) { return false; }
 }  // namespace gpu
 
@@ -197,6 +202,10 @@ int32_t method(uint32_t, const std::string&) { return 0; }
 bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
+
+namespace gpu {
+void note_accelerator_denied() {}
+}  // namespace gpu
 
 namespace ipc {
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
@@ -559,7 +568,30 @@ static void* use_services(void* arg) {
   return nullptr;
 }
 
+static void test_swap() {
+  using Result = gpulink::SwapResult;
+  auto check = [](bool ready, bool shown, bool copy, bool signaled, Result want, int calls) {
+    int order = 0;
+    auto got = gpulink::run_swap(
+        [&] { order = order * 10 + 1; return ready; },
+        [&](uint64_t* copied) {
+          order = order * 10 + 2;
+          *copied = copy;
+          return shown;
+        },
+        [&] { order = order * 10 + 3; return signaled; });
+    expect("swap result", static_cast<int32_t>(got), static_cast<int32_t>(want));
+    expect("swap call order", order, calls);
+  };
+  check(false, true, true, true, Result::WaitFailed, 1);
+  check(true, false, true, true, Result::Panel, 12);
+  check(true, true, false, true, Result::Held, 12);
+  check(true, true, true, false, Result::Copied, 123);
+  check(true, true, true, true, Result::Released, 123);
+}
+
 int main() {
+  test_swap();
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   char root[path::kMax];
@@ -789,6 +821,25 @@ int main() {
          (!fb_opened.ret && fb_opened.ports.size() == 1 &&
           ipc::kobject_of(fb_opened.ports[0], &fb_conn) != mig::Kobj::kNone) ? 0 : 1,
          0);
+
+  // An unaligned in-band result puts padding before the scalar count, not after it.
+  {
+    std::string req, want;
+    put32(req, 8);  // GetDisplaySize
+    put32(req, 0);  // input scalars
+    put32(req, 0);  // in-band input
+    put64(req, 0); put64(req, 0);  // OOL input
+    put32(req, 3); put32(req, 2);  // in-band and scalar output counts
+    put64(req, 0); put64(req, 0);  // OOL output
+    put32(want, 3);
+    put32(want, 0);  // three zero bytes and one byte of padding
+    put32(want, 2);
+    put64(want, identity::get().panel_width);
+    put64(want, identity::get().panel_height);
+    put64(want, 0);  // OOL output size
+    expect("GetDisplaySize", ask(2865, static_cast<uint32_t>(fb_conn), req, &payload, mig::Kobj::kIoConnect), 0);
+    expect("padded method reply with scalars", payload == want, 1);
+  }
 
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
     std::string inband(0x2d0, '\0');

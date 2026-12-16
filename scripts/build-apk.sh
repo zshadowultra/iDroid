@@ -19,11 +19,11 @@ O=build/apk
 # VERSION_CODE give them.
 if [ -z "$VERSION_NAME" ]; then
   VERSION_NAME="$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//')"
-  [ -n "$VERSION_NAME" ] || { VERSION_NAME=0.0-unknown; echo "build-apk.sh: no git tag: version $VERSION_NAME"; }
+  [ -n "$VERSION_NAME" ] || { VERSION_NAME=0.0-unknown; echo "build-apk.sh: warning: no git tag: version $VERSION_NAME"; }
 fi
 if [ -z "$VERSION_CODE" ]; then
   VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)"
-  [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
+  [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: warning: no git history: version code 1"; }
 fi
 # A tool's wrapper may be a batch file rather than a plain file: the Windows SDK ships
 # d8.bat and apksigner.bat, while aapt2 and zipalign ship as .exe, which the shell finds by
@@ -103,7 +103,7 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
     echo "build-apk.sh: no build/gpu/driver: no Vulkan adapter or bundled Mesa driver"
   fi
 else
-  echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
+  echo "build-apk.sh: no build/gpu: the app will draw on the CPU, where that is chosen"
 fi
 # Core surgical SPIR-V shader pack (built by scripts/build-shaders.py)
 if [ -d app/assets/gpu/shaders ]; then

@@ -381,7 +381,7 @@ index 0e79f868f96b0c236564e747437698cf03c7fbc7..23396312cb7a2f1fb9f9e6cc566d85ab
          return BlobReadResult::Damaged;
      }
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index a443b19df93d24e98ff7121f174d3e4b7da290b2..03519b47062c9fca7290f4bb22c623d354342125 100644
+index 45473f59fbef0733acda4aa76a0450d07edd84d5..3f97efffd94cd4bdff83622379f6dd7fc8a07e14 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1625,6 +1625,15 @@ impl Pass {

@@ -40,7 +40,7 @@ index cfd58810a61e48c88768afafede1f6b3f0123793..98164e847a82e2ad120adf7d1d8a00c1
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 243b2a44dfeba35e909caa4a251bdee8e622f17a..a443b19df93d24e98ff7121f174d3e4b7da290b2 100644
+index fa3e2437f468cb9686892660999558b603c6d713..45473f59fbef0733acda4aa76a0450d07edd84d5 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1704,7 +1704,7 @@ impl Pass {

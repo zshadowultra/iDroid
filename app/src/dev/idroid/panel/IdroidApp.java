@@ -3,9 +3,11 @@
 package dev.idroid.panel;
 
 import android.app.Application;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.res.Resources;
 import android.os.Build;
 import android.os.Process;
 import android.util.Log;
@@ -26,7 +28,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Process entry point that captures uncaught Java exceptions, persists a diagnostic report to
  * app-private storage, and opens {@link CrashReportActivity} in an isolated {@code :crash}
- * process so the user can copy or share the stack trace on device.
+ * process so the user can copy or share the stack trace on device. Also gives the
+ * application context the language chosen in Settings (AppLanguage), looked up on
+ * each getResources() call so a new choice applies without restarting the process.
  */
 public final class IdroidApp extends Application {
     static final String CRASH_FILE = "last-crash.txt";
@@ -150,5 +154,25 @@ public final class IdroidApp extends Application {
                 fos.flush();
             }
         } catch (IOException ignored) { }
+    }
+
+    private volatile String localizedTag = "";
+    private volatile Context localized;
+
+    @Override
+    public Resources getResources() {
+        String tag = AppLanguage.saved(this);
+        if (tag.isEmpty()) return super.getResources();
+        Context c = localized;
+        if (c == null || !tag.equals(localizedTag)) {
+            synchronized (this) {
+                if (localized == null || !tag.equals(localizedTag)) {
+                    localized = AppLanguage.wrap(getBaseContext(), tag);
+                    localizedTag = tag;
+                }
+                c = localized;
+            }
+        }
+        return c.getResources();
     }
 }

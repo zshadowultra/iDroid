@@ -28,38 +28,18 @@
 
 // The kernel services kevent.cpp uses that this test does not exercise.
 namespace idroid {
-uint32_t g_log_mask = 0;
-void logf(const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
-  va_end(ap);
-  fputc(10, stderr);
-}
-[[noreturn]] void fatal(const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
-  va_end(ap);
-  abort();
-}
 
-namespace commpage {
-// The kernel clock, in nanoseconds: kevent converts to ticks and back with the same
-// timebase, so a timer waits the period it was given.
-uint64_t absolute_time() {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000000000 + static_cast<uint64_t>(ts.tv_nsec);
-}
-}  // namespace commpage
 
 namespace ipc {
 void set_ready_hook(uint32_t, void (*)(uint64_t), uint64_t) {}
-void clear_ready_hook(uint32_t) {}
+void clear_ready_hook(uint32_t, uint64_t) {}
 bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*) { return 0; }
 }  // namespace ipc
+
+namespace path {
+const char* root() { return ""; }
+}  // namespace path
 
 namespace proc {
 int32_t self_pid() { return 1; }

@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 sh tests/host/triagelogtest.sh
 # So do the fwprep Go tests, where this machine has Go (not the device).
 if command -v go >/dev/null 2>&1; then
-  (cd tools/fwprep && go test ./...)
+  (cd tools/fwprep && ./with-apfs.sh test ./...)
 fi
 
 # Keep these lists one test per line so concurrent PRs adding host tests do not
@@ -22,6 +22,7 @@ PREBUILT_TESTS="
   credtest
   gpuperftest
   iokittest
+  keventservicetest
   locktest
   pathtest
   proctest
@@ -60,14 +61,17 @@ HOST_TESTS="
   codesigntest
   sysctltest
   framehinttest
+  gpulocktest
   peerwatchtest
   keventidletest
   keventtest
+  keventservicetest
   vulkanadapttest
   gpuperftest
   cputopotest
   iosurfacetest
   plainformtest
+  panelreadtest
   regiontest
   acmtest
   commpagetest
@@ -75,8 +79,11 @@ HOST_TESTS="
   shareabletest
   threadinfotest
   proctest
+  pacgatest
   shmtest
   inocachetest
+  procpathtest
+  fchmodexttest
 "
 
 have_prebuilt_tests() {
@@ -194,17 +201,17 @@ CPP
   link_test locktest       tests/host/locktest.cpp "$OBJ/b1p_shared.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
-  link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
-  link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test iotest         tests/host/iotest.cpp "$OBJ/bsd_io.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
+  link_test iotest         tests/host/iotest.cpp "$OBJ/bsd_io.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test socktest       tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/sockstub.o"
-  link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
+  link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
+  link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/b1p_shared.o" "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test wifipowertest  tests/host/wifipowertest.cpp "$OBJ/wifi.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test machotest      tests/host/machotest.cpp
@@ -217,24 +224,30 @@ CPP
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
+  link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp "$OBJ/b1p_shared.o"
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
+  link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
   link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventtest     tests/host/keventtest.cpp "$OBJ/kevent.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_net.o" "$OBJ/bsd_if.o" "$OBJ/commpage.o" "$OBJ/log.o" "$OBJ/keventstub.o"
+  link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o"
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
   link_test plainformtest  tests/host/plainformtest.cpp
+  link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test regiontest     tests/host/regiontest.cpp
   link_test acmtest        tests/host/acmtest.cpp
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
-  link_test aiotest        tests/host/aiotest.cpp "$OBJ/aio.o" "$OBJ/bsd_aio.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test aiotest        tests/host/aiotest.cpp "$OBJ/aio.o" "$OBJ/bsd_aio.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test proctest       tests/host/proctest.cpp "$OBJ/b1p_shared.o" "$OBJ/proc.o" "$OBJ/commpage.o" "$OBJ/fileport.o" "$OBJ/aio.o" "$OBJ/torch.o" "$OBJ/bsd_net.o" "$OBJ/bsd_if.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/procstub.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/stat_cache.o" "$OBJ/profile.o"
+  link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/b1p_shared.o"
+  link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/b1p_shared.o"
+  link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/b1p_shared.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -254,7 +267,7 @@ fi
 # fdtest, xattrtest and machotest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/fdtest
+    tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/fdtest
 fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
@@ -277,11 +290,11 @@ if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/xattrtest
+    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/xattrtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bundletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/bundletest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/bundletest
+    tests/host/bundletest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/bundletest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -320,6 +333,11 @@ if [ "$TARGET" = local ] && [ ! -x build/host/peerwatchtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/peerwatchtest.cpp -o build/host/peerwatchtest
 fi
+# The GPU client's lock around a connection handshake, against a mock host in the test.
+if [ "$TARGET" = local ] && [ ! -x build/host/gpulocktest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/gpulocktest.cpp kernel/gpu.cpp kernel/diagnostics/b1p_shared.cpp -o build/host/gpulocktest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventidletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -342,6 +360,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/plainformtest.cpp -o build/host/plainformtest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/panelreadtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/panelreadtest.cpp -o build/host/panelreadtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/regiontest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
@@ -353,7 +375,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifitest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/wifitest.cpp kernel/wifi.cpp kernel/hostlink.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/wifitest
+    tests/host/wifitest.cpp kernel/wifi.cpp kernel/hostlink.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/wifitest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifipowertest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -367,7 +389,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/aiotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/aiotest.cpp kernel/aio.cpp kernel/bsd_aio.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/aiotest
+    tests/host/aiotest.cpp kernel/aio.cpp kernel/bsd_aio.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/aiotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -378,16 +400,22 @@ if [ "$TARGET" = local ] && [ ! -x build/host/shmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/shmtest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shmtest
 fi
+# Interleave two event collectors deterministically during a Mach lookup.
+if [ "$TARGET" = local ] && [ ! -x build/host/keventservicetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/keventservicetest.cpp kernel/kevent.cpp -o build/host/keventservicetest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/inocachetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/stat_cache.cpp kernel/profile.cpp \
+    tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp \
     -o build/host/inocachetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/iotest.cpp kernel/bsd_io.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/iotest
+    tests/host/iotest.cpp kernel/bsd_io.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/iotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/exctest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -407,12 +435,25 @@ uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_
 }
 CPP
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/procpathtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/procpathtest.cpp kernel/proc.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp \
+    -o build/host/procpathtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/fchmodexttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/fchmodexttest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp \
+    -o build/host/fchmodexttest
+fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   WQOBJ="$OBJ/workq"
   mkdir -p "$WQOBJ"
   wq_objs=""
-  for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp; do
+  for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp kernel/diagnostics/b1p_shared.cpp; do
     [ "$src" = kernel/main.cpp ] && continue
     o="$WQOBJ/$(basename "$src").o"
     wq_objs="$wq_objs $o"
@@ -422,6 +463,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   # shellcheck disable=SC2086
   "${CXX_HOST:-c++}" -static $wq_objs -o build/host/workqtest
   rm -rf "$WQOBJ"
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/pacgatest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/pacgatest.cpp kernel/pacga.cpp -o build/host/pacgatest
 fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then

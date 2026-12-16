@@ -79,6 +79,8 @@ static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 // Sets up the calling host thread to run guest code: alternate stack with its
 // ThreadHost, pointer-authentication keys off. Returns the block.
 ThreadHost* thread_prepare();
+// Whether thread_suspend_port / thread_resume_port can find this thread (the table holds 1024).
+bool thread_registered(const ThreadHost* th);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
@@ -112,6 +114,8 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // THREAD_SCHED_TIMESHARE_INFO (10) is answered too; RR/FIFO (11/12) get KERN_INVALID_POLICY.
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void thread_basic_info_port(uint32_t port, int32_t* out);
+void set_dispatchqueue_offset(uint64_t off);
+bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 
