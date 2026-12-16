@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 sh tests/host/triagelogtest.sh
 # So do the fwprep Go tests, where this machine has Go (not the device).
 if command -v go >/dev/null 2>&1; then
-  (cd tools/fwprep && go test ./...)
+  (cd tools/fwprep && ./with-apfs.sh test ./...)
 fi
 
 # Keep these lists one test per line so concurrent PRs adding host tests do not
