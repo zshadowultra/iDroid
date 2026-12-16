@@ -19,11 +19,16 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
+#include <sys/stat.h>
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
 #include "../../kernel/trap.h"
+
+namespace idroid::iokit {
+bool fd_is_disk(int, struct stat*, uint32_t*) { return false; }
+}  // namespace idroid::iokit
 
 namespace idroid {
 
