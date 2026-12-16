@@ -32,12 +32,12 @@ Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
  crates/metal2vulkan-runtime/src/device.rs     |   8 +-
  crates/metal2vulkan-runtime/src/floor.rs      | 152 ++++++++++++++----
  crates/metal2vulkan-runtime/src/lib.rs        |   1 +
- .../metal2vulkan-runtime/src/mobile_tier.rs   |  20 +++
+ .../metal2vulkan-runtime/src/mobile_tier.rs   |  17 ++
  crates/metal2vulkan-runtime/src/render.rs     |   2 +-
  .../metal2vulkan-runtime/src/tests/floor.rs   |  90 ++++++++---
  .../profiles/runtime-floor.json               |  10 +-
  .../regen_device_profiles.py                  |   7 +-
- 10 files changed, 215 insertions(+), 78 deletions(-)
+ 10 files changed, 212 insertions(+), 78 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/Cargo.toml b/crates/metal2vulkan-runtime/Cargo.toml
 index 95e7e64967b38547417f2d96b09555f0a9ebb62d..38c20d1870dc27eba78e299d1452542f2e2516da 100644
@@ -431,15 +431,13 @@ index c948b374251d3b5c1edea4fd690ce82e6ded7ff2..dc8ee846ae4694ea0f129c12b7a734f8
  mod tbdr_pools;
  mod typed_null_pool;
 diff --git a/crates/metal2vulkan-runtime/src/mobile_tier.rs b/crates/metal2vulkan-runtime/src/mobile_tier.rs
-index 867f0595540cbb48f5f252e96bd3a30281dc7cfc..a3184db0e140b27399d56fc879dce52cd75fff24 100644
+index 9a108500dfdb7c3f9066a20f352148ae7ef52299..a3184db0e140b27399d56fc879dce52cd75fff24 100644
 --- a/crates/metal2vulkan-runtime/src/mobile_tier.rs
 +++ b/crates/metal2vulkan-runtime/src/mobile_tier.rs
-@@ -136,3 +136,23 @@ impl MobileRuntimeState {
-             needs_compute_storage_write,
-             overwritten_each_pass,
+@@ -138,4 +138,21 @@ impl MobileRuntimeState {
              self.driver_id,
-+        )
-+    }
+         )
+     }
 +
 +    pub(crate) fn blur_policy(&self, is_intermediate_blur: bool) -> BlurAttachmentPolicy {
 +        liquid_glass::blur_attachment_policy(
@@ -457,7 +455,7 @@ index 867f0595540cbb48f5f252e96bd3a30281dc7cfc..a3184db0e140b27399d56fc879dce52c
 +    pub(crate) fn prewarmer(&self) -> Option<IdlePsoPrewarmer> {
 +        self.cache_dir.as_ref().map(IdlePsoPrewarmer::new)
 +    }
-+}
+ }
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
 index a58e5d94e6ee9ecbf956c759d3cfddf10dea19f4..20c570e48391bfb4f6bd13d5f7fe23b74134cb49 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs

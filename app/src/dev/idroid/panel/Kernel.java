@@ -79,7 +79,7 @@ final class Kernel {
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
         // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
         // to run iOS where the GPU cannot draw for it.
-        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
+        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).outcome.cpuRendering())
             throw new IOException(c.getString(R.string.gpu_required));
         offline(c);
         return boot(c, null, true);

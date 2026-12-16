@@ -16,7 +16,8 @@ sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
 ---
  crates/metal2vulkan-runtime/src/device.rs | 21 +++++++++++++++++++++
- 1 file changed, 21 insertions(+)
+ crates/metal2vulkan-runtime/src/lib.rs    |  1 +
+ 2 files changed, 22 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..8bf57bc18d3ccc84f604d49b04b423a83b8da572 100644
@@ -71,3 +72,15 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..8bf57bc18d3ccc84f604d49b04b423a8
      /// A block of `class` for `len` bytes ([`Pool::take`]).
      ///
      /// Err: what [`Pool::take`] returns; [`Limit::BlockLen`](crate::Limit::BlockLen) past the
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index a1918655d7c01a7b76611aafce7d6e4621eebe7e..9e490fb17f90b69905f83ed97b7d6d1bb33b08e6 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -29,6 +29,7 @@ mod device;
+ mod dgc;
+ mod driver_bugs;
+ mod driver_guard;
++mod mali_compat;
+ mod encoder;
+ mod error;
+ mod event;

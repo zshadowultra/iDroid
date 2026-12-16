@@ -16,8 +16,8 @@ probe diagnostics, dynamic bindless descriptor ceilings, and TBDR/cache
 wiring from a single clean-room entry point.
 ---
  crates/metal2vulkan-runtime/src/lib.rs        |   7 +
- .../metal2vulkan-runtime/src/mobile_tier.rs   | 138 ++++++++++++++++++
- 2 files changed, 145 insertions(+)
+ .../metal2vulkan-runtime/src/mobile_tier.rs   | 141 ++++++++++++++++++
+ 2 files changed, 148 insertions(+)
  create mode 100644 crates/metal2vulkan-runtime/src/mobile_tier.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
@@ -40,10 +40,10 @@ index 666a3aed02bb08e28db0aec79a0a0332c93a5aaf..c948b374251d3b5c1edea4fd690ce82e
  mod pipeline_cache_persist;
 diff --git a/crates/metal2vulkan-runtime/src/mobile_tier.rs b/crates/metal2vulkan-runtime/src/mobile_tier.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..867f0595540cbb48f5f252e96bd3a30281dc7cfc
+index 0000000000000000000000000000000000000000..9a108500dfdb7c3f9066a20f352148ae7ef52299
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/mobile_tier.rs
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,141 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Unified mobile GPU tiering, live Liquid Glass scaling, flushed probe diagnostics,
 +//! and dynamic bindless descriptor budgeting for `metal2vulkan-runtime`.
@@ -182,3 +182,6 @@ index 0000000000000000000000000000000000000000..867f0595540cbb48f5f252e96bd3a302
 +            needs_compute_storage_write,
 +            overwritten_each_pass,
 +            self.driver_id,
++        )
++    }
++}
