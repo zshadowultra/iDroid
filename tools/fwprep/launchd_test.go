@@ -660,7 +660,7 @@ func TestWatchKeepsAccountServicesDisabled(t *testing.T) {
 		t.Fatalf("手表保留了账户任务 %v", jobs)
 	}
 	db := t.TempDir()
-	if err := disableDaemons(db, true); err != nil {
+	if err := disableDaemons(db, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
@@ -917,7 +917,7 @@ func TestBookassetdReenabled(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := disableDaemons(db, false); err != nil {
+	if err := disableDaemons(db, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
