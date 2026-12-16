@@ -655,7 +655,7 @@ func TestWatchKeepsAccountServicesDisabled(t *testing.T) {
 	for _, label := range accountServiceLabels {
 		jobs[label] = map[string]any{"Label": label}
 	}
-	pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, true)
+	pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, true, false, false)
 	if len(jobs) != 0 {
 		t.Fatalf("手表保留了账户任务 %v", jobs)
 	}
