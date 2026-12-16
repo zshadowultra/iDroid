@@ -201,17 +201,17 @@ CPP
   link_test locktest       tests/host/locktest.cpp "$OBJ/b1p_shared.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
-  link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
-  link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test iotest         tests/host/iotest.cpp "$OBJ/bsd_io.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
+  link_test iotest         tests/host/iotest.cpp "$OBJ/bsd_io.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test socktest       tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/sockstub.o"
-  link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
+  link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
+  link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/b1p_shared.o" "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test wifipowertest  tests/host/wifipowertest.cpp "$OBJ/wifi.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test machotest      tests/host/machotest.cpp
@@ -224,7 +224,7 @@ CPP
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
-  link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp
+  link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp "$OBJ/b1p_shared.o"
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
   link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
@@ -240,14 +240,14 @@ CPP
   link_test regiontest     tests/host/regiontest.cpp
   link_test acmtest        tests/host/acmtest.cpp
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
-  link_test aiotest        tests/host/aiotest.cpp "$OBJ/aio.o" "$OBJ/bsd_aio.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test aiotest        tests/host/aiotest.cpp "$OBJ/aio.o" "$OBJ/bsd_aio.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test proctest       tests/host/proctest.cpp "$OBJ/b1p_shared.o" "$OBJ/proc.o" "$OBJ/commpage.o" "$OBJ/fileport.o" "$OBJ/aio.o" "$OBJ/torch.o" "$OBJ/bsd_net.o" "$OBJ/bsd_if.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/procstub.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/stat_cache.o" "$OBJ/profile.o"
-  link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/stat_cache.o" "$OBJ/profile.o"
-  link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/stat_cache.o" "$OBJ/profile.o"
+  link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/b1p_shared.o"
+  link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/b1p_shared.o"
+  link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/b1p_shared.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
