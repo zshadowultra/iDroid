@@ -302,6 +302,25 @@ int main() {
       failures++;
     }
   }
+  const char* account_daemons[] = {
+      "/System/Library/PrivateFrameworks/AuthKit.framework/akd",
+      "/usr/libexec/adid",
+      "/usr/libexec/appleaccountd",
+      "/usr/libexec/cdpd",
+      "/usr/libexec/appleidsetupd",
+  };
+  for (const char* p : account_daemons) {
+    if (!proc::is_account_daemon(p) || proc::is_protected_daemon(p)) {
+      printf("account_daemon(%s): FAILED (expected last-resort eligibility)\n", p);
+      failures++;
+    }
+  }
+  if (proc::is_account_daemon(nullptr) || proc::is_account_daemon("") ||
+      proc::is_account_daemon("/usr/libexec/akd-helper") ||
+      proc::is_account_daemon("/usr/libexec/securityd")) {
+    printf("account_daemon(non-account): FAILED (expected false)\n");
+    failures++;
+  }
   // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
   if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
       !proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||

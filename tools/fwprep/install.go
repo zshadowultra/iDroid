@@ -127,6 +127,7 @@ func install(args []string) error {
 	root := fl.String("root", "", "the root to make")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	local := fl.Bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor")
+	experimental := fl.Bool("experimental-local-ios", false, "allow experimental local iPhone 14 iOS 18/26/27 profiles")
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	device := fl.String("device", phoneDevice, "the device the firmware is for")
@@ -140,6 +141,10 @@ func install(args []string) error {
 	if !ok {
 		return fmt.Errorf("no firmware known for %s", *device)
 	}
+	if *experimental && (!*local || *device != phoneDevice) {
+		return fmt.Errorf("experimental local iOS requires a local iPhone 14 IPSW")
+	}
+	var selected *legacyVersion
 	img := func(name string) string { return filepath.Join(*firmware, name) }
 	open := func(name string) (*image, error) { return openImage(img(name)) }
 	if *local {
@@ -156,6 +161,9 @@ func install(args []string) error {
 			defer source.Close()
 		}
 		archive, err := openLocalIPSW(source, fw)
+		if err != nil && *experimental {
+			fw, archive, selected, err = openExperimentalPhoneIPSW(source)
+		}
 		if err != nil {
 			return err
 		}
@@ -215,6 +223,12 @@ func install(args []string) error {
 	im.Close()
 	if err != nil {
 		return fmt.Errorf("system volume: %w", err)
+	}
+
+	if selected != nil {
+		if err := selected.checkRoot(*root); err != nil {
+			return err
+		}
 	}
 
 	// The OS cryptex, where the System volume's System/Cryptexes/OS points, and the shared
@@ -288,6 +302,13 @@ func install(args []string) error {
 	}
 	if err := installRegistry(*root, treePath); err != nil {
 		return fmt.Errorf("registry: %w", err)
+	}
+	if selected != nil {
+		// Record the actual installed OS version for guest kernel queries.
+		if err := writeFileAtomic(filepath.Join(*root, "System/Library/Caches/idroid/identity"),
+			[]byte("os_version="+selected.Version+"\nos_build="+selected.Build+"\n")); err != nil {
+			return err
+		}
 	}
 
 	step("data")

@@ -128,6 +128,9 @@ final class FirmwareInstall {
                 try { Os.lseek(fd.getFileDescriptor(), 0, OsConstants.SEEK_SET); }
                 catch (android.system.ErrnoException e) { throw new IOException("Select a local, seekable IPSW file", e); }
                 b.command().add("-local-ipsw");
+                // Older firmware is experimental: never replace an existing installed root.
+                if (device == Device.PHONE && !root.exists())
+                    b.command().add("-experimental-local-ios");
                 b.command().add("-local-ipsw-socket");
                 b.command().add(socketPath.getAbsolutePath());
             }

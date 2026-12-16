@@ -825,6 +825,15 @@ bool is_protected_daemon(const char* path) {
   return false;
 }
 
+bool is_account_daemon(const char* path) {
+  if (!path || !*path) return false;
+  const std::string_view p(path);
+  const size_t slash = p.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
+  return base == "akd" || base == "adid" || base == "appleaccountd" ||
+         base == "cdpd" || base == "appleidsetupd";
+}
+
 namespace {
 
 bool is_webkit_helper(std::string_view gp) {
@@ -939,7 +948,7 @@ void shed_under_pressure() {
       } else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
-        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
+        tier = is_account_daemon(p.path) ? 2 : 1;  // account services are a last resort
       else
         continue;
       victims[n].pid = p.pid;
@@ -961,7 +970,11 @@ void shed_under_pressure() {
   } shed[kCooldownCap];
   const int budget = severe ? 16 : 8;
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+  // Account services can be needed throughout interactive sign-in. Give lower-priority
+  // victims a tick to release memory before shedding these daemons. They remain eligible
+  // under severe pressure when no other victim could be killed.
+  for (int tier = 0; tier <= 2 && killed < budget; ++tier) {
+    if (tier == 2 && killed != 0) break;
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       uint64_t vh = 1469598103934665603ull;
