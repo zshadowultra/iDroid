@@ -477,7 +477,7 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 	if mode&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
 		var owner [8]byte
 		binary.LittleEndian.PutUint32(owner[0:4], 0) // set-id system files are root-owned; go-apfs File exposes no UID/GID on all arches
-		binary.LittleEndian.PutUint32(owner[4:8], 0)
+		binary.LittleEndian.PutUint32(owner[4:8], f.GID)
 		if err := unix.Setxattr(path, "user.idroid.owner", owner[:], 0); err != nil {
 			return fmt.Errorf("set set-id owner xattr %s: %w", path, err)
 		}
