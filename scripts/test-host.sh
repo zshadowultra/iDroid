@@ -267,7 +267,7 @@ fi
 # fdtest, xattrtest and machotest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/fdtest
+    tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/fdtest
 fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
@@ -290,11 +290,11 @@ if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/xattrtest
+    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/xattrtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bundletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/bundletest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/bundletest
+    tests/host/bundletest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/bundletest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -336,7 +336,7 @@ fi
 # The GPU client's lock around a connection handshake, against a mock host in the test.
 if [ "$TARGET" = local ] && [ ! -x build/host/gpulocktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    tests/host/gpulocktest.cpp kernel/gpu.cpp -o build/host/gpulocktest
+    tests/host/gpulocktest.cpp kernel/gpu.cpp kernel/diagnostics/b1p_shared.cpp -o build/host/gpulocktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventidletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -375,7 +375,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifitest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/wifitest.cpp kernel/wifi.cpp kernel/hostlink.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/wifitest
+    tests/host/wifitest.cpp kernel/wifi.cpp kernel/hostlink.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/wifitest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifipowertest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -389,7 +389,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/aiotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/aiotest.cpp kernel/aio.cpp kernel/bsd_aio.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/aiotest
+    tests/host/aiotest.cpp kernel/aio.cpp kernel/bsd_aio.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/aiotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -409,13 +409,13 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/inocachetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/stat_cache.cpp kernel/profile.cpp \
+    tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp \
     -o build/host/inocachetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/iotest.cpp kernel/bsd_io.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/iotest
+    tests/host/iotest.cpp kernel/bsd_io.cpp kernel/darwin.cpp kernel/path.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/iotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/exctest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -438,14 +438,14 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/procpathtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/procpathtest.cpp kernel/proc.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp kernel/stat_cache.cpp kernel/profile.cpp \
+    tests/host/procpathtest.cpp kernel/proc.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp \
     -o build/host/procpathtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fchmodexttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/fchmodexttest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
-    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp kernel/stat_cache.cpp kernel/profile.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp kernel/stat_cache.cpp kernel/profile.cpp kernel/diagnostics/b1p_shared.cpp \
     -o build/host/fchmodexttest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
