@@ -29,6 +29,15 @@
 
 namespace idroid {
 
+namespace profile {
+bool low_ram_enabled() { return false; }
+}  // namespace profile
+namespace ipc {
+int exception_set(int, uint32_t, uint32_t, int32_t, int32_t) { return 0; }
+int exception_get(int, uint32_t, uint32_t*, uint32_t*, int32_t*, int32_t*, uint32_t*) { return 0; }
+int exception_swap(int, uint32_t, uint32_t, int32_t, int32_t, uint32_t*, uint32_t*, int32_t*, int32_t*, uint32_t*) { return 0; }
+}  // namespace ipc
+
 uint32_t g_log_mask = 0;
 char g_exe_path[1024] = "threadinfotest";
 
