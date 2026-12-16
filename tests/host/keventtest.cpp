@@ -32,10 +32,14 @@ namespace idroid {
 
 namespace ipc {
 void set_ready_hook(uint32_t, void (*)(uint64_t), uint64_t) {}
-void clear_ready_hook(uint32_t) {}
+void clear_ready_hook(uint32_t, uint64_t) {}
 bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*) { return 0; }
 }  // namespace ipc
+
+namespace path {
+const char* root() { return ""; }
+}  // namespace path
 
 namespace proc {
 int32_t self_pid() { return 1; }

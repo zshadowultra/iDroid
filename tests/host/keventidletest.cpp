@@ -26,6 +26,9 @@
 #include "../../kernel/threads.h"
 #include "../../kernel/trap.h"
 
+namespace idroid::path {
+const char* root() { return ""; }
+}  // namespace idroid::path
 namespace idroid::iokit {
 bool fd_is_disk(int, struct stat*, uint32_t*) { return false; }
 }  // namespace idroid::iokit
