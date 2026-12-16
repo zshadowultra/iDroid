@@ -2876,8 +2876,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         break;
       case 0x0001:  // SO_DEBUG
       case 0x1021:  // SO_NKE
-      case 0x1082:  // SO_RANDOMPORT
-      case 0x1083:  // SO_NP_EXTENSIONS
       case 0x1085:  // SO_EXECPATH
       case 0x1090:  // SO_PRIVILEGED_TRAFFIC_CLASS
       case 0x1106:  // SO_FLOW_DIVERT_TOKEN
@@ -3013,7 +3011,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // TCP_NOPUSH, TCP_NOOPT, TCP_CONNECTIONTIMEOUT, TCP_RXT_CONNDROPTIME, TCP_KEEPALIVE_OFFLOAD,
       // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras
       case 4: case 8: case 0x20: case 0x80: case 0x81: case 0x100:
-      case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203:
+      case 0x103: case 0x104: case 0x105: case 0x108:
         if (!get) return Sys::ok();
         policy = true;
         break;

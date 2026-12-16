@@ -625,10 +625,6 @@ func TestRefreshRegistryRebuildsCorruptOrMissing(t *testing.T) {
 	}
 }
 
-func readRegistryBytes(b []byte) (value, error) {
-	r := registryReader{data: b[4:]}
-	return r.value(0)
-}
 
 func TestMigrateBacklightControl(t *testing.T) {
 	node := nodeValue(&regNode{name: "backlight", props: vDict{{"LmaxProduct", vData(u32(500 << 16))}}})
