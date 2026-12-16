@@ -65,7 +65,7 @@ index 15bf362c36957da98c1623388df5dac08a299c6f..d8984ef30c5e8f2cd21f708a42e07451
  | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
  | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index dab7bdae0e375f0258f588b97e51169f393664fd..d947a15943bd280c908519562bb4f437685a2907 100644
+index 8bf57bc18d3ccc84f604d49b04b423a83b8da572..82b93dae79f735600c1b5b83f90355bc8e3acc69 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -323,6 +323,7 @@ pub(crate) struct Core {
@@ -89,7 +89,7 @@ index dab7bdae0e375f0258f588b97e51169f393664fd..d947a15943bd280c908519562bb4f437
          // An optional extension's structure goes in only where the extension is enabled.
          let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
          if enabled(ash::ext::robustness2::NAME) {
-@@ -1271,6 +1274,7 @@ impl Device {
+@@ -1277,6 +1280,7 @@ impl Device {
              tile_image_color_read: capabilities.tile_image_color_read,
              unified_layouts: capabilities.unified_layouts,
              raster_order: capabilities.raster_order,

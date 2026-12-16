@@ -21,11 +21,11 @@ Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
    negotiated TBDR pool policy, Liquid Glass live scale, typed null
    descriptors, and Larp v1.3.0 scoped cache.
 ---
- crates/metal2vulkan-runtime/src/device.rs | 16 ++++++++++------
- 1 file changed, 10 insertions(+), 6 deletions(-)
+ crates/metal2vulkan-runtime/src/device.rs | 22 ++++++++++------------
+ 1 file changed, 10 insertions(+), 12 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index d947a15943bd280c908519562bb4f437685a2907..0ee1f276ab6c031209932ba137b6c6d88d9fd522 100644
+index 82b93dae79f735600c1b5b83f90355bc8e3acc69..0ee1f276ab6c031209932ba137b6c6d88d9fd522 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -294,6 +294,7 @@ pub(crate) struct Core {
@@ -36,21 +36,27 @@ index d947a15943bd280c908519562bb4f437685a2907..0ee1f276ab6c031209932ba137b6c6d8
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -1209,15 +1210,17 @@ impl Device {
+@@ -1209,21 +1210,17 @@ impl Device {
                  adreno_two_subpasses
              );
          }
--        // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
--        // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
--        // all virtual aliases of the same physical page (including cross-process memfd mappings),
--        // and vkMapMemory maps HOST_ALLOCATION_EXT imports in-place at the caller's pointer
--        // (verified dynamically in `memory::import`). Keep HOST_COHERENT-only everywhere else.
+-        // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+-        // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+-        // Point of Coherency covers all virtual aliases of the same physical page (including
+-        // cross-process memfd mappings), and vkMapMemory maps HOST_ALLOCATION_EXT imports
+-        // in-place at the caller's pointer (verified dynamically in `memory::import`). PanVK on
+-        // a Mali that does not snoop the CPU's caches (MediaTek's Mali-G610 runs kbase's
+-        // COHERENCY_NONE) offers host pointers its cached non-coherent types alone. Keep
+-        // HOST_COHERENT-only everywhere else.
 +        // memory::import requires an in-place mapping. Cache maintenance must also be
 +        // available before a non-coherent Android import can be used on any driver.
          imports.non_coherent_host_import =
              cfg!(all(target_os = "android", target_arch = "aarch64"))
                  && coherence.is_some()
--                && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
+-                && matches!(
+-                    vulkan12.driver_id,
+-                    vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
+-                );
 +                && std::env::var("IDROID_ALLOW_NON_COHERENT_IMPORT").map_or(true, |v| v != "0");
 +        let mobile_tier = crate::mobile_tier::MobileRuntimeState::new(
 +            vulkan12.driver_id,
@@ -60,7 +66,7 @@ index d947a15943bd280c908519562bb4f437685a2907..0ee1f276ab6c031209932ba137b6c6d8
          // Arm Mali Valhall (e.g., Mali-G610 MC4): derive dynamic optional capabilities and safe
          // TBDR attachment-read policy without altering Adreno or desktop behavior.
          let optional_caps = crate::mali_compat::OptionalCaps::from_driver_id(vulkan12.driver_id);
-@@ -1266,6 +1269,7 @@ impl Device {
+@@ -1272,6 +1269,7 @@ impl Device {
              rebinds_arrays,
              optional_caps,
              attachment_read_mode,

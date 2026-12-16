@@ -19,7 +19,7 @@ against the pinned metal2vulkan sources before it is trusted beyond CI.
  1 file changed, 21 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index fe1bdb08e48398aa8624c9218ad6f972cec69adc..dab7bdae0e375f0258f588b97e51169f393664fd 100644
+index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..8bf57bc18d3ccc84f604d49b04b423a83b8da572 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -290,6 +290,10 @@ pub(crate) struct Core {
@@ -33,10 +33,10 @@ index fe1bdb08e48398aa8624c9218ad6f972cec69adc..dab7bdae0e375f0258f588b97e51169f
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -1211,6 +1215,11 @@ impl Device {
-             cfg!(all(target_os = "android", target_arch = "aarch64"))
-                 && coherence.is_some()
-                 && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
+@@ -1217,6 +1221,11 @@ impl Device {
+                     vulkan12.driver_id,
+                     vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
+                 );
 +        // Arm Mali Valhall (e.g., Mali-G610 MC4): derive dynamic optional capabilities and safe
 +        // TBDR attachment-read policy without altering Adreno or desktop behavior.
 +        let optional_caps = crate::mali_compat::OptionalCaps::from_driver_id(vulkan12.driver_id);
@@ -45,7 +45,7 @@ index fe1bdb08e48398aa8624c9218ad6f972cec69adc..dab7bdae0e375f0258f588b97e51169f
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -1252,6 +1261,8 @@ impl Device {
+@@ -1258,6 +1267,8 @@ impl Device {
              unified_memory,
              adreno_two_subpasses,
              rebinds_arrays,
@@ -54,7 +54,7 @@ index fe1bdb08e48398aa8624c9218ad6f972cec69adc..dab7bdae0e375f0258f588b97e51169f
              counters,
              ticks,
              calibrated,
-@@ -2495,6 +2506,16 @@ impl Core {
+@@ -2501,6 +2512,16 @@ impl Core {
          self.unified_memory
      }
  
