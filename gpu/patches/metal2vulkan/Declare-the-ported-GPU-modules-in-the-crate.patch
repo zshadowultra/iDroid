@@ -13,8 +13,9 @@ was checked against the series patch texts only (no work sources in this
 sandbox); this patch needs `scripts/gpu-sources.sh save` verification
 against the pinned metal2vulkan sources before it is trusted beyond CI.
 ---
- crates/metal2vulkan-runtime/src/lib.rs | 3 +++
- 1 file changed, 3 insertions(+)
+ crates/metal2vulkan-runtime/src/lib.rs          | 3 +++
+ crates/metal2vulkan-runtime/src/liquid_glass.rs | 2 +-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
 index 9e490fb17f90b69905f83ed97b7d6d1bb33b08e6..666a3aed02bb08e28db0aec79a0a0332c93a5aaf 100644
@@ -31,3 +32,16 @@ index 9e490fb17f90b69905f83ed97b7d6d1bb33b08e6..666a3aed02bb08e28db0aec79a0a0332
  mod encoder;
  mod error;
  mod event;
+diff --git a/crates/metal2vulkan-runtime/src/liquid_glass.rs b/crates/metal2vulkan-runtime/src/liquid_glass.rs
+index 2d4b9147dfb6da5c76de23fc493f945228b45295..66eb1cbe2c9065c866092559d5872c52e8648d23 100644
+--- a/crates/metal2vulkan-runtime/src/liquid_glass.rs
++++ b/crates/metal2vulkan-runtime/src/liquid_glass.rs
+@@ -129,7 +129,7 @@ mod tests {
+     #[test]
+     fn qualcomm_keeps_zero_clear_safety() {
+         let p = blur_attachment_policy(true, true, true);
+-        assert_eq!(p.load_op, vk::AttachmentLoadOp::CLEAR);
++        assert!(p.load_op == vk::AttachmentLoadOp::CLEAR);
+         assert_eq!(p.pool, TbdrPoolKind::PoolBPersistentAfbc);
+     }
+ }
