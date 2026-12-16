@@ -203,6 +203,10 @@ bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 
+namespace gpu {
+void note_accelerator_denied() {}
+}  // namespace gpu
+
 namespace ipc {
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x4000) {
