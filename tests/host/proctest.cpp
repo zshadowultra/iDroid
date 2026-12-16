@@ -43,10 +43,6 @@ void logf(const char* fmt, ...) {
 struct ThreadHost;
 ThreadHost* current_thread() { return nullptr; }
 
-namespace darwin {
-int err(int linux_errno) { return linux_errno; }
-}
-
 namespace ipc {
 int task_create_for_spawn(int32_t, int) { return 0; }
 void become_task(int) {}
