@@ -453,7 +453,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   WQOBJ="$OBJ/workq"
   mkdir -p "$WQOBJ"
   wq_objs=""
-  for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp; do
+  for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp kernel/diagnostics/b1p_shared.cpp; do
     [ "$src" = kernel/main.cpp ] && continue
     o="$WQOBJ/$(basename "$src").o"
     wq_objs="$wq_objs $o"
