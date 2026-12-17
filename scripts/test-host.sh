@@ -257,9 +257,9 @@ CPP
   link_test frametracetest tests/host/frametracetest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
-  link_test keventidletest tests/host/keventidletest.cpp "$OBJ/keventstub.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventtest     tests/host/keventtest.cpp "$OBJ/keventprocstub.o" "$OBJ/kevent.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_net.o" "$OBJ/bsd_if.o" "$OBJ/commpage.o" "$OBJ/log.o" "$OBJ/keventstub.o"
-  link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/keventstub.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventdeletetest tests/host/keventdeletetest.cpp
   link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
