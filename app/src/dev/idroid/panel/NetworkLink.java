@@ -17,8 +17,11 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -30,20 +33,12 @@ import java.util.List;
  * Linux's routing tables. Keeps one subscription across panel reconnections and activity recreation.
  */
 final class NetworkLink extends ConnectivityManager.NetworkCallback {
-    private static final InetAddress PROBE_V4;
-    static {
-        InetAddress a = null;
-        try {
-            // RFC 5737 TEST-NET-1 (192.0.2.1), matching kernel/bsd_if.cpp ipv4_source(0xc0000201).
-            a = InetAddress.getByAddress(new byte[]{(byte) 192, 0, 2, 1});
-        } catch (IOException ignored) {
-        }
-        PROBE_V4 = a;
-    }
-
     private static NetworkLink current;
     private final ConnectivityManager cm;
     private final File file;
+    private final File lockFile;
+    private RandomAccessFile lockRaf;
+    private FileLock publisherLock;
     private Network defaultNetwork;
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
 
@@ -76,6 +71,33 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private NetworkLink(ConnectivityManager cm, File home) {
         this.cm = cm;
         this.file = new File(home, "network-v4");
+        this.lockFile = new File(home, "network-dns.lock");
+    }
+
+    private void acquireLock() {
+        try {
+            lockRaf = new RandomAccessFile(lockFile, "rw");
+            FileChannel ch = lockRaf.getChannel();
+            publisherLock = ch.tryLock();
+            if (publisherLock == null) {
+                releaseLock();
+                Log.w("iDroid", "Cannot lock network-dns.lock: already held");
+            }
+        } catch (IOException | RuntimeException e) {
+            releaseLock();
+            Log.w("iDroid", "Cannot lock network-dns.lock", e);
+        }
+    }
+
+    private void releaseLock() {
+        if (publisherLock != null) {
+            try { publisherLock.release(); } catch (IOException | RuntimeException ignored) { }
+            publisherLock = null;
+        }
+        if (lockRaf != null) {
+            try { lockRaf.close(); } catch (IOException ignored) { }
+            lockRaf = null;
+        }
     }
 
     static synchronized void start(Context context, File home) {
@@ -85,17 +107,24 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             if (current != null) {
                 try { cm.unregisterNetworkCallback(current); } catch (RuntimeException ignored) { }
                 try { cm.unregisterNetworkCallback(current.vpnCallback); } catch (RuntimeException ignored) { }
+                current.releaseLock();
             }
             current = new NetworkLink(cm, home);
             current.defaultNetwork = cm.getActiveNetwork();
-            current.refreshAll();
             cm.registerDefaultNetworkCallback(current);
             NetworkRequest vpnReq = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
             cm.registerNetworkCallback(vpnReq, current.vpnCallback);
+            current.refreshAll();
+            current.acquireLock();
         } catch (RuntimeException e) {
+            if (current != null) {
+                try { cm.unregisterNetworkCallback(current); } catch (RuntimeException ignored) { }
+                try { cm.unregisterNetworkCallback(current.vpnCallback); } catch (RuntimeException ignored) { }
+                current.releaseLock();
+            }
             current = null;
             Log.w("iDroid", "Default network unavailable", e);
         }
@@ -125,10 +154,26 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    private static boolean hasInternetRoute(LinkProperties lp) {
+    private static boolean isUsableRoute(RouteInfo r) {
+        return Build.VERSION.SDK_INT < 33 || r.getType() == RouteInfo.RTN_UNICAST;
+    }
+
+    // True when lp carries a usable IPv4 default route (0.0.0.0/0) or the standard split-default
+    // pair (0.0.0.0/1 + 128.0.0.0/1) covering the entire IPv4 address space.
+    private static boolean hasFullV4Default(LinkProperties lp) {
         if (lp == null) return false;
+        boolean lowHalf = false;
+        boolean highHalf = false;
         for (RouteInfo r : lp.getRoutes()) {
-            if (r.isDefaultRoute() || (PROBE_V4 != null && r.matches(PROBE_V4))) return true;
+            if (!isUsableRoute(r)) continue;
+            if (!(r.getDestination().getAddress() instanceof Inet4Address)) continue;
+            if (r.isDefaultRoute()) return true;
+            if (r.getDestination().getPrefixLength() == 1) {
+                int first = r.getDestination().getAddress().getAddress()[0] & 0xff;
+                if (first == 0) lowHalf = true;
+                else if (first == 128) highHalf = true;
+                if (lowHalf && highHalf) return true;
+            }
         }
         return false;
     }
@@ -136,13 +181,18 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private List<LinkProperties> collectOrderedLinkProperties() {
         List<LinkProperties> out = new ArrayList<>();
         LinkedHashSet<Network> seen = new LinkedHashSet<>();
-        // Active internet-routing VPNs take precedence over the underlying physical default
+        // Active full-tunnel IPv4 VPNs take precedence over the underlying physical default
         // network so TUN addresses and VPN-scoped DNS resolvers lead without leaking to IMS/MMS.
+        // Only record a VPN in seen when accepted, so an unpromoted split-tunnel VPN that is also
+        // Android's defaultNetwork is still retained by the default-network branch below.
         for (Network vpn : vpnNetworks) {
-            if (vpn == null || !seen.add(vpn)) continue;
+            if (vpn == null || seen.contains(vpn)) continue;
             try {
                 LinkProperties lp = cm.getLinkProperties(vpn);
-                if (hasInternetRoute(lp)) out.add(lp);
+                if (hasFullV4Default(lp)) {
+                    seen.add(vpn);
+                    out.add(lp);
+                }
             } catch (RuntimeException ignored) {
             }
         }
@@ -150,14 +200,44 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         if (def == null) {
             try { def = cm.getActiveNetwork(); } catch (RuntimeException ignored) { }
         }
-        if (def != null && seen.add(def)) {
+        if (def != null && !seen.contains(def)) {
             try {
                 LinkProperties lp = cm.getLinkProperties(def);
-                if (lp != null) out.add(lp);
+                if (lp != null) {
+                    seen.add(def);
+                    out.add(lp);
+                }
             } catch (RuntimeException ignored) {
             }
         }
         return out;
+    }
+
+    // Select the default gateway for a LinkProperties that already satisfies hasFullV4Default().
+    // Prefer an explicit usable IPv4 /0 default route (including a zero gateway for a direct
+    // route) so a preceding /1 split-default route cannot override it; fall back to /1 routes
+    // only when no explicit /0 default route is present.
+    static byte[] selectDefaultGateway(List<RouteInfo> routes) {
+        byte[] halfGateway = null;
+        for (RouteInfo r : routes) {
+            if (!isUsableRoute(r)) continue;
+            if (!(r.getDestination().getAddress() instanceof Inet4Address)) continue;
+            if (r.isDefaultRoute()) {
+                if (r.getGateway() instanceof Inet4Address && !r.getGateway().isAnyLocalAddress()) {
+                    return r.getGateway().getAddress();
+                }
+                return new byte[4];
+            }
+            if (halfGateway == null && r.getDestination().getPrefixLength() == 1) {
+                int first = r.getDestination().getAddress().getAddress()[0] & 0xff;
+                if ((first == 0 || first == 128)
+                        && r.getGateway() instanceof Inet4Address
+                        && !r.getGateway().isAnyLocalAddress()) {
+                    halfGateway = r.getGateway().getAddress();
+                }
+            }
+        }
+        return halfGateway != null ? halfGateway : new byte[4];
     }
 
     // One 16-byte record per IPv4 address (address, mask, gateway, has_default in network byte order).
@@ -168,19 +248,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             LinkedHashSet<Integer> writtenAddrs = new LinkedHashSet<>();
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
                 for (LinkProperties properties : allProps) {
-                    byte[] gateway = new byte[4];
-                    boolean hasDefault = false;
-                    for (RouteInfo r : properties.getRoutes()) {
-                        boolean internetRoute = r.isDefaultRoute()
-                                || (PROBE_V4 != null && r.matches(PROBE_V4));
-                        if (internetRoute && r.getDestination().getAddress() instanceof Inet4Address) {
-                            hasDefault = true;
-                            if (r.getGateway() instanceof Inet4Address && !r.getGateway().isAnyLocalAddress()) {
-                                gateway = r.getGateway().getAddress();
-                            }
-                            if (r.isDefaultRoute()) break;
-                        }
-                    }
+                    boolean hasDefault = hasFullV4Default(properties);
+                    byte[] gateway = hasDefault ? selectDefaultGateway(properties.getRoutes()) : new byte[4];
                     boolean hasGateway = (gateway[0] | gateway[1] | gateway[2] | gateway[3]) != 0;
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;

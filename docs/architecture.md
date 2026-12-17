@@ -88,6 +88,13 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 `fwprep install` reports each completed step's elapsed time on stderr. These timings appear
 in the CI install log and in the app's `fwprep.log`. Download and first boot are separate.
 
+An interrupted first iPhone boot can leave MobileContainerManager's `references.sqlite3`
+filled with zeros (#1200, #2492). Before starting the phone again, while SpringBoard has
+yet to write `IconState.plist`, the app can move that file to `references.sqlite3.zero`
+beside it so `containermanagerd` can create a fresh database. This happens only once,
+for a nonempty file up to 16 MiB with every byte zero and no SQLite journal, WAL,
+shared-memory file or previous backup. A database error alone never triggers a move.
+
 ### A second device: Apple Watch (experimental)
 
 `fwprep install -device Watch7,1` makes a root out of watchOS 27.2 (24S118) for an Apple
@@ -140,8 +147,10 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   tree's `backlight` node where the node has an LCD's current table, with the brightness
   range and calibration from the tree's own product values. The phone publishes the same
   virtual control on its OLED panel so CoreBrightness can track the slider. The last word
-  of IDPW carries its 16.16 position plus one (zero means unavailable). An opt-in setting
-  applies it to the iDroid window only, leaving Android system brightness alone.
+  of IDPW carries its 16.16 position plus one (zero means unavailable). Guest IOKit
+  `set_properties` runs in forked children, so the published value lives in shm; the
+  process that serves the panel link copies it for IDPW. An opt-in setting applies it to
+  the iDroid window only, leaving Android system brightness alone.
 
 From the shell, boot an iPad's root with `ikernel` itself, as the app does:
 
@@ -202,7 +211,7 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
   macOS uses native touchscreen input by default, including app-supported multi-finger
-  gestures. **Settings → macOS touch input** can switch to **Trackpad** without rebooting.
+  gestures. **Settings → Navigation and input → macOS touch input** can switch to **Trackpad** without rebooting.
   When macOS is shown on an external display, the device running the app acts as a trackpad
   regardless of this setting.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
@@ -221,7 +230,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
   `idroid-location` (`guest/location`), which hands it to `locationd` as its simulated
   location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
-  root. Apps then ask `locationd`, which answers as the user allowed each of them.
+  root. While a GPS accessory is connected, `idroid-location` stops its simulation so
+  `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
+  the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
+  which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -279,7 +291,8 @@ the app's network access:
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
-  libc lookup can be the first request.
+  libc lookup can be the first request. If the private UDP listener fails to start,
+  the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
 - Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
   in configd's store. Its entitlement allows writes to those two keys. With a gateway,
   configd can select the primary service. On a direct route, the daemon publishes a

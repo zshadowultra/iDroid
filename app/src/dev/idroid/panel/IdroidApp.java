@@ -30,7 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * app-private storage, and opens {@link CrashReportActivity} in an isolated {@code :crash}
  * process so the user can copy or share the stack trace on device. Also gives the
  * application context the language chosen in Settings (AppLanguage), looked up on
- * each getResources() call so a new choice applies without restarting the process.
+ * each getResources() call so a new choice applies without restarting the process, and
+ * starts the optional privilege backend listener without blocking startup.
  */
 public final class IdroidApp extends Application {
     static final String CRASH_FILE = "last-crash.txt";
@@ -50,6 +51,7 @@ public final class IdroidApp extends Application {
         final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) ->
                 handleUncaught(thread, throwable, previous));
+        HostPrivilege.init(this);
     }
 
     private boolean isCrashProcess() {
@@ -158,6 +160,7 @@ public final class IdroidApp extends Application {
 
     private volatile String localizedTag = "";
     private volatile Context localized;
+
 
     @Override
     public Resources getResources() {

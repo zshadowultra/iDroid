@@ -14,10 +14,10 @@ Signed-off-by: agent <agent@example.com>
  1 file changed, 68 insertions(+), 4 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 63232da79f5990ac1424d26e16b4a4f73c417c4c..a6e61ca5ee9bc0f4cdf29aab24018d41f0002a64 100644
+index d192d4d35ade00a4c0885d9fea76d98835ca6f13..ebaecd69f4f8d23c5710ce99e1c9f1fddf693959 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2539,6 +2539,15 @@ impl Unopened {
+@@ -2547,6 +2547,15 @@ impl Unopened {
  // SAFETY: this is the sole definition of the host's C ABI symbol.
  #[unsafe(no_mangle)]
  pub extern "C" fn rvg_set_liquid_glass_scale(permille: u32) {
@@ -33,7 +33,7 @@ index 63232da79f5990ac1424d26e16b4a4f73c417c4c..a6e61ca5ee9bc0f4cdf29aab24018d41
      rt::set_liquid_glass_scale(permille);
  }
  
-@@ -2560,17 +2569,66 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -2568,17 +2577,66 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
      let (_, raw) = instance.raw();
      let mut below = Vec::new();
      let mut candidates = Vec::new();
@@ -104,7 +104,7 @@ index 63232da79f5990ac1424d26e16b4a4f73c417c4c..a6e61ca5ee9bc0f4cdf29aab24018d41
      for line in &below {
          log::info!(target: TARGET, "not a candidate for the rt platform's device: {line}");
      }
-@@ -2636,6 +2694,12 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -2644,6 +2702,12 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
      {
          use std::io::Write as _;
          let mut err = std::io::stderr().lock();

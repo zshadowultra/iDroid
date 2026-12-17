@@ -23,10 +23,10 @@ Signed-off-by: cao5555 <cao5555@users.noreply.github.com>
  3 files changed, 29 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index cfd58810a61e48c88768afafede1f6b3f0123793..98164e847a82e2ad120adf7d1d8a00c122cf4cde 100644
+index 2c08f429c2d99d8eb966211edcbe53d13321c65d..c4f44fe2a9e8b7e8eca27022388363f00d793855 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1950,8 +1950,10 @@ impl Building {
+@@ -1962,8 +1962,10 @@ impl Building {
      /// through addresses alone (`crate::coherence`).
      pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
          self.keep_block(heap);
@@ -40,20 +40,20 @@ index cfd58810a61e48c88768afafede1f6b3f0123793..98164e847a82e2ad120adf7d1d8a00c1
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index fa3e2437f468cb9686892660999558b603c6d713..45473f59fbef0733acda4aa76a0450d07edd84d5 100644
+index 5b04f87a333154d12d03133395fe2dfff3dfea61..27aa23591fb4e7611a3378c3b4b96bda2ae8a2f9 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1704,7 +1704,7 @@ impl Pass {
-                 height: pass.reach[1],
+@@ -1983,7 +1983,7 @@ impl Pass {
              },
          };
+         pass.discard = discardable(&pass, d);
 -        if let Some([hx, hy, hw, hh]) = d.render_area_hint {
 +        if let Some([hx, hy, hw, hh]) = d.render_area_hint.filter(|_| !core.imports.non_coherent_host_import) {
              let mut has_target = false;
              let mut safe = !pass.resolving;
              if safe {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 57232732d91734fb41c5ab9e12c2eecd57e27f47..2ac6c3a77a559f8c3487be01c76a154d5c74ec64 100644
+index bcbb44125c451115d92f57c64fa8d33d14421a58..93a07a9fb274bbd324b7755d986224638487eccb 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -5897,7 +5897,30 @@ impl Made {

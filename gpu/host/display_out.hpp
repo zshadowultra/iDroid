@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "diagnostics/b1p_shared.h"
+#include "display_gate.hpp"
 #include "display_link.h"
 
 class DisplayOut {
@@ -73,6 +74,7 @@ class DisplayOut {
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
+  int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
 
   // Hardware AChoreographer VSync state delivered by Android ('IDVS').
   uint64_t last_vsync_ns() const { return last_vsync_ns_.load(std::memory_order_acquire); }
@@ -86,6 +88,12 @@ class DisplayOut {
     std::unique_lock<std::mutex> hold(lock_);
     return vsync_changed_.wait_for(hold, std::chrono::milliseconds(timeout_ms),
                                    [&] { return vsync_seq_ > after_seq; });
+  }
+
+  // Waits up to `timeout` while a compatible app explicitly reports no visible display
+  // surface, waking immediately when the surface returns or the link falls back.
+  bool wait_until_showing(std::chrono::milliseconds timeout) {
+    return gate_.wait_until_showing(timeout);
   }
 
   // Whether the app shows what is presented now (lock-free hot check).
@@ -183,6 +191,7 @@ class DisplayOut {
         held_clear();  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
         update_showing_atomic();
+        sync_gate_locked();
       }
       drop = take_fallback_buffers_locked(discard);
     }
@@ -372,6 +381,10 @@ class DisplayOut {
     }
   }
 
+  void sync_gate_locked() {
+    gate_.set_state(DisplayGate::classify(link_ >= 0, retired_, showing_, hidden_by_app_));
+  }
+
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
     for (;;) {
@@ -399,6 +412,7 @@ class DisplayOut {
         std::lock_guard<std::mutex> hold(lock_);
         link_ = sv[0];
         update_showing_atomic();
+        sync_gate_locked();
       }
       for (;;) {
         DisplayPacket p;
@@ -453,7 +467,9 @@ class DisplayOut {
             release_fences_ = compatible && p.b != 0;
             if (showing && !showing_) reset_counts_locked(0);
             showing_ = showing;
+            hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
             update_showing_atomic();
+            sync_gate_locked();
           } else if (p.magic == kDisplayVsync) {
             const uint64_t ts = (static_cast<uint64_t>(p.b) << 32) | p.a;
             last_vsync_ns_.store(ts, std::memory_order_release);
@@ -465,6 +481,13 @@ class DisplayOut {
             thermal_status_.store(p.a, std::memory_order_release);
             trim_level_.store(p.b, std::memory_order_release);
             cb = on_pressure_;
+          } else if (p.magic == kDisplayRefresh) {
+            int64_t period_ns = 0;
+            if (display_parse_refresh_packet(&p, &period_ns) &&
+                display_period_ns_.exchange(period_ns, std::memory_order_relaxed) != period_ns) {
+              say_("the display: live refresh %.1f Hz (%lld ns)", 1e9 / static_cast<double>(period_ns),
+                   static_cast<long long>(period_ns));
+            }
           }
         }
         if (fence >= 0) close(fence);
@@ -479,12 +502,15 @@ class DisplayOut {
         if (showing_) say_("the display: the app is gone");
         link_ = -1;
         showing_ = false;
+        hidden_by_app_ = false;
         release_fences_ = false;
+        display_period_ns_.store(0, std::memory_order_relaxed);
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
         retired = retired_ = (held_count_ > 0);
         update_showing_atomic();
+        sync_gate_locked();
         image_released_.notify_one();
       }
       release_buffers(drop);
@@ -553,6 +579,8 @@ class DisplayOut {
   std::string relay_;
   bool panvk_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
+  DisplayGate gate_;
+  std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
 
   std::mutex lock_;  // all below unless atomic
   std::condition_variable vsync_changed_;
@@ -562,6 +590,7 @@ class DisplayOut {
   uint64_t vsync_seq_ = 0;
   int link_ = -1;
   bool showing_ = false;
+  bool hidden_by_app_ = false;  // compatible app explicitly sent kDisplayShowing(0)
   bool release_fences_ = false;
   bool retired_ = false;
   std::atomic<bool> hidden_{false};  // the app layer is hidden (hide), until the next present

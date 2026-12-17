@@ -55,7 +55,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--affinity auto|off] [--low-ram] [--stat-cache 0|1] [--fast-launch 0|1] "
           "[--patch-cache DIR] [--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
@@ -116,6 +116,7 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
+  bool sileo_enabled = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -204,11 +205,18 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--fast-launch") && i + 1 < argc) fast_launch_enabled = atoi(argv[++i]) != 0;
     else if (!strcmp(argv[i], "--patch-cache") && i + 1 < argc) patch_cache = argv[++i];
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
+    else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();
+  proc::g_sileo_enabled = sileo_enabled;
+  proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
+  if (sileo_enabled) {
+    envs[0] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
+  }
   envs[nenv] = nullptr;
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
@@ -301,6 +309,7 @@ int main(int argc, char** argv) {
   b1p::begin_stage(b1p::shared_arena_init);
   shm::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
+  hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   const uint64_t arena_end = b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time;
   b1p::observe(b1p::shared_arena_init_end, arena_end);
@@ -327,6 +336,7 @@ int main(int argc, char** argv) {
   b1p::observe(b1p::guest_initial_process_begin, b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time);
   proc::init_first(first_pid);
   b1p::observe(b1p::guest_initial_process_started, b1p::enabled() ? b1p::monotonic_us() : b1p::missing_time);
+  proc::load_tweak_daemons();
   fileport::init();
   memobj::init();
   iosurface::init();

@@ -459,6 +459,27 @@ public final class SetupActivity extends Activity {
         return Gpu.cpuAllowed(this, Kernel.home(this));
     }
 
+    /**
+     * The way to chooseCpu, as the page's last and least word: a small line under all the
+     * step says, not a button beside its verdict. There for who looks for it, and nothing
+     * that reads as the next thing to press.
+     */
+    private void offerCpu() {
+        TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);
+        link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+        link.setAlpha(0.7f);
+        link.setPadding(0, dp(32), 0, dp(16));  // apart from what is above, and tall enough to touch
+        link.setOnClickListener(v -> chooseCpu());
+    }
+
+    /**
+     * To who had iOS running here before: why it does not start now. Versions before drew on
+     * the CPU without asking, and the system that worked yesterday is refused today.
+     */
+    private void sayWhatChanged() {
+        if (Kernel.hasFirmware(this)) text(body, words(getText(R.string.gpu_required_before)), 15, WHITE);
+    }
+
     /** Seconds before CPU rendering can be confirmed: the time its dialog takes to read. */
     private static final int CPU_CONFIRM_SECONDS = 8;
 
@@ -474,6 +495,13 @@ public final class SetupActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.gpu_cpu_confirm, (d, which) -> {
                     Gpu.chooseCpu(this, true);
+                    if (bootRefused()) {
+                        // A system that was set up and in use: it starts, with no more of the
+                        // guide to go through, which was gone through when it was installed.
+                        startActivity(new Intent(this, MainActivity.class));
+                        finish();
+                        return;
+                    }
                     if (!probing) gpu = null;  // asked again: a host for the wallpapers alone now counts
                     render();
                 })
@@ -530,8 +558,9 @@ public final class SetupActivity extends Activity {
                 if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             } else {
                 item(R.string.gpu_title, getString(R.string.gpu_required_android), RED);
+                sayWhatChanged();
                 offerCancelDownload();
-                flat(button(body, getString(R.string.gpu_cpu_anyway), v -> chooseCpu()));
+                offerCpu();
                 next.setEnabled(false);
             }
             return;
@@ -567,6 +596,7 @@ public final class SetupActivity extends Activity {
         int color = blocked ? RED : outcome == Gpu.Probe.YES || outcome == Gpu.Probe.APPS ? GREEN
                 : outcome == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;
         item(R.string.gpu_title, getString(what), color);
+        if (blocked) sayWhatChanged();
         if (outcome == Gpu.Probe.NO_HOST || outcome == Gpu.Probe.REFUSED) {
             if (blocked) text(body, getString(R.string.gpu_required_report), 14, GREY);
             else if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
@@ -592,7 +622,7 @@ public final class SetupActivity extends Activity {
         }
         if (blocked) {
             offerCancelDownload();
-            flat(button(body, getString(R.string.gpu_cpu_anyway), v -> chooseCpu()));
+            offerCpu();
             next.setEnabled(false);
         }
     }
