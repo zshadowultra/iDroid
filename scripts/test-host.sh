@@ -293,7 +293,7 @@ CPP
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
   link_test displaygatetest tests/host/displaygatetest.cpp
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
-  link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
+  link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/b1p_shared.o" "$OBJ/proc.o" "$OBJ/procstub.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
   wait_pool
   rm -rf "$OBJ"
