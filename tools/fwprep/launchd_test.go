@@ -517,7 +517,7 @@ func TestWeatherLaunchEvents(t *testing.T) {
 				job["LaunchEvents"] = map[string]any{"example": true}
 			}
 			jobs := map[string]any{"weather": job}
-			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
+			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch, false, false)
 			_, kept := job["LaunchEvents"]
 			if kept != (hasEvents && !watch) || job["RunAtLoad"] != nil || job["KeepAlive"] != nil {
 				t.Errorf("watch=%t hasEvents=%t: unexpected weather job %#v", watch, hasEvents, job)
@@ -1322,7 +1322,7 @@ func TestSearchdAndRapportdReenabled(t *testing.T) {
 			},
 		},
 	}
-	pruneLaunchdDocFor(watchDoc, true)
+	pruneLaunchdDocFor(watchDoc, true, false, false)
 	if len(watchDoc["LaunchDaemons"].(map[string]any)) != 0 {
 		t.Errorf("watchOS kept searchd/rapportd in launchd.plist: %#v", watchDoc["LaunchDaemons"])
 	}
@@ -3118,7 +3118,7 @@ func TestAlertDaemonsStartWithTheSystem(t *testing.T) {
 			job := map[string]any{"Label": label, "MachServices": map[string]any{"x": true},
 				"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 			jobs := map[string]any{label: job}
-			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
+			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch, false, false)
 			want := !watch && (label == "com.apple.remindd" || label == "com.apple.mobiletimerd")
 			if jobs[label] == nil || (job["RunAtLoad"] == true) != want || job["KeepAlive"] != nil ||
 				job["LaunchEvents"] != nil || job["MachServices"] == nil {

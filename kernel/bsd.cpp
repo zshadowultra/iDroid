@@ -1246,7 +1246,7 @@ Sys do_fcntl(const uint64_t* a) {
       if (fstat(fd, &st)) return Sys::fail(d::err(errno));
       // Use the guest volume's block size (fill_statfs), independent of
       // the host page size. Linux would silently zero a partial block.
-      if (!S_ISREG(st.st_mode) || fd_is_disk(fd, &st) || range.reserved || range.offset < 0 || range.length < 0 ||
+      if (!S_ISREG(st.st_mode) || iokit::fd_is_disk(fd, &st) || range.reserved || range.offset < 0 || range.length < 0 ||
           range.offset > INT64_MAX - range.length || (range.offset | range.length) % 4096)
         return Sys::fail(d::EINVAL_);
       if (!range.length || range.offset >= st.st_size) return Sys::ok();

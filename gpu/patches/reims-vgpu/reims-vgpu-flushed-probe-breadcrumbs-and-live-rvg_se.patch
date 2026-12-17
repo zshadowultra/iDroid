@@ -20,10 +20,10 @@ Signed-off-by: iDroid Performance Engine <dev@idroid.dev>
  1 file changed, 22 insertions(+), 7 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index e38fb30b487ed4e782918630cf5312b85522770b..63232da79f5990ac1424d26e16b4a4f73c417c4c 100644
+index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..d192d4d35ade00a4c0885d9fea76d98835ca6f13 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2515,13 +2515,15 @@ pub enum Unopened {
+@@ -2523,13 +2523,15 @@ pub enum Unopened {
  impl Unopened {
      /// Counts the refusal at `sel` ([`super::unbuilt::rt_refused_create`]); its kind.
      pub fn refuse(&self, sel: &'static str) -> RtRefusal {
@@ -46,7 +46,7 @@ index e38fb30b487ed4e782918630cf5312b85522770b..63232da79f5990ac1424d26e16b4a4f7
          match self {
              Unopened::Rt(error) => rt_refused_create(sel, error),
              Unopened::NoDevice(why) => {
-@@ -2533,6 +2535,13 @@ impl Unopened {
+@@ -2541,6 +2543,13 @@ impl Unopened {
      }
  }
  
@@ -60,7 +60,7 @@ index e38fb30b487ed4e782918630cf5312b85522770b..63232da79f5990ac1424d26e16b4a4f7
  impl From<rt::Error> for Unopened {
      fn from(error: rt::Error) -> Unopened {
          Unopened::Rt(error)
-@@ -2624,6 +2633,12 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -2632,6 +2641,12 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
      // the VM's device alone holds the guest's memory, so `shared_options`, which the stage
      // helper's device takes too, leaves it out.
      options.host_memory_limit = host_memory_limit;

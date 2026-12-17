@@ -63,8 +63,6 @@ Runtime-only-export-SYNC_FD-when-timeline-WAIT_ANY-b.patch
 Runtime-fix-ARM-Mali-black-tiles-and-fast-scroll-cor.patch
 Runtime-name-the-pipelines-a-traced-pass-binds-and-k.patch
 Translator-a-two-plane-sample-takes-Metal-s-nearest-.patch
-Translator-a-slot-s-extended-range-decode-runs-only-.patch
-Translator-a-slot-s-extended-range-decode-is-made-in.patch
 metal2vulkan-runtime-background-idle-Vulkan-PSO-pre-.patch
 Liquid-Glass-blur-attachment-policy-and-the-TBDR-poo.patch
 Negotiate-optional-capabilities-for-Mali-and-other-m.patch
@@ -80,5 +78,3 @@ metal2vulkan-runtime-Larp-v1.3.0-scoped-BLAKE3-cache.patch
 metal2vulkan-runtime-declare-all-ported-modules-and-.patch
 metal2vulkan-runtime-tiered-mobile-floor-dynamic-des.patch
 metal2vulkan-runtime-generalize-zero-copy-non-cohere.patch
-metal2vulkan-runtime-wire-typed-null-pool-Three-Pool.patch
-metal2vulkan-runtime-prove-Vulkan-floor-and-Liquid-G.patch

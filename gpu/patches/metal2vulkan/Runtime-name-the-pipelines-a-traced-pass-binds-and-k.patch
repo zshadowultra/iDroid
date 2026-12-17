@@ -21,10 +21,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 23 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
-index 1c46ca3b25a1af7f3a2da5fe27b163d00d5fe13f..910c464a711a57405a1ba89298b62e1365d29185 100644
+index 62b419300ff0bccd345dcf3c130eb4768b725715..1da0473bcc83fb71aafa37c8d48578fd95aef3a6 100644
 --- a/crates/metal2vulkan-runtime/src/pass_trace.rs
 +++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
-@@ -140,6 +140,17 @@ impl Trace {
+@@ -150,6 +150,17 @@ impl Trace {
          }
      }
  
@@ -43,10 +43,10 @@ index 1c46ca3b25a1af7f3a2da5fe27b163d00d5fe13f..910c464a711a57405a1ba89298b62e13
          if self.open {
              self.spans.last_mut().unwrap().interrupts += 1;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..a58e5d94e6ee9ecbf956c759d3cfddf10dea19f4 100644
+index 757c1c1b3ffdcd6d78f4d8cb31b888f79293d186..0366546a767e15a0474b29131900166a98aef97a 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3578,6 +3578,10 @@ impl RenderCompiled {
+@@ -3582,6 +3582,10 @@ impl RenderCompiled {
          if made.is_err() {
              eprintln!("metal2vulkan: pipeline not made: {}", described());
          }
@@ -57,7 +57,7 @@ index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..a58e5d94e6ee9ecbf956c759d3cfddf1
          made
      }
  }
-@@ -3641,7 +3645,10 @@ fn stage_module(
+@@ -3645,7 +3649,10 @@ fn stage_module(
      if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {
          use ash::vk::Handle as _;
          let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -70,13 +70,13 @@ index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..a58e5d94e6ee9ecbf956c759d3cfddf1
      }
      Ok(Module {
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..e37a8fde3e9ecba2809210a061d1265efda40734 100644
+index 05ece870dc5759fb78e152e8fde8b4aa8a75a0fc..1828f632cb8980fc255e9405a2f519ff6b410026 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -4868,6 +4868,10 @@ impl RenderCommandEncoder {
-         }
-         self.wrote |= writes_memory;
-         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+@@ -5030,6 +5030,10 @@ impl RenderCommandEncoder {
+         // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
+         self.in_place_unflagged |= own_inputs && !inputs;
+         self.fetch_tail = separate_fetches;
 +        if let Some(trace) = building.pass_trace() {
 +            use ash::vk::Handle as _;
 +            trace.pipeline(pipeline.as_raw());
