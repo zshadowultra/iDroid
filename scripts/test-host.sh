@@ -197,6 +197,11 @@ void hostlink::torch_before_fork() {}
 void hostlink::torch_after_fork(bool) {}
 bool kevent::watch_network(int) { return false; }
 void ipc::task_destroy(int, int32_t) {}
+namespace trap {
+void open_before_fork() {}
+void open_after_fork(bool) {}
+void reset_fd_slots_after_fork() {}
+}
 }
 CPP
   cat > "$OBJ/keventprocstub.cpp" <<'CPP'
