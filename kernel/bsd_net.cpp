@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -55,6 +56,17 @@ bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
+
+// NetworkLink writes Inet6Address.getHostAddress(), whose zone can be a
+// decimal host interface index or an interface name.
+uint32_t dns_scope_id(const char* zone) {
+  const char* end = zone + strlen(zone);
+  unsigned index = 0;
+  auto [ptr, ec] = std::from_chars(zone, end, index);
+  if (ptr != end) return if_nametoindex(zone);
+  return ec == std::errc{} && index <= INT_MAX ? index : 0;
+}
+
 namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
@@ -1524,6 +1536,12 @@ bool inet_udp(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
 }
 
+// A stale probe describes the name only until the next bind. Keep the probe
+// and unlink together with respect to binders and other closers across fork.
+shm::Lock& lo_lock() {
+  return *static_cast<shm::Lock*>(proc::shared_slot("loopback", sizeof(shm::Lock)));
+}
+
 // A name left by a socket that is gone: nothing answers a connect to it.
 bool lo_stale(const sockaddr_un& un, socklen_t len) {
   int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -1563,6 +1581,7 @@ int lo_convert(int fd, uint32_t port) {
       p = 49152 + r % 16384;
     }
     if (!lo_name(p, &un, &len, dir)) { error = errno; break; }
+    shm::Hold hold(lo_lock());
     if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = p; break; }
     if ((error = errno) != EADDRINUSE) break;
     if (lo_stale(un, len) && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
@@ -1884,6 +1903,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     uint8_t payload[24]{};
   };
   std::vector<HostCmsg> items;
+  bool have_tos = false;
 
   for (uint32_t at = 0; at + kDarwinCmsgHeader <= len;) {
     uint32_t clen;
@@ -1900,6 +1920,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
       for (uint32_t i = 0; i < count; ++i) {
         int fd;
         memcpy(&fd, cdata + 4 * i, 4);
+        if (is_open_receiver(fd)) return d::EBADF_;
         if (torch::is_writable_fd(fd)) return d::EPERM_;
         fds.push_back(fd);
       }
@@ -1912,14 +1933,25 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
       ifidx = guest_ifindex_to_host(ifidx);
       memcpy(hc.payload, &ifidx, 4);
       items.push_back(hc);
-    } else if (level == IPPROTO_IP && (type == kDarwinIpTtl || type == kDarwinIpTos)) {
+    } else if (level == IPPROTO_IP && type == kDarwinIpTos) {
+      // XNU's ip_tos_from_control uses the first integer's low byte. A
+      // socket-wide option would also mark unrelated sends on this socket.
+      if (!have_tos && dlen == sizeof(int)) {
+        int val;
+        memcpy(&val, cdata, sizeof val);
+        val &= 0xff;
+        HostCmsg hc{IPPROTO_IP, IP_TOS, sizeof(int)};
+        memcpy(hc.payload, &val, sizeof val);
+        items.push_back(hc);
+        have_tos = true;
+      }
+    } else if (level == IPPROTO_IP && type == kDarwinIpTtl) {
       if (dlen != 1 && dlen != 4) return d::EINVAL_;
       int val = 0;
       if (dlen == 1) val = cdata[0];
       else memcpy(&val, cdata, 4);
-      if (type == kDarwinIpTtl ? (val <= 0 || val > 255) : (val < 0 || val > 255))
-        return d::EINVAL_;
-      HostCmsg hc{IPPROTO_IP, type == kDarwinIpTtl ? IP_TTL : IP_TOS, sizeof(int)};
+      if (val <= 0 || val > 255) return d::EINVAL_;
+      HostCmsg hc{IPPROTO_IP, IP_TTL, sizeof(int)};
       memcpy(hc.payload, &val, sizeof val);
       items.push_back(hc);
     } else if (level == IPPROTO_IPV6 &&
@@ -1986,6 +2018,10 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
   const uint8_t rmask = get_recv_cmsg_mask(fd);
+  // Collect IPv4 fields before emitting them in XNU ip_savecontrol order,
+  // independently of Linux's control-message order.
+  uint8_t pkt[12] = {}, sdl[20] = {}, v4m = 0;
+  int ttl = -1, tos = -1;
   auto emit_cmsg = [&](int32_t level, int32_t type, const void* payload, uint32_t plen) {
     uint32_t clen = kDarwinCmsgHeader + plen;
     if (room < at + clen) {
@@ -2020,18 +2056,14 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       at = std::min(room, darwin_cmsg_align(clen) + at);
     } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == kLinuxIpPktInfo &&
                c->cmsg_len >= CMSG_LEN(12)) {
-      uint8_t pkt[12];
       memcpy(pkt, CMSG_DATA(c), 12);
       uint32_t ifidx = 0;
       memcpy(&ifidx, pkt, 4);
       uint32_t gif = ifidx != 0 ? host_ifindex_to_guest(ifidx) : kInterfaceIndex;
       if (ifidx != 0) memcpy(pkt, &gif, 4);
-      uint8_t v4m = rmask & (kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
+      v4m = rmask & (kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       if (!v4m) v4m = kRecvIpPktInfo;
-      if (v4m & kRecvIpPktInfo) emit_cmsg(IPPROTO_IP, kDarwinIpPktInfo, pkt, 12);
-      if (v4m & kRecvIpDstAddr) emit_cmsg(IPPROTO_IP, kDarwinIpRecvDstAddr, pkt + 8, 4);
       if (v4m & kRecvIpIf) {
-        uint8_t sdl[20] = {};
         sdl[0] = 20;
         sdl[1] = 18;  // AF_LINK (XNU bsd/net/if_dl.h)
         uint16_t sdl_idx = static_cast<uint16_t>(gif);
@@ -2045,7 +2077,6 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
         sdl[5] = nlen;
         sdl[6] = 0;
         memcpy(sdl + 8, nm, nlen);
-        emit_cmsg(IPPROTO_IP, kDarwinIpRecvIf, sdl, 20);
       }
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6PktInfo &&
                c->cmsg_len >= CMSG_LEN(20)) {
@@ -2066,12 +2097,10 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       // XNU ip_savecontrol emits IP_RECVTTL (24) with a 1-byte u_char TTL payload.
       int ttl_val = 0;
       memcpy(&ttl_val, CMSG_DATA(c), sizeof ttl_val);
-      uint8_t ttl_u8 = static_cast<uint8_t>(ttl_val);
-      emit_cmsg(IPPROTO_IP, kDarwinIpRecvTtl, &ttl_u8, 1);
+      ttl = static_cast<uint8_t>(ttl_val);
     } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS &&
                c->cmsg_len >= CMSG_LEN(1)) {
-      uint8_t tos_u8 = *reinterpret_cast<const uint8_t*>(CMSG_DATA(c));
-      emit_cmsg(IPPROTO_IP, kDarwinIpRecvTos, &tos_u8, 1);
+      tos = *reinterpret_cast<const uint8_t*>(CMSG_DATA(c));
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6HopLimit &&
                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       uint8_t v6h = rmask & (kRecvIpv6HopLimit | kRecvIpv62292Hop);
@@ -2082,6 +2111,32 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       emit_cmsg(IPPROTO_IPV6, kDarwinIpv6Tclass, CMSG_DATA(c), 4);
     }
+  }
+  // XNU copyout_control copies a byte prefix of each aligned record. Exhausting
+  // the buffer at a record boundary stops before the next record; only a cut
+  // within a record sets MSG_CTRUNC. SCM_RIGHTS above still needs whole fd slots.
+  auto emit_ipv4 = [&](int32_t type, const void* payload, uint32_t plen) {
+    if (at == room) return;
+    const uint32_t header[] = {kDarwinCmsgHeader + plen, IPPROTO_IP, static_cast<uint32_t>(type)};
+    uint8_t record[32] = {};  // Largest IPv4 payload here is the 20-byte sockaddr_dl.
+    memcpy(record, header, sizeof header);
+    memcpy(record + sizeof header, payload, plen);
+    uint32_t space = darwin_cmsg_align(header[0]);
+    uint32_t n = std::min(room - at, space);
+    memcpy(dst + at, record, n);
+    at += n;
+    if (n < space) *truncated = true;
+  };
+  if (v4m & kRecvIpDstAddr) emit_ipv4(kDarwinIpRecvDstAddr, pkt + 8, 4);
+  if (v4m & kRecvIpIf) emit_ipv4(kDarwinIpRecvIf, sdl, sizeof sdl);
+  if (ttl >= 0) {
+    uint8_t value = static_cast<uint8_t>(ttl);
+    emit_ipv4(kDarwinIpRecvTtl, &value, 1);
+  }
+  if (v4m & kRecvIpPktInfo) emit_ipv4(kDarwinIpPktInfo, pkt, sizeof pkt);
+  if (tos >= 0) {
+    uint8_t value = static_cast<uint8_t>(tos);
+    emit_ipv4(kDarwinIpRecvTos, &value, 1);
   }
   if (msg.msg_flags & MSG_CTRUNC) *truncated = true;
   return at;
@@ -2179,6 +2234,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
     bool dgram = local_dgram(fd);
     bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
+    if (h.name && !lo_routed(peer) && global_ipv6_unreachable(fd, peer.ptr())) {
+      return Sys::fail(d::err(ENETUNREACH));
+    }
     if (h.control && h.control_len && !lo_udp) {
       if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
@@ -2473,12 +2531,29 @@ Sys advisory_option(const uint64_t* a, bool get) {
 // XNU truncates a socket option to the caller's buffer, including a zero-length
 // request. Use copyout for both objects: neither pointer need be aligned or writable.
 template <typename T>
-Sys option_result(const uint64_t* a, const T& value) {
-  socklen_t n = 0;
-  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+Sys option_result(const uint64_t* a, const T& value, socklen_t n) {
   n = std::min<socklen_t>(n, sizeof value);
   if ((n && !copy_out(a[3], &value, n)) || !copy_out(a[4], &n, sizeof n)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
+}
+
+template <typename T>
+Sys option_result(const uint64_t* a, const T& value) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  return option_result(a, value, n);
+}
+
+// XNU getsockopt / sogetoptlock: read the length before consuming SO_ERROR,
+// even though the value copyout may be short, empty or fail. Translate the
+// full host errno before returning its requested prefix.
+Sys socket_error(int fd, const uint64_t* a) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  int value = 0;
+  socklen_t size = sizeof value;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  return option_result(a, value ? d::err(value) : 0, n);
 }
 
 // SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
@@ -2732,12 +2807,42 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
     return advisory_option(a, get);
   }
+  // Local (AF_UNIX) peer PID: Darwin SOL_LOCAL (0), LOCAL_PEERPID (2) returns the peer's
+  // guest PID translated from Linux SO_PEERCRED.
+  if (domain == AF_UNIX && get && level == 0 && opt == 2) {
+    if (!a[3] || !a[4]) return Sys::fail(d::EFAULT_);
+    uint32_t cap = 0;
+    if (!copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
+    if (cap < sizeof(int32_t)) return Sys::fail(d::EINVAL_);
+    ucred peer{};
+    socklen_t peer_len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0) return Sys::fail(d::err(errno));
+    int32_t gpid = peer.pid > 0 ? proc::guest_pid_of(peer.pid) : -1;
+    if (gpid <= 0) return Sys::fail(d::ESRCH_);
+    uint32_t out_len = sizeof gpid;
+    if (!copy_out(a[3], &gpid, sizeof gpid) || !copy_out(a[4], &out_len, sizeof out_len))
+      return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
   // such as libuv use it to decide how those descriptors carry stdio.
   const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
   const bool route_type = type_query && net_route_fd(fd);
-  if (domain != AF_INET && domain != AF_INET6 &&
+  // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
+  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0.
+  if (get && domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+    int value = 0;
+    socklen_t size = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &value, &size) < 0)
+      return Sys::fail(d::err(errno));
+    return option_result(a, value);
+  }
+  // Local sockets also have real send/receive deadlines and readable data.
+  // Use the same Darwin timeval and SO_NREAD conversions as Internet sockets.
+  const bool local_io = domain == AF_UNIX && level == 0xffff &&
+                        (opt == 0x1005 || opt == 0x1006 || (get && opt == 0x1020));
+  if (domain != AF_INET && domain != AF_INET6 && !local_io &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.
     return advisory_option(a, get);
@@ -2832,7 +2937,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoRcvLowat: opt = SO_RCVLOWAT; break;
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
       case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
-      case kSoError: opt = SO_ERROR; break;
+      case kSoError:
+        if (get) return socket_error(fd, a);
+        opt = SO_ERROR;
+        break;
       case kSoType: opt = SO_TYPE; break;
       case kSoNread:
       case kSoNwrite:
@@ -3207,7 +3315,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     *len = sizeof type;
     return Sys::ok();
   }
-  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || policy) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
@@ -3216,15 +3324,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       value = 1;
     } else if (policy) {
       value = 0;
-    } else if (out_if) {
+    } else {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
       if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
-    } else {
-      if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
-      if (value) value = d::err(value);
     }
     *gp<int>(a[3]) = value;
     return Sys::ok();
@@ -3304,11 +3409,58 @@ NecpDescriptor* necp_descriptor(int fd) {
   return nullptr;
 }
 
+// NetworkLink holds an exclusive POSIX lock on network-dns.lock while its
+// ConnectivityManager callbacks are registered. If the Android panel exits
+// while the guest outlives it, the OS immediately releases the lock so stale
+// network-dns snapshots never override a later network or Private DNS change.
+bool dns_publisher_alive() {
+  char lock_path[path::kMax + 32];
+  snprintf(lock_path, sizeof lock_path, "%s/../network-dns.lock", path::root());
+  int fd = open(lock_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct flock fl{};
+  fl.l_type = F_RDLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = 0;
+  fl.l_len = 0;
+  bool alive = fcntl(fd, F_GETLK, &fl) == 0 && fl.l_type == F_WRLCK;
+  close(fd);
+  return alive;
+}
+
+// Verify that the published network-v4 snapshot matches the active IPv4 source
+// so a network handover before NetworkLink runs cannot expose the previous
+// network's plaintext DNS resolvers. When network-v4 is empty (IPv6-only
+// cellular with a stacked 464XLAT CLAT link), accept only the RFC 7335 CLAT
+// source prefix 192.0.0.0/29.
+bool network_v4_matches_source() {
+  uint32_t src = net_ipv4_source();
+  if (src == 0) return false;
+  char v4_path[path::kMax + 32];
+  snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
+  FILE* f = fopen(v4_path, "rb");
+  if (!f) return false;
+  uint32_t rec[4];
+  bool saw_any = false;
+  bool matched = false;
+  while (fread(rec, sizeof rec, 1, f) == 1) {
+    saw_any = true;
+    if (rec[0] == src) {
+      matched = true;
+      break;
+    }
+  }
+  fclose(f);
+  if (matched) return true;
+  return !saw_any && (ntohl(src) & 0xFFFFFFF8u) == 0xC0000000u;
+}
+
 // NetworkLink atomically renames network-v4 into place, including when
 // Android loses its default network. Watch the containing directory, not
 // the replaced inode. The kevent timer thread also samples the route in
 // case the panel is absent or has stopped publishing.
 size_t read_host_dns4_list(uint32_t out[4]) {
+  if (!dns_publisher_alive() || !network_v4_matches_source()) return 0;
   size_t n = 0;
   char dns_path[path::kMax + 32];
   snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
@@ -3399,12 +3551,12 @@ void refresh_route() {
       g_route_last_source = 0;
     }
   }
+  // A VPN can take the default path or update active DNS servers without going down.
+  // Compute the DNS digest once outside descriptor locks so clients re-evaluate immediately.
+  const uint32_t dns_hash = up ? host_dns4_hash() : 0;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    // A VPN can take the default path or update active DNS servers without going down.
-    // Compare source and DNS digest so clients re-evaluate immediately.
-    const uint32_t dns_hash = up ? host_dns4_hash() : 0;
     if (up == state.up && source == state.source && dns_hash == state.dns_hash) continue;
     state.up = up;
     state.source = source;
@@ -3614,7 +3766,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     uint32_t scope = 0;
     if (char* pct = strchr(ip, '%')) {
       *pct = 0;
-      scope = if_nametoindex(pct + 1);
+      scope = dns_scope_id(pct + 1);
       if (!scope) return;
     }
     in6_addr v6{};
@@ -3629,17 +3781,22 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
       ++nservers;
     }
   };
-  // An empty app-published list also carries policy (offline or Private DNS).
+  // An empty app-published list also carries policy (offline or Private DNS),
+  // and a stale file left after panel exit must not override Private DNS either.
   // Only a standalone root without the app's file uses /etc/resolv.conf.
   char dns_path[path::kMax + 32];
   snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
-  if (FILE* f = fopen(dns_path, "r")) {
-    char line[128];
-    while (nservers < 4 && fgets(line, sizeof line, f)) {
-      char ip[96];
-      if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+  if (access(dns_path, F_OK) == 0) {
+    if (dns_publisher_alive()) {
+      if (FILE* f = fopen(dns_path, "r")) {
+        char line[128];
+        while (nservers < 4 && fgets(line, sizeof line, f)) {
+          char ip[96];
+          if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+        }
+        fclose(f);
+      }
     }
-    fclose(f);
   } else if (errno == ENOENT) {
     if (FILE* f = fopen("/etc/resolv.conf", "r")) {
       char line[256];
@@ -3979,7 +4136,78 @@ void net_lo_closed(int port) {
   LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len, dir) && lo_stale(un, len)) unlink(un.sun_path);
+  if (port < 0 || !lo_name(static_cast<uint32_t>(port), &un, &len, dir)) return;
+  shm::Hold hold(lo_lock());
+  if (lo_stale(un, len)) unlink(un.sun_path);
+}
+
+// Active host IPv4 DNS servers published by NetworkLink (up to 4 network-byte-order uint32_t
+// entries). Empty when offline, on standalone Linux hosts, or when Android Private DNS is active.
+Sys dns4(const uint64_t* a) {
+  if (a[4]) return Sys::fail(d::EPERM_);
+  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint32_t addrs[4] = {};
+  uint64_t bytes = static_cast<uint64_t>(read_host_dns4_list(addrs)) * sizeof(uint32_t);
+  if (!a[2]) return copy_out(a[3], &bytes, sizeof bytes) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  uint64_t cap = 0;
+  if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  uint64_t n = std::min(cap, bytes);
+  if (n && !copy_out(a[2], addrs, n)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(a[3], &bytes, sizeof bytes)) return Sys::fail(d::EFAULT_);
+  return cap < bytes ? Sys::fail(d::ENOMEM_) : Sys::ok();
+}
+
+// Parse a connected Android dnsproxyd stream after sending a getaddrinfo query.
+// Presence, flags, family, type, protocol, address length, and canon_len are big-endian;
+// the sockaddr payload itself is native. Drains ai_canonname and non-IPv4 records cleanly.
+bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
+                            size_t stage_cap, size_t* out_len) {
+  char query[320];
+  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", static_cast<int>(name_len), name) + 1;
+  if (n <= 0 || static_cast<size_t>(n) > sizeof query) return false;
+  auto recv_exact = [&](void* dst_buf, size_t want) -> bool {
+    auto* p = static_cast<uint8_t*>(dst_buf);
+    size_t got = 0;
+    while (got < want) {
+      ssize_t r = recv(fd, p + got, want - got, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) return false;
+      got += static_cast<size_t>(r);
+    }
+    return true;
+  };
+  auto discard_exact = [&](size_t want) -> bool {
+    uint8_t scratch[128];
+    while (want > 0) {
+      size_t chunk = std::min(want, sizeof scratch);
+      if (!recv_exact(scratch, chunk)) return false;
+      want -= chunk;
+    }
+    return true;
+  };
+  char status[4];
+  if (send(fd, query, n, MSG_NOSIGNAL) != n || !recv_exact(status, 4) || memcmp(status, "222", 4) != 0)
+    return false;
+  uint32_t present = 0;
+  while (recv_exact(&present, sizeof present) && present) {
+    uint32_t header[5] = {};
+    if (!recv_exact(header, sizeof header)) break;
+    uint32_t addr_len = ntohl(header[4]);
+    if (addr_len > 1024) break;
+    sockaddr_storage sa{};
+    size_t copy_n = std::min<size_t>(addr_len, sizeof sa);
+    if (copy_n && !recv_exact(&sa, copy_n)) break;
+    if (addr_len > copy_n && !discard_exact(addr_len - copy_n)) break;
+    uint32_t canon_be = 0;
+    if (!recv_exact(&canon_be, sizeof canon_be)) break;
+    uint32_t canon_len = ntohl(canon_be);
+    if (canon_len > 1024 || (canon_len && !discard_exact(canon_len))) break;
+    if (addr_len >= sizeof(sockaddr_in) && sa.ss_family == AF_INET && *out_len + 4 <= stage_cap) {
+      memcpy(stage + *out_len, &reinterpret_cast<const sockaddr_in*>(&sa)->sin_addr, 4);
+      *out_len += 4;
+    }
+  }
+  return true;
 }
 
 // Active host IPv4 DNS servers published by NetworkLink (up to 4 network-byte-order uint32_t

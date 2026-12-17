@@ -35,6 +35,7 @@
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -154,6 +155,7 @@ static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
 static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
+static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static struct FrameAccounting g_accounting;   // guarded by g_lock; committed is atomic
 static int64_t g_frames;                      // buffer transactions submitted (never skipped frames)
@@ -173,7 +175,6 @@ static float g_rate_set;  // what the layer was last told
 static ASurfaceControl* g_cursor_control;
 static AHardwareBuffer* g_cursor_buffer;
 static uint32_t g_cursor_img_w, g_cursor_img_h;
-static int g_cursor_has_buffer;
 static int32_t g_cursor_x, g_cursor_y, g_cursor_w, g_cursor_h;
 static uint32_t g_cursor_panel_w, g_cursor_panel_h;
 static int g_cursor_visible;
@@ -194,6 +195,7 @@ static APerformanceHintSession* g_adpf_session = NULL;
 static int32_t g_adpf_tids[kMaxAdpfTids];
 static size_t g_adpf_tid_count = 0;
 static int64_t g_adpf_target_ns = 8333333ll;  // 120 Hz default until guest/display updates rate
+static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
 static AThermalManager* g_thermal_mgr = NULL;
 
 static void update_vsync_active_locked(void) {  // g_lock held
@@ -220,6 +222,13 @@ static void send_pressure_locked(void) {  // g_lock held
   struct DisplayPacket p = {kDisplayPressure, (uint32_t)g_thermal_status, (uint32_t)g_trim_level,
                             compute_effective_glass_permille(), target_hz};
   send(g_client, &p, sizeof p, MSG_NOSIGNAL);
+}
+
+// Never ask ADPF for a shorter work duration than the physical panel's period allows
+// (upstream display-rate clamp, applied to the fork's single unified session).
+static int64_t adpf_clamped_target_ns(int64_t target_ns) {
+  return display_clamp_period_ns(
+      target_ns, display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed)));
 }
 
 // Clean ADPF session lifecycle: tear down stale TIDs when host disconnects and re-create on valid TIDs.
@@ -258,7 +267,8 @@ static void adpf_register_self_tid_locked(int32_t tid) {  // g_lock held
   if (!g_adpf_mgr) g_adpf_mgr = fn_adpf_get_manager();
   if (!g_adpf_mgr) return;
   if (!g_adpf_session) {
-    g_adpf_session = fn_adpf_create_session(g_adpf_mgr, g_adpf_tids, g_adpf_tid_count, g_adpf_target_ns);
+    g_adpf_session = fn_adpf_create_session(g_adpf_mgr, g_adpf_tids, g_adpf_tid_count,
+                                            adpf_clamped_target_ns(g_adpf_target_ns));
     if (!g_adpf_session) {
       // Upstream: a refused session (preferred rate -1) means the power HAL has no hint
       // sessions at all. Log once; creation is retried on the next report.
@@ -278,6 +288,7 @@ static void adpf_register_self_tid_locked(int32_t tid) {  // g_lock held
 
 static void adpf_report_display_locked(int64_t work_ns, int64_t target_ns) {  // g_lock held
   if (!g_adpf_enabled) return;
+  target_ns = adpf_clamped_target_ns(target_ns);
   if (target_ns >= 4000000ll && target_ns <= 50000000ll && target_ns != g_adpf_target_ns) {
     g_adpf_target_ns = target_ns;
     if (g_adpf_session && fn_adpf_update_target) {
@@ -495,12 +506,46 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, 0};
+  const uint32_t flags = (!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u;
+  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, flags};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
   if (sent != (ssize_t)sizeof p) shutdown(g_client, SHUT_RDWR);
   send_pressure_locked();
+}
+
+enum { kFlowFrames = 6 };
+static struct DisplayRefreshState g_display_state;  // active display refresh selection state (g_client_lock)
+static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
+static int64_t g_frame_times[kFlowFrames];          // recent frame arrival timestamps (g_client_lock)
+static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
+
+// True when frames are arriving continuously (>= kFlowFrames in 250 ms, newest within 100 ms).
+static int frames_flowing_locked(int64_t now_ns) {  // g_client_lock held
+  const int64_t newest = g_frame_times[(g_frame_idx + kFlowFrames - 1) % kFlowFrames];
+  const int64_t oldest = g_frame_times[g_frame_idx];
+  return oldest > 0 && (now_ns - newest) <= 100000000LL && (now_ns - oldest) <= 250000000LL;
+}
+
+static void send_display_refresh_locked(void) {  // g_client_lock held
+  const int64_t period_ns = display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed));
+  if (g_client < 0 || period_ns <= 0 || period_ns == g_display_sent_ns) return;
+  struct DisplayPacket p = display_make_refresh_packet(period_ns);
+  ssize_t sent;
+  do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (sent < 0 && errno == EINTR);
+  if (sent == (ssize_t)sizeof p) {
+    g_display_sent_ns = period_ns;
+  } else if (!(sent < 0 && errno == EAGAIN)) {
+    shutdown(g_client, SHUT_RDWR);
+  }
+}
+
+static void send_display_refresh(void) {
+  pthread_mutex_lock(&g_client_lock);
+  send_display_refresh_locked();
+  pthread_mutex_unlock(&g_client_lock);
 }
 
 struct FrameRelease {
@@ -780,8 +825,7 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
 static void set_cursor_state(ASurfaceTransaction* t) {
   if (!g_cursor_control) return;
   const int can_show = g_layer && g_shown && g_on_screen && g_alpha > 0 &&
-                       g_cursor_has_buffer && g_cursor_visible &&
-                       g_width > 0 && g_height > 0 &&
+                       g_cursor_visible && g_width > 0 && g_height > 0 &&
                        g_cursor_panel_w > 0 && g_cursor_panel_h > 0 &&
                        g_cursor_w > 0 && g_cursor_h > 0 &&
                        g_cursor_img_w > 0 && g_cursor_img_h > 0;
@@ -829,6 +873,21 @@ static void set_cursor_state(ASurfaceTransaction* t) {
   ASurfaceTransaction_setZOrder(t, g_cursor_control, 2);
   ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
   ASurfaceTransaction_setBufferAlpha(t, g_cursor_control, g_alpha);
+}
+
+// Called on a new layer or a new image (g_lock held). Until there is a cursor
+// image, leave the cursor out of the panel's per-frame transactions entirely.
+static void attach_cursor_image(void) {
+  if (!g_layer || !g_parent || !g_cursor_buffer) return;
+  if (!g_cursor_control) g_cursor_control = ASurfaceControl_create(g_parent, "iDroid cursor");
+  if (!g_cursor_control) return;
+  ASurfaceTransaction* t = ASurfaceTransaction_create();
+  ASurfaceTransaction_setBuffer(t, g_cursor_control, g_cursor_buffer, -1);
+  ASurfaceTransaction_setBufferTransparency(t, g_cursor_control,
+                                            ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
+  set_cursor_state(t);
+  ASurfaceTransaction_apply(t);
+  ASurfaceTransaction_delete(t);
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
@@ -920,12 +979,16 @@ static void serve(int fd) {
   g_client = fd;
   update_vsync_active_locked();
   ++g_generation;
+  g_display_sent_ns = 0;
+  memset(g_frame_times, 0, sizeof g_frame_times);
+  g_frame_idx = 0;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
   adpf_teardown_locked();  // clean slate for newly connected gpu-host process
   g_layer_shown = 0;
   g_hidden = 0;
   send_showing();
+  send_display_refresh();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
   for (;;) {
@@ -1010,7 +1073,8 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       frame_accounting_received(&g_accounting, b != NULL, g_layer != NULL, skip);
-      if (b && g_layer && !skip) {
+      const int had_frame = b && g_layer;
+      if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
         g_size_changed = 0;
@@ -1020,7 +1084,16 @@ static void serve(int fd) {
         pthread_mutex_unlock(&g_lock);
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
       }
-      // Report display-link frame work through the single unified TGID-1 ADPF session.
+      // Record active frame flow and retry any EAGAIN-deferred kDisplayRefresh once the socket drains.
+      pthread_mutex_lock(&g_client_lock);
+      if (had_frame) {
+        g_frame_times[g_frame_idx] = t0;
+        g_frame_idx = (g_frame_idx + 1) % kFlowFrames;
+      }
+      send_display_refresh_locked();
+      pthread_mutex_unlock(&g_client_lock);
+      // Report display-link frame work through the single unified TGID-1 ADPF session
+      // (its target is clamped to the physical display period in adpf_report_display_locked).
       int64_t dt = mono_ns() - t0;
       if (dt > 0) {
         pthread_mutex_lock(&g_lock);
@@ -1043,6 +1116,9 @@ static void serve(int fd) {
   g_client = -1;
   update_vsync_active_locked();
   ++g_generation;
+  g_display_sent_ns = 0;
+  memset(g_frame_times, 0, sizeof g_frame_times);
+  g_frame_idx = 0;
   // Wake workers holding a duplicate of this socket before we close the connection.
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
@@ -1279,6 +1355,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
           ASurfaceControl_release(new_parent);
           if (new_window) ANativeWindow_release(new_window);
           g_rate_set = 0;
+          g_has_surface = (surface != NULL);
           update_vsync_active_locked();
           pace(0, 0, 0);
           send_showing();
@@ -1288,19 +1365,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
         }
         g_layer->control = control;
         g_layer->holds = 1;
-        g_cursor_control = ASurfaceControl_create(new_parent, "iDroid cursor");
-        if (g_cursor_control && g_cursor_has_buffer && g_cursor_buffer) {
-          ASurfaceTransaction* ct = ASurfaceTransaction_create();
-          ASurfaceTransaction_setBuffer(ct, g_cursor_control, g_cursor_buffer, -1);
-          ASurfaceTransaction_setBufferTransparency(ct, g_cursor_control,
-                                                    ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
-          set_cursor_state(ct);
-          ASurfaceTransaction_apply(ct);
-          ASurfaceTransaction_delete(ct);
-        }
         g_parent = new_parent;
         g_window = new_window;
         g_parent_owned = new_owned;
+        attach_cursor_image();
         if (new_owned) {
           ASurfaceTransaction* t = ASurfaceTransaction_create();
           ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
@@ -1317,6 +1385,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_rate_set = 0;  // a new layer has no rate yet
   }
+  g_has_surface = (surface != NULL);
   update_vsync_active_locked();
   pace(0, 0, 0);
   send_showing();
@@ -1535,16 +1604,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
   g_cursor_buffer = buf;
   g_cursor_img_w = (uint32_t)width;
   g_cursor_img_h = (uint32_t)height;
-  g_cursor_has_buffer = 1;
-  if (g_cursor_control) {
-    ASurfaceTransaction* t = ASurfaceTransaction_create();
-    ASurfaceTransaction_setBuffer(t, g_cursor_control, buf, -1);
-    ASurfaceTransaction_setBufferTransparency(t, g_cursor_control,
-                                              ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
-    set_cursor_state(t);
-    ASurfaceTransaction_apply(t);
-    ASurfaceTransaction_delete(t);
-  }
+  attach_cursor_image();
   pthread_mutex_unlock(&g_lock);
 }
 
@@ -1597,4 +1657,26 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
   }
   close(fd);
   return answers;
+}
+
+// Live presented refresh rate of the physical Android display (bounded by its active mode),
+// used to relax ADPF targets under thermal or power caps without reacting to idle LTPO dips.
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
+    JNIEnv* env, jclass cls, jint display_id, jfloat mode_hz, jfloat live_hz, jboolean capped) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_client_lock);
+  int switched = 0;
+  const float hz = display_update_refresh_state(&g_display_state, display_id, mode_hz, live_hz,
+                                                capped ? 1 : 0, frames_flowing_locked(mono_ns()),
+                                                &switched);
+  if (switched) {
+    memset(g_frame_times, 0, sizeof g_frame_times);
+    g_frame_idx = 0;
+  }
+  if (display_refresh_period_ns(hz) > 0) {
+    atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
+    send_display_refresh_locked();
+  }
+  pthread_mutex_unlock(&g_client_lock);
 }

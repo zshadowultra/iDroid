@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -16,15 +17,16 @@ import (
 // launchdMinimalServicesDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data` or `fwprep job`. The stamp is
-// per profile: switching profiles re-prunes from .orig. v23 adds upstream's
-// biomed/spotlight.IndexAgent re-enable (upstream alone stamped it p1-2-v22)
-// to the fork's per-profile v22 union (which added upstream's homed re-enable,
-// #2364), so roots stamped by either side must re-prune.
+// per profile: switching profiles re-prunes from .orig. v28 is the fork/upstream
+// union: upstream alone reached p1-2-v27 (searchd/rapportd/accessoryd re-enabled,
+// lskdd disabled, remindd/mobiletimerd keep RunAtLoad) and the fork's per-profile
+// v23 kept AccessibilityUIServer/axassetsd minimal-only, so roots stamped by
+// either side (p1-2-v27 or p1-2-v23-*) must re-prune.
 const (
-	launchdPruneVersionStd       = "p1-2-v23-std\n"
-	launchdPruneVersionStdMin    = "p1-2-v23-std-min\n"
-	launchdPruneVersionLowRam    = "p1-2-v23-lowram\n"
-	launchdPruneVersionLowRamMin = "p1-2-v23-lowram-min\n"
+	launchdPruneVersionStd       = "p1-2-v28-std\n"
+	launchdPruneVersionStdMin    = "p1-2-v28-std-min\n"
+	launchdPruneVersionLowRam    = "p1-2-v28-lowram\n"
+	launchdPruneVersionLowRamMin = "p1-2-v28-lowram-min\n"
 )
 
 // launchdPruneVersion is the stamp a standard prune writes.
@@ -92,8 +94,13 @@ var launchdDisabledLabels = []string{
 	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
 	// answer that never comes; locationd makes one on a queue its listener waits on, and
 	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
+	// lskdd (FairPlay Live Streaming Key Delivery Daemon, gated on device-supports-gf2) hits
+	// the same lack of SEP/FairPlay: it exits 92 in a 1s crash loop while launchd keeps
+	// com.apple.lskdd.xpc registered, stalling mediaplaybackd on HLS setup until CoreMedia's
+	// 100s XPC watchdog kills it.
 	"com.apple.fairplayd.H2",
 	"com.apple.fairplayd.A2",
+	"com.apple.lskdd",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -142,7 +149,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.facemetricsd",
 	"com.apple.nearbyd",
 	"com.apple.wirelessinsightsd",
-	"com.apple.accessoryd",
 	"com.apple.caraccessoryd",
 	"com.apple.dockaccessoryd",
 	"com.apple.nfcd",
@@ -245,7 +251,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.appmanagedfeaturesd",
 
 	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-	"com.apple.rapportd",
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
@@ -265,7 +270,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.searchd",
 	"com.apple.corespotlightservice",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
@@ -366,13 +370,28 @@ var accountServiceLabels = []string{
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
 //	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
-//	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
-//	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
-//	Both start on demand only.
+//	com.apple.rapportd: homed connects to com.apple.CompanionLink, which rapportd serves;
+//	with rapportd disabled, homed hammers that lookup in a retry storm and leaks Mach
+//	receive ports until the global port table is exhausted. Starts strictly on demand
+//	(pruneLaunchdCache strips LaunchEvents).
+//	com.apple.biomed, com.apple.searchd, com.apple.spotlight.IndexAgent: assetsd looks up
+//	biomed and com.apple.spotlight.IndexAgent. In this firmware com.apple.searchd actually
+//	serves MachServices["com.apple.spotlight.IndexAgent"], while
+//	com.apple.spotlight.IndexAgent only registers com.apple.spotlight.userfs; leaving
+//	searchd disabled makes assetsd repeatedly recreate leo.sqlite and spin
+//	SetStoreUpdateService, biomed, and dasd across multiple cores. Keep
+//	com.apple.spotlight.IndexAgent here as well so older roots clear it from
+//	disabled.plist. All start strictly on demand (pruneLaunchdCache strips LaunchEvents).
+//	com.apple.accessoryd: CoreAccessories uses its transport server even for virtual
+//	connections, such as an iAP2 GPS receiver. Keep the Mach services on demand without
+//	starting any of the hardware transports at boot.
 var launchdReenabledLabels = append([]string{
+	"com.apple.accessoryd",
 	"com.apple.biomed",
+	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
+	"com.apple.rapportd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -422,6 +441,20 @@ var launchdDisabledAppExtensions = []string{}
 //	(issue #342, a Xiaomi 15 and a Galaxy S23 Ultra with the same twelve traps).
 var launchdEagerLabels = map[string]bool{
 	"com.apple.chronod": true,
+}
+
+// Daemons that keep only their firmware RunAtLoad (KeepAlive and LaunchEvents still go): the
+// owners of alerts scheduled before a reboot. A reminder or a timer set earlier fires from its
+// daemon's own store, and with the daemon on demand nothing starts it until an app asks, so
+// the alert came only once Reminders or Clock was opened (issue #740). On every root but a
+// watch, which has no Reminders or Clock of these. Not eager, and not the whole notification
+// stack: usernotificationsd and liveactivitiesd start when a client calls, as before.
+//
+//	com.apple.remindd: Reminders' due-date alerts.
+//	com.apple.mobiletimerd: the Clock's alarms and timers.
+var launchdStartupLabels = map[string]bool{
+	"com.apple.remindd":      true,
+	"com.apple.mobiletimerd": true,
 }
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager
@@ -487,8 +520,8 @@ func validBinaryPlist(path string) bool {
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
-// on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
-// keeping their MachServices intact so they still launch on demand.
+// on demand), and other daemons lose eager RunAtLoad/KeepAlive and normally LaunchEvents
+// while keeping their MachServices intact so they still launch on demand.
 // With no profile flags, use the standard profile.
 func pruneLaunchdCache(root string, profile ...bool) error {
 	var lowRam, minimalServices bool
@@ -552,6 +585,10 @@ func pruneLaunchdCache(root string, profile ...bool) error {
 		if _, err := plist.Unmarshal(raw, &doc); err != nil {
 			return fmt.Errorf("unmarshal launchd.plist: %w", err)
 		}
+		// Do not make an incomplete input the permanent source for later retries.
+		if _, ok := doc["LaunchDaemons"].(map[string]any); !ok {
+			return fmt.Errorf("launchd.plist has no LaunchDaemons dictionary")
+		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
@@ -597,9 +634,12 @@ var watchOwnLabels = map[string]bool{
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
+	"com.apple.accessoryd",
 	"com.apple.biomed",
+	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
+	"com.apple.rapportd",
 	"com.apple.healthlited",
 	"com.apple.locationd",
 }
@@ -673,9 +713,15 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool, lowRam, minimalServices 
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
-			delete(job, "RunAtLoad")
+			if watch || !launchdStartupLabels[label] {
+				delete(job, "RunAtLoad")
+			}
 			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
+			// On iOS, weatherd relies on the firmware's XPC activity and background
+			// URL session events to wake before Weather opens.
+			if watch || label != "com.apple.weatherd" {
+				delete(job, "LaunchEvents")
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {
@@ -801,6 +847,7 @@ func jobCmd(args []string) error {
 	lowRam := fl.Bool("low-ram", false, "apply 8 GB Low-RAM daemon pruning profile")
 	minimalServices := fl.Bool("minimal-services", false, "opt-in Tier-0.5 prune (disables AssistiveTouch & Share Sheet)")
 	applyProfile := fl.Bool("apply-profile", false, "re-prune launchd.plist from .orig for current low-ram / minimal-services settings")
+	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -841,8 +888,15 @@ func jobCmd(args []string) error {
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
-	if err := stageSystemApps(*root); err != nil {
-		return err
+	// A broken staged bundle must not strand the independent launchd migration.
+	// Packages' daemons go first where this boot is to have none (the setting off, a safe
+	// boot), whatever fails after this: a boot meant to be without them must not start the
+	// ones an earlier boot registered.
+	var packagesErr error
+	if !*packages {
+		if packagesErr = syncPackageJobs(*root, false); packagesErr != nil {
+			packagesErr = fmt.Errorf("the packages' launch daemons are still registered: %w", packagesErr)
+		}
 	}
 	if *applyProfile {
 		// Force a rebuild from .orig even if the current profile stamp matches.
@@ -850,11 +904,18 @@ func jobCmd(args []string) error {
 			return err
 		}
 	}
-	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), *lowRam, *minimalServices); err != nil {
-		return err
+	// Before what may fail and end this, too: the list of the daemons tweaks ask for is made
+	// of the tweaks there are now, and a boot must not go by the one of an earlier boot.
+	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
-	if err := pruneLaunchdCache(*root, *lowRam, *minimalServices); err != nil {
-		return err
+	stageErr := stageSystemApps(*root)
+	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), *lowRam, *minimalServices)
+	if jobErr == nil {
+		jobErr = pruneLaunchdCache(*root, *lowRam, *minimalServices)
+	}
+	if stageErr != nil || jobErr != nil || packagesErr != nil {
+		return errors.Join(packagesErr, stageErr, jobErr)
 	}
 	if err := refreshCachePatches(*root); err != nil {
 		return err
@@ -871,6 +932,14 @@ func jobCmd(args []string) error {
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
+	}
+	// After the cache is whole: a package's job must not keep the system's from being made.
+	// (Taking them out was done first, and again here costs a look at the cache.)
+	if err := syncPackageJobs(*root, *packages && !isWatch(*root)); err != nil {
+		if !*packages {
+			return fmt.Errorf("the packages' launch daemons are still registered: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
 	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
 		return err

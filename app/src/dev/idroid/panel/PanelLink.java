@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import android.os.Process;
+
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -46,7 +48,7 @@ final class PanelLink {
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     static final int USAGE_RETURN = 0x28;  // Keyboard Return (Enter)
     /** HID consumer page usages of the phone's buttons. */
-    static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
+    static final int USAGE_POWER = VolumeKeys.POWER;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
     static final int USAGE_HOME = 0x40;
     // Media keys of the consumer page (HID Usage Tables, 15).
@@ -268,11 +270,15 @@ final class PanelLink {
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
-    void tapReturn() {
+    void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
         send(pair);
+    }
+
+    void tapReturn() {
+        keyPair(PAGE_KEYBOARD, USAGE_RETURN, true, USAGE_RETURN, false);
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
@@ -342,6 +348,7 @@ final class PanelLink {
         // concurrent handoff can drop the cache without interrupting this read.
         frameBuffer = pixels;
         in.readFully(pixels.array(), 0, size);
+        if (!running) return;
         if (benchmark != null) {
             benchmark.input.frameReceived(this, B1Session.nowUs(), false);
             benchmark.panelFrameReceived(false);
@@ -400,6 +407,9 @@ final class PanelLink {
                 int power = -1, rate = -1, percent = -1;
                 while (running) {
                     in.readFully(header);
+                    // stop() can retire this reader during a read. Don't allocate a
+                    // picture for a retired link, or dispatch pixels it just finished.
+                    if (!running) return;
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
@@ -435,6 +445,7 @@ final class PanelLink {
                             cursorPixels = ByteBuffer.allocate(size);
                         }
                         in.readFully(cursorPixels.array(), 0, size);
+                        if (!running) return;
                         cursorPixels.rewind();
                         listener.onCursorImage(a, b, cursorPixels);
                     } else if (magic == CURSOR_POS) {
@@ -495,36 +506,40 @@ final class PanelLink {
 
     private void writeLoop() {
         try {
-        byte[] batch = new byte[4096];
-        while (true) {
-            int len;
-            HostSocket s;
-            synchronized (queueLock) {
-                while (running && (socket == null || outbox.isEmpty())) {
-                    try {
-                        queueLock.wait();
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                }
-                s = socket;
-                if (s == null || outbox.isEmpty()) {
-                    if (!running) return;
-                    continue;
-                }
-                len = outbox.drainBatch(batch);
-                dequeueTouchTokens(batch, len);
-            }
-            if (len == 0) continue;
             try {
-                OutputStream out = s.getOutputStream();
-                out.write(batch, 0, len);
-                out.flush();
-            } catch (IOException e) {
-                if (!running) return;
-                // The reader notices the broken connection and reconnects.
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            } catch (SecurityException | IllegalArgumentException ignored) {
             }
-        }
+            byte[] batch = new byte[4096];
+            while (true) {
+                int len;
+                HostSocket s;
+                synchronized (queueLock) {
+                    while (running && (socket == null || outbox.isEmpty())) {
+                        try {
+                            queueLock.wait();
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                    s = socket;
+                    if (s == null || outbox.isEmpty()) {
+                        if (!running) return;
+                        continue;
+                    }
+                    len = outbox.drainBatch(batch);
+                    dequeueTouchTokens(batch, len);
+                }
+                if (len == 0) continue;
+                try {
+                    OutputStream out = s.getOutputStream();
+                    out.write(batch, 0, len);
+                    out.flush();
+                } catch (IOException e) {
+                    if (!running) return;
+                    // The reader notices the broken connection and reconnects.
+                }
+            }
         } finally {
             if (benchmark != null) benchmark.input.discard(this);
         }
