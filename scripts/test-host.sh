@@ -176,6 +176,12 @@ void socket_listening(int fd) { socket_ready(fd); }
 CPP
   cat > "$OBJ/keventstub.cpp" <<'CPP'
 #include "kernel/ipc.h"
+#include "kernel/proc.h"
+namespace idroid::proc {
+uint32_t signal_posts(int32_t, int) { return 0; }
+void set_signal_watched(bool) {}
+uint32_t watch_signal(int32_t) { return 0; }
+}
 namespace idroid::ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
@@ -249,9 +255,9 @@ CPP
   link_test frametracetest tests/host/frametracetest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
-  link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test keventidletest tests/host/keventidletest.cpp "$OBJ/keventstub.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventtest     tests/host/keventtest.cpp "$OBJ/kevent.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_net.o" "$OBJ/bsd_if.o" "$OBJ/commpage.o" "$OBJ/log.o" "$OBJ/keventstub.o"
-  link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/keventstub.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventdeletetest tests/host/keventdeletetest.cpp
   link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o"
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
@@ -493,6 +499,12 @@ if [ "$TARGET" = local ] && [ ! -x build/host/keventtest ]; then
     tests/host/keventtest.cpp kernel/kevent.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp \
     kernel/bsd_net.cpp kernel/bsd_if.cpp kernel/commpage.cpp kernel/log.cpp -x c++ - -o build/host/keventtest <<'CPP'
 #include "kernel/ipc.h"
+#include "kernel/proc.h"
+namespace idroid::proc {
+uint32_t signal_posts(int32_t, int) { return 0; }
+void set_signal_watched(bool) {}
+uint32_t watch_signal(int32_t) { return 0; }
+}
 namespace idroid::ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
