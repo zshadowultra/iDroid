@@ -221,7 +221,7 @@ CPP
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test proccredtest   -Wl,--wrap=_ZN6idroid4cred7set_idsERNS0_3IdsENS0_5WhichEjjb \
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
-                          tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
+                          tests/host/proccredtest.cpp "$OBJ/b1p_shared.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test iotest         tests/host/iotest.cpp "$OBJ/bsd_io.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/stat_cache.o" "$OBJ/profile.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/b1p_shared.o"
   link_test socktest       -Wl,--wrap=unlink tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/sockstub.o"

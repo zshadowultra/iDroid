@@ -11,8 +11,10 @@ trap 'rm -rf "$out"' EXIT
 mkdir -p "$out/gen"
 "$aapt2" compile --dir app/res -o "$out/res.zip"
 "$aapt2" link -o "$out/resources.apk" -I "$jar" --manifest app/AndroidManifest.xml --java "$out/gen" "$out/res.zip"
+mkdir -p "$out/hidden-classes"
+javac --release 8 -Xlint:-options -cp "$jar" -d "$out/hidden-classes" $(find app/hidden-api -name '*.java')
 find app/src "$out/gen" -name '*.java' > "$out/sources"
-javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$jar" -d "$out/classes" @"$out/sources" \
+javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$jar:$out/hidden-classes" -d "$out/classes" @"$out/sources" \
     tests/b1p/integration/ReportTest.java tests/b1p/metrics/SessionTest.java tests/b1p/probe/ProbeTest.java \
     tests/b1p/probe/RendererTest.java
 classpath=$out/classes:$jar
