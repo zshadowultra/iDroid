@@ -207,12 +207,16 @@ void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
 }
 CPP
+  cat > "$OBJ/iokitstub.cpp" <<'CPP'
+#include "kernel/iokit.h"
+namespace idroid::iokit { bool fd_is_disk(int, struct stat*, uint32_t*) { return false; } }
+CPP
   cat > "$OBJ/msgstub.cpp" <<'CPP'
 #include <unistd.h>
 #include "kernel/proc.h"
 int32_t idroid::proc::self_pid() { return getpid(); }
 CPP
-  for s in sockstub keventstub keventprocstub procstub msgstub; do
+  for s in sockstub keventstub keventprocstub iokitstub procstub msgstub; do
     spawn "$CXX" $KFLAGS -I. -c "$OBJ/$s.cpp" -o "$OBJ/$s.o"
   done
   wait_pool
@@ -257,11 +261,11 @@ CPP
   link_test frametracetest tests/host/frametracetest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
-  link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
-  link_test keventtest     tests/host/keventtest.cpp "$OBJ/keventprocstub.o" "$OBJ/kevent.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_net.o" "$OBJ/bsd_if.o" "$OBJ/commpage.o" "$OBJ/log.o" "$OBJ/keventstub.o"
-  link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test keventidletest tests/host/keventidletest.cpp "$OBJ/iokitstub.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test keventtest     tests/host/keventtest.cpp "$OBJ/iokitstub.o" "$OBJ/keventprocstub.o" "$OBJ/kevent.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_net.o" "$OBJ/bsd_if.o" "$OBJ/commpage.o" "$OBJ/log.o" "$OBJ/keventstub.o"
+  link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/iokitstub.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventdeletetest tests/host/keventdeletetest.cpp
-  link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/iokitstub.o" "$OBJ/kevent.o"
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
   link_test gpuperftest    tests/host/gpuperftest.cpp

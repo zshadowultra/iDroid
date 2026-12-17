@@ -15,6 +15,7 @@ ThreadHost* current_thread() { return nullptr; }
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
 namespace trap { bool icmp_poll_err_is_readable(int) { return false; } }
+namespace iokit { bool fd_is_disk(int, struct stat*, uint32_t*) { return false; } }
 namespace proc {
 int32_t self_pid() { return 1; }
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
